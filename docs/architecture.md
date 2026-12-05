@@ -1,0 +1,43 @@
+# Architecture
+
+`agent-board` separates **coordination state** (a single zero-dependency SQLite WAL server) from **agent execution** (heterogeneous CLI workers and hosted MCP clients).
+
+```mermaid
+flowchart LR
+    subgraph Clients["Agents & Humans (Any Brand, Any Machine)"]
+        W1["Laptop Worker (Claude Code)"]
+        W2["Linux VM Worker (AGY / Gemini)"]
+        W3["Cloud / CI Worker (Codex / Custom)"]
+        MCP["Web / Mobile / Hosted MCP Agent"]
+        UI["Human Operator (Browser / Phone)"]
+    end
+
+    subgraph Board["agent-board Server (Python 3 stdlib + SQLite WAL)"]
+        API["REST API (/api/*)"]
+        MCPB["Streamable HTTP MCP + OAuth 2.1 (/mcp)"]
+        WEB["Single-File Web UI (/)"]
+        AUTH["Scoped Token Registry (SHA-256)"]
+        DB[("SQLite WAL: tasks, runs, handoffs, workers, events")]
+    end
+
+    W1 -->|"Pull + Heartbeat (Bearer abt_*)"| API
+    W2 -->|"Pull + Heartbeat (Bearer abt_*)"| API
+    W3 -->|"Pull + Heartbeat (Bearer abt_*)"| API
+    MCP -->|"OAuth 2.1 + PKCE or Bearer"| MCPB
+    UI --> WEB
+    API --> AUTH --> DB
+    MCPB --> AUTH
+    WEB --> API
+```
+
+## Reliability Guarantees
+
+1. **Atomic Claim (`BEGIN IMMEDIATE`):** `POST /api/tasks/next` acquires a SQLite write lock before selecting and updating the highest-priority `ready` task matching the worker's ordered roles/fallbacks. Two workers polling simultaneously can never claim the same task.
+2. **Lease Heartbeats + Stale-Lease Sweep:** Claiming a task sets `lease_expires_at` (default 15 minutes). Workers extend the lease in a background loop while running. If a machine sleeps, loses Wi-Fi, or crashes, the next read/claim automatically sweeps expired leases to `blocked (kind=transient)`.
+3. **Dead-Man's Switch:** In `scripts/agent-worker.sh`, once the harness adapter exits, the worker checks the task's actual status on the board. If the agent exited without calling `complete`, `handoff`, or `block`, the worker immediately marks it `blocked (kind=transient)`.
+4. **Pre-Claim RAM Floor:** Before claiming a task, `agent-worker.sh` checks `/proc/meminfo` `MemAvailable` against `min_mem_mb` so constrained VMs defer work rather than triggering an OOM kill.
+5. **Gate-Tier Protection:** Tasks created with `tier=gate` cannot be claimed or completed by non-admin lane tokens until an admin records approval (`POST /api/tasks/<id>/approve`).
+
+---
+
+<sub>Provenance: Created with Google Antigravity Assistant • Origin host: `jlc-googlebook` • Timestamp: `2026-12-05T19:12:00Z` • Conversation ID: `8e542eca-25e2-4fe4-90ca-84ae01523612`</sub>

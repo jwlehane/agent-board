@@ -182,6 +182,40 @@ class TestServerAndMCP(unittest.TestCase):
         self.assertEqual(st_call, 200)
         self.assertFalse(json.loads(r_call)["result"]["isError"])
 
+    def test_demo_seed_worker_delete_and_cli_roundtrip(self) -> None:
+        # Non-admin cannot seed demo
+        st_forb, _ = self._req("POST", "/api/demo/seed", {}, token=self.lane_tok)
+        self.assertEqual(st_forb, 403)
+
+        # Admin seeds sample board + workers
+        st_seed, raw_seed = self._req("POST", "/api/demo/seed", {}, token=self.admin_tok)
+        self.assertEqual(st_seed, 201)
+        self.assertEqual(json.loads(raw_seed)["seeded_tasks"], 4)
+
+        # Admin deletes one seeded worker
+        st_del, raw_del = self._req("DELETE", "/api/workers/devbox-agy", token=self.admin_tok)
+        self.assertEqual(st_del, 200)
+        self.assertEqual(json.loads(raw_del)["deleted"], 1)
+
+        # CLI HTTP roundtrip: add + list + show
+        import subprocess
+        res_add = subprocess.run(
+            [str(REPO_DIR / "scripts/agent-board"), "--url", self.base, "--token", self.admin_tok, "--json", "add", "CLI task", "--role", "general"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_add.returncode, 0, res_add.stderr)
+        tid = json.loads(res_add.stdout)["id"]
+        res_show = subprocess.run(
+            [str(REPO_DIR / "scripts/agent-board"), "--url", self.base, "--token", self.admin_tok, "--json", "show", tid],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_show.returncode, 0, res_show.stderr)
+        self.assertEqual(json.loads(res_show.stdout)["task"]["title"], "CLI task")
+
 
 if __name__ == "__main__":
     unittest.main()

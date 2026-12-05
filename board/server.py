@@ -408,6 +408,86 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {"worker": worker})
                 return
 
+            if path == "/api/demo/seed":
+                if not self._require_admin(ident):
+                    return
+                t1 = self.server.store.create_task(
+                    title="Add retry backoff to webhook client",
+                    body="Implement exponential backoff with jitter for 429/5xx responses and add unit tests.",
+                    role="backend",
+                    tier="notify",
+                    priority=3,
+                    acceptance="Unit tests pass with 0 flaky retries.",
+                    created_by="demo-seed",
+                )
+                t2 = self.server.store.create_task(
+                    title="Review Q4 dependency upgrade plan",
+                    body="Verify breaking changes before upgrading runtime libraries.",
+                    role="review",
+                    tier="gate",
+                    priority=4,
+                    acceptance="Human/admin approval recorded on board.",
+                    created_by="demo-seed",
+                )
+                self.server.store.handoff_task(
+                    t2["id"],
+                    author="laptop-claude",
+                    harness="claude",
+                    observation="Audited 14 packages; 2 minor version bumps have deprecated flags.",
+                    conclusion="Safe to merge once flag migrations are reviewed.",
+                    verification_method="Full pytest & smoke suite passed in isolated worktree.",
+                )
+                t3 = self.server.store.create_task(
+                    title="Investigate staging TLS certificate renewal",
+                    body="Confirm DNS-01 challenge credentials for staging subdomain.",
+                    role="ops",
+                    tier="notify",
+                    priority=2,
+                    created_by="demo-seed",
+                )
+                self.server.store.block_task(
+                    t3["id"],
+                    author="devbox-agy",
+                    kind="needs_input",
+                    reason="Waiting on staging DNS zone ID from team lead.",
+                )
+                t4 = self.server.store.create_task(
+                    title="Bootstrap CI workflow and README quickstart",
+                    body="Set up automated test execution on push and pull requests.",
+                    role="general",
+                    tier="silent",
+                    priority=1,
+                    created_by="demo-seed",
+                )
+                self.server.store.complete_task(
+                    t4["id"],
+                    author="devbox-agy",
+                    evidence="GitHub Actions workflow green.",
+                    is_admin=True,
+                )
+                self.server.store.worker_heartbeat(
+                    "laptop-claude",
+                    "macbook-pro",
+                    "claude",
+                    roles=["backend", "review"],
+                    fallbacks=["general"],
+                    status="idle",
+                    last_action=f"Submitted handoff on {t2['id']}",
+                    mem_avail_mb=12400,
+                )
+                self.server.store.worker_heartbeat(
+                    "devbox-agy",
+                    "linux-vm",
+                    "agy",
+                    roles=["general", "ops"],
+                    fallbacks=[],
+                    status="idle",
+                    last_action=f"Completed {t4['id']}",
+                    mem_avail_mb=4200,
+                )
+                self._send_json(HTTPStatus.CREATED, {"ok": True, "seeded_tasks": 4, "seeded_workers": 2})
+                return
+
             if path == "/api/tokens":
                 if not self._require_admin(ident):
                     return

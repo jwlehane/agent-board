@@ -178,6 +178,23 @@
       border-radius: var(--radius); padding: 0.85rem 1rem;
       display: flex; flex-wrap: wrap; align-items: center; gap: 0.65rem;
     }
+    .code-wrap { position: relative; }
+    .copy-btn {
+      position: absolute; inset-block-start: 0.4rem; inset-inline-end: 0.45rem;
+      padding: 0.18rem 0.48rem; font-size: 0.7rem; opacity: 0.88;
+    }
+    .welcome-box {
+      background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+      border: 1px dashed color-mix(in srgb, var(--accent) 55%, var(--border));
+      border-radius: var(--radius); padding: 1.15rem 1.25rem;
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.85rem;
+    }
+    .toast {
+      position: fixed; inset-block-end: 1rem; inset-inline-end: 1rem; z-index: 999;
+      background: var(--surface); color: var(--text); border: 1px solid var(--accent);
+      border-radius: 10px; padding: 0.55rem 0.9rem; font-size: 0.8rem; font-weight: 600;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+    }
     footer.prov { text-align: center; font-size: 0.72rem; color: var(--muted); font-family: var(--font-mono); }
     [hidden] { display: none !important; }
   </style>
@@ -193,7 +210,8 @@
         <button type="button" class="tab-btn" role="tab" data-tab="board" aria-selected="true">Board</button>
         <button type="button" class="tab-btn" role="tab" data-tab="workers" aria-selected="false">Workers</button>
         <button type="button" class="tab-btn" role="tab" data-tab="setup" aria-selected="false">Setup &amp; DNS</button>
-        <button type="button" class="btn" id="btn-refresh" title="Refresh now">↻</button>
+        <button type="button" class="btn" id="btn-help" title="Keyboard shortcuts (?)">?</button>
+        <button type="button" class="btn" id="btn-refresh" title="Refresh now (r)">↻</button>
       </nav>
     </header>
 
@@ -209,6 +227,16 @@
         <button type="button" class="btn btn-primary" id="btn-new-task">+ New Task</button>
         <input type="search" id="filter-role" placeholder="Filter by role (e.g. backend, review)">
         <span class="pill" id="board-summary">Loading...</span>
+      </div>
+      <div class="welcome-box" id="welcome-box" hidden>
+        <div>
+          <strong>Welcome to Agent Board</strong>
+          <p style="margin:0.2rem 0 0;font-size:0.82rem;color:var(--muted)">Your board is empty. Load sample tasks and mock workers to explore the workflow immediately, or create your first real task.</p>
+        </div>
+        <div class="toolbar">
+          <button type="button" class="btn btn-primary" id="btn-seed-demo">Load Sample Board</button>
+          <button type="button" class="btn" id="btn-welcome-worker">Add a Worker</button>
+        </div>
       </div>
       <div class="kanban" id="kanban-grid"></div>
     </section>
@@ -281,11 +309,17 @@
         <div class="grid-2">
           <div>
             <h3 style="margin:0 0 0.4rem;font-size:0.86rem">Cloudflare Tunnel (Zero Open Router Ports)</h3>
-            <pre class="codebox" id="cmd-cf-tunnel"></pre>
+            <div class="code-wrap">
+              <button type="button" class="btn copy-btn" data-copy="cmd-cf-tunnel">Copy</button>
+              <pre class="codebox" id="cmd-cf-tunnel"></pre>
+            </div>
           </div>
           <div>
             <h3 style="margin:0 0 0.4rem;font-size:0.86rem">Tailscale Serve / Funnel (Tailnet Private or HTTPS)</h3>
-            <pre class="codebox" id="cmd-ts-serve"></pre>
+            <div class="code-wrap">
+              <button type="button" class="btn copy-btn" data-copy="cmd-ts-serve">Copy</button>
+              <pre class="codebox" id="cmd-ts-serve"></pre>
+            </div>
           </div>
         </div>
       </div>
@@ -326,7 +360,10 @@
         <div class="card-head">
           <h2>3. Connect Streamable HTTP MCP Agents</h2>
         </div>
-        <pre class="codebox" id="cmd-mcp-snippet"></pre>
+        <div class="code-wrap">
+          <button type="button" class="btn copy-btn" data-copy="cmd-mcp-snippet">Copy</button>
+          <pre class="codebox" id="cmd-mcp-snippet"></pre>
+        </div>
       </div>
     </section>
 
@@ -435,9 +472,15 @@
         </div>
         <div id="aw-result" hidden style="display:grid;gap:0.6rem">
           <p style="margin:0;font-size:0.82rem;color:var(--ok);font-weight:600">Token minted (copy now — it will not be shown again):</p>
-          <pre class="codebox" id="aw-token-out"></pre>
+          <div class="code-wrap">
+            <button type="button" class="btn copy-btn" data-copy="aw-token-out">Copy</button>
+            <pre class="codebox" id="aw-token-out"></pre>
+          </div>
           <p style="margin:0;font-size:0.8rem;color:var(--muted)">One-line worker setup command:</p>
-          <pre class="codebox" id="aw-cmd-out"></pre>
+          <div class="code-wrap">
+            <button type="button" class="btn copy-btn" data-copy="aw-cmd-out">Copy</button>
+            <pre class="codebox" id="aw-cmd-out"></pre>
+          </div>
         </div>
       </div>
       <div class="modal-foot">
@@ -446,6 +489,57 @@
       </div>
     </form>
   </dialog>
+
+  <!-- EDIT WORKER ROLES MODAL -->
+  <dialog id="edit-worker-dialog" class="modal" aria-labelledby="ew-title">
+    <form class="modal-inner" id="edit-worker-form">
+      <div class="modal-head">
+        <h3 id="ew-title">Edit Worker Routing</h3>
+        <button type="button" class="btn btn-sm" data-close="edit-worker-dialog">Close</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="ew-id">
+        <div class="field">
+          <label for="ew-roles">Primary Roles (comma-separated)</label>
+          <input id="ew-roles" required placeholder="e.g. backend, review">
+        </div>
+        <div class="field">
+          <label for="ew-fallbacks">Fallback Roles (optional, comma-separated)</label>
+          <input id="ew-fallbacks" placeholder="e.g. general">
+        </div>
+        <p style="margin:0;font-size:0.78rem;color:var(--muted)">Updated roles take effect automatically on the worker's next poll/heartbeat.</p>
+      </div>
+      <div class="modal-foot">
+        <span id="ew-status" class="mono" style="font-size:0.76rem;color:var(--muted)"></span>
+        <button type="submit" class="btn btn-primary">Save Routing</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- KEYBOARD SHORTCUTS MODAL -->
+  <dialog id="help-dialog" class="modal" aria-labelledby="help-title">
+    <div class="modal-inner">
+      <div class="modal-head">
+        <h3 id="help-title">Keyboard Shortcuts &amp; Quick Guide</h3>
+        <button type="button" class="btn btn-sm" data-close="help-dialog">Close</button>
+      </div>
+      <div class="modal-body" style="font-size:0.84rem">
+        <ul style="margin:0;padding-inline-start:1.2rem;display:grid;gap:0.4rem">
+          <li><strong><code>n</code></strong> — Create a new task</li>
+          <li><strong><code>1</code> / <code>2</code> / <code>3</code></strong> — Switch between Board, Workers, and Setup &amp; DNS tabs</li>
+          <li><strong><code>r</code></strong> — Refresh board and worker telemetry</li>
+          <li><strong><code>?</code></strong> — Toggle this shortcuts guide</li>
+          <li><strong><code>Esc</code></strong> — Close any open dialog</li>
+        </ul>
+        <p style="margin:0;color:var(--muted)">Workers poll this board over HTTP/HTTPS or Tailscale with zero open inbound ports. Hosted/cloud agents connect to <code>/mcp</code> via Streamable HTTP MCP (OAuth 2.1 + PKCE or static <code>abt_*</code> bearer token).</p>
+      </div>
+      <div class="modal-foot">
+        <span class="mono" style="font-size:0.74rem;color:var(--muted)">Zero external dependencies • SQLite WAL</span>
+      </div>
+    </div>
+  </dialog>
+
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
   <script type="module">
     const COLUMNS = [
@@ -459,7 +553,24 @@
     let authToken = sessionStorage.getItem('agent_board_token') || '';
     let publicUrl = window.location.origin;
     let currentTasks = [];
+    let currentWorkers = [];
     let isAdmin = false;
+    let toastTimer = null;
+
+    function showToast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.hidden = false;
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { el.hidden = true; }, 2600);
+    }
+
+    function switchTab(target) {
+      document.querySelectorAll('.tab-btn').forEach((b) => b.setAttribute('aria-selected', String(b.dataset.tab === target)));
+      ['board', 'workers', 'setup'].forEach((name) => {
+        document.getElementById(`panel-${name}`).hidden = name !== target;
+      });
+    }
 
     function esc(s) {
       return String(s ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
@@ -536,9 +647,11 @@ Authorization: Bearer abt_<your-scoped-token>`;
         </section>`;
       }).join('');
       document.getElementById('board-summary').textContent = `${filtered.length} task(s)`;
+      document.getElementById('welcome-box').hidden = !(currentTasks.length === 0 && isAdmin);
     }
 
     function renderWorkers(workers) {
+      currentWorkers = workers;
       const tbody = document.getElementById('workers-tbody');
       if (!workers.length) {
         tbody.innerHTML = `<tr><td colspan="8" style="color:var(--muted);text-align:center;padding:1rem">No workers registered yet. Click "+ Add Worker / Mint Token" to connect your first machine or agent.</td></tr>`;
@@ -550,6 +663,13 @@ Authorization: Bearer abt_<your-scoped-token>`;
         const fbTxt = (w.fallbacks || []).length ? ` -> ${(w.fallbacks || []).join(', ')}` : '';
         const memTxt = w.mem_avail_mb != null ? `${w.mem_avail_mb} MiB` : '—';
         const toggleLabel = w.paused ? 'Resume' : 'Pause';
+        const controls = isAdmin
+          ? `<div style="display:flex;gap:0.3rem;flex-wrap:wrap">
+               <button type="button" class="btn btn-sm" data-toggle-worker="${esc(w.id)}" data-paused="${w.paused ? '1' : '0'}">${toggleLabel}</button>
+               <button type="button" class="btn btn-sm" data-edit-worker="${esc(w.id)}">Roles</button>
+               <button type="button" class="btn btn-sm btn-danger" data-delete-worker="${esc(w.id)}">Remove</button>
+             </div>`
+          : '—';
         return `<tr>
           <td><strong>${esc(w.id)}</strong><br><span class="mono" style="font-size:0.72rem;color:var(--muted)">${esc(w.hostname)}</span></td>
           <td><span class="pill" data-tone="${tone}"><span class="dot"></span>${esc(w.status)}</span></td>
@@ -558,7 +678,7 @@ Authorization: Bearer abt_<your-scoped-token>`;
           <td class="mono">${w.online ? `up ${fmtDur(w.uptime_sec)}` : 'offline'}<br><span style="font-size:0.72rem;color:var(--muted)">seen ${fmtDur(w.last_seen_age_sec)} ago</span></td>
           <td>${w.current_task_id ? `<span class="pill" data-tone="ok">${esc(w.current_task_id)}</span> ` : ''}<span style="font-size:0.78rem">${esc(w.last_action || '—')}</span></td>
           <td class="mono">${memTxt}</td>
-          <td>${isAdmin ? `<button type="button" class="btn btn-sm" data-toggle-worker="${esc(w.id)}" data-paused="${w.paused ? '1' : '0'}">${toggleLabel}</button>` : '—'}</td>
+          <td>${controls}</td>
         </tr>`;
       }).join('');
     }
@@ -666,13 +786,39 @@ Authorization: Bearer abt_<your-scoped-token>`;
 
     // Tab switching
     document.querySelectorAll('.tab-btn').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const target = btn.dataset.tab;
-        document.querySelectorAll('.tab-btn').forEach((b) => b.setAttribute('aria-selected', String(b === btn)));
-        ['board', 'workers', 'setup'].forEach((name) => {
-          document.getElementById(`panel-${name}`).hidden = name !== target;
-        });
-      });
+      btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+    });
+
+    // Copy buttons
+    document.addEventListener('click', async (e) => {
+      const btn = e.target.closest('button[data-copy]');
+      if (!btn) return;
+      const src = document.getElementById(btn.dataset.copy);
+      if (!src) return;
+      try {
+        await navigator.clipboard.writeText(src.textContent || '');
+        const prev = btn.textContent;
+        btn.textContent = 'Copied';
+        showToast('Copied to clipboard');
+        setTimeout(() => { btn.textContent = prev; }, 1400);
+      } catch (_) {
+        showToast('Copy failed — select text manually');
+      }
+    });
+
+    document.getElementById('btn-help').addEventListener('click', () => {
+      document.getElementById('help-dialog').showModal();
+    });
+
+    document.getElementById('btn-seed-demo').addEventListener('click', async () => {
+      await api('POST', '/api/demo/seed', {});
+      showToast('Loaded sample tasks and mock workers');
+      await refreshAll();
+    });
+
+    document.getElementById('btn-welcome-worker').addEventListener('click', () => {
+      switchTab('workers');
+      document.getElementById('btn-add-worker').click();
     });
 
     document.querySelectorAll('[data-close]').forEach((btn) => {
@@ -721,12 +867,71 @@ Authorization: Bearer abt_<your-scoped-token>`;
     });
 
     document.getElementById('workers-tbody').addEventListener('click', async (e) => {
-      const btn = e.target.closest('[data-toggle-worker]');
-      if (!btn) return;
-      const wid = btn.dataset.toggleWorker;
-      const paused = btn.dataset.paused !== '1';
-      await api('POST', `/api/workers/${encodeURIComponent(wid)}/config`, { paused });
-      await refreshAll();
+      const toggleBtn = e.target.closest('[data-toggle-worker]');
+      if (toggleBtn) {
+        const wid = toggleBtn.dataset.toggleWorker;
+        const paused = toggleBtn.dataset.paused !== '1';
+        await api('POST', `/api/workers/${encodeURIComponent(wid)}/config`, { paused });
+        showToast(paused ? `Paused ${wid}` : `Resumed ${wid}`);
+        await refreshAll();
+        return;
+      }
+      const editBtn = e.target.closest('[data-edit-worker]');
+      if (editBtn) {
+        const w = currentWorkers.find((x) => x.id === editBtn.dataset.editWorker);
+        if (!w) return;
+        document.getElementById('ew-id').value = w.id;
+        document.getElementById('ew-title').textContent = `Edit Routing: ${w.id}`;
+        document.getElementById('ew-roles').value = (w.roles || []).join(', ');
+        document.getElementById('ew-fallbacks').value = (w.fallbacks || []).join(', ');
+        document.getElementById('ew-status').textContent = '';
+        document.getElementById('edit-worker-dialog').showModal();
+        return;
+      }
+      const delBtn = e.target.closest('[data-delete-worker]');
+      if (delBtn) {
+        const wid = delBtn.dataset.deleteWorker;
+        await api('DELETE', `/api/workers/${encodeURIComponent(wid)}`);
+        showToast(`Removed worker ${wid}`);
+        await refreshAll();
+      }
+    });
+
+    document.getElementById('edit-worker-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const wid = document.getElementById('ew-id').value;
+      const roles = document.getElementById('ew-roles').value.split(',').map((s) => s.trim()).filter(Boolean);
+      const fallbacks = document.getElementById('ew-fallbacks').value.split(',').map((s) => s.trim()).filter(Boolean);
+      try {
+        await api('POST', `/api/workers/${encodeURIComponent(wid)}/config`, { roles, fallbacks });
+        document.getElementById('edit-worker-dialog').close();
+        showToast(`Updated routing for ${wid}`);
+        await refreshAll();
+      } catch (err) {
+        document.getElementById('ew-status').textContent = err.message;
+      }
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.target.matches('input, textarea, select') || e.metaKey || e.ctrlKey || e.altKey) return;
+      const anyOpen = Boolean(document.querySelector('dialog[open]'));
+      if (e.key === '?' && !anyOpen) {
+        e.preventDefault();
+        document.getElementById('help-dialog').showModal();
+      } else if (e.key === 'n' && !anyOpen) {
+        e.preventDefault();
+        document.getElementById('btn-new-task').click();
+      } else if (e.key === 'r' && !anyOpen) {
+        e.preventDefault();
+        refreshAll();
+        showToast('Refreshed');
+      } else if (e.key === '1' && !anyOpen) {
+        switchTab('board');
+      } else if (e.key === '2' && !anyOpen) {
+        switchTab('workers');
+      } else if (e.key === '3' && !anyOpen) {
+        switchTab('setup');
+      }
     });
 
     document.getElementById('tokens-tbody').addEventListener('click', async (e) => {

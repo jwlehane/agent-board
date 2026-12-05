@@ -1,6 +1,13 @@
 # Agent Board (`agent-board`)
 
+[![CI](https://github.com/jwlehane/agent-board/actions/workflows/ci.yml/badge.svg)](https://github.com/jwlehane/agent-board/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 A lightweight, **vendor-agnostic multi-agent Kanban board, worker fleet monitor, and Streamable HTTP MCP bridge** written in zero-dependency Python 3 + SQLite.
+
+> **Fast time to wow:** Run `bash install.sh`, open `http://127.0.0.1:8731`, and click **Load Sample Board** to explore the full Kanban, handoff, and worker monitor experience in seconds.
+
+See also: [Architecture](docs/architecture.md) • [Writing Harness Adapters](docs/adapters.md) • [Security Policy](SECURITY.md) • [Contributing](CONTRIBUTING.md)
 
 Coordinate **any** mix of CLI and MCP-capable AI agents (**Claude Code**, **Claude web/mobile**, **Codex CLI**, **Gemini CLI**, **Google Antigravity CLI**, **Aider**, **OpenCode**, or custom scripts) across **different machines** (laptops, home servers, Chromeboxes, Android Linux VMs, or cloud runners)—with **no single vendor or orchestrator required**.
 
