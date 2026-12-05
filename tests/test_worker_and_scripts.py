@@ -110,6 +110,9 @@ class TestWorkerAndScripts(unittest.TestCase):
 
             env = os.environ.copy()
             env["HOME"] = str(fake_home)
+            env["XDG_CONFIG_HOME"] = str(fake_home / ".config")
+            env["XDG_DATA_HOME"] = str(fake_home / ".local/share")
+            env["XDG_STATE_HOME"] = str(fake_home / ".local/state")
             env["PATH"] = f"{fake_bin}:/usr/bin:/bin"
             env.pop("XDG_RUNTIME_DIR", None)
             env.pop("DBUS_SESSION_BUS_ADDRESS", None)
