@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+
+# Runtime databases, tokens, secrets, and local state
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.token
+.env
+.env.*
+tokens.json
+.board-tokens.json
+.board-mcp-oauth.json
+worker.json
+*.bak
+*.log
+logs/
+data/
+state/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.tmp

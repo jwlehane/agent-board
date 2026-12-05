@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# scripts/agent-board — CLI wrapper for board/cli.py (works via symlink).
+set -euo pipefail
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")"
+REPO_DIR="$(cd "$(dirname "$SCRIPT_PATH")/.." && pwd)"
+export PYTHONPATH="${REPO_DIR}${PYTHONPATH:+:$PYTHONPATH}"
+exec /usr/bin/python3 -m board.cli "$@"

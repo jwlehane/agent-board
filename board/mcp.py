@@ -1,0 +1,437 @@
+#!/usr/bin/env python3
+"""board/mcp.py — Streamable HTTP MCP (JSON-RPC 2.0) + OAuth 2.1 bridge (stdlib only).
+
+Allows hosted/cloud/web/mobile AI agents (Claude web/mobile/Duet, MCP-capable IDE
+agents, etc.) to connect directly to `https://<your-board>/mcp` using either:
+  1. Static `Authorization: Bearer abt_*` header, OR
+  2. OAuth 2.1 Authorization Code + PKCE (consent page validates an issued `abt_*`
+     board token so there is no second password to drift).
+
+Every MCP tool call executes strictly under the resolved token's role/admin scope.
+
+Provenance:
+- Assistant Involvement: Created with Google Antigravity Assistant
+- Timestamp: 2026-12-05T18:47:00Z
+- Origin Host: jlc-googlebook
+- Conversation ID: 8e542eca-25e2-4fe4-90ca-84ae01523612
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import html
+import json
+import secrets
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlencode
+
+from board import __version__
+from board.store import BoardError, BoardStore
+from board.tokens import authorized_for_role, resolve_token
+
+MCP_PROTOCOL_VERSION = "2025-03-26"
+CODE_TTL_SEC = 300
+ACCESS_TTL_SEC = 86400
+
+_PENDING_CODES: Dict[str, Dict[str, Any]] = {}
+_OAUTH_TOKENS: Dict[str, Dict[str, Any]] = {}
+_OAUTH_CLIENTS: Dict[str, Dict[str, Any]] = {}
+
+
+def _pkce_s256(verifier: str) -> str:
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+
+def resolve_mcp_identity(auth_header: Optional[str], tokens_path: Path | str | None) -> Optional[Dict[str, Any]]:
+    """Resolve either a static `abt_*` token or an OAuth 2.1 access token."""
+    if not auth_header:
+        return None
+    tok = auth_header.strip()
+    if tok.lower().startswith("bearer "):
+        tok = tok[7:].strip()
+    if not tok:
+        return None
+    if tok.startswith("abo_"):
+        rec = _OAUTH_TOKENS.get(tok)
+        if not rec or rec["expires_at"] < time.time():
+            _OAUTH_TOKENS.pop(tok, None)
+            return None
+        return dict(rec["identity"])
+    return resolve_token(tok, tokens_path)
+
+
+def oauth_protected_resource(base_url: str) -> Dict[str, Any]:
+    base = base_url.rstrip("/")
+    return {
+        "resource": f"{base}/mcp",
+        "authorization_servers": [base],
+        "bearer_methods_supported": ["header"],
+    }
+
+
+def oauth_authorization_server(base_url: str) -> Dict[str, Any]:
+    base = base_url.rstrip("/")
+    return {
+        "issuer": base,
+        "authorization_endpoint": f"{base}/oauth/authorize",
+        "token_endpoint": f"{base}/oauth/token",
+        "registration_endpoint": f"{base}/oauth/register",
+        "response_types_supported": ["code"],
+        "grant_types_supported": ["authorization_code"],
+        "code_challenge_methods_supported": ["S256"],
+        "token_endpoint_auth_methods_supported": ["none"],
+    }
+
+
+def register_oauth_client(body: Dict[str, Any]) -> Dict[str, Any]:
+    client_id = "ab_cli_" + secrets.token_hex(12)
+    redirects = body.get("redirect_uris") or []
+    rec = {
+        "client_id": client_id,
+        "client_name": str(body.get("client_name") or "MCP Client")[:120],
+        "redirect_uris": redirects,
+        "token_endpoint_auth_method": "none",
+        "grant_types": ["authorization_code"],
+        "response_types": ["code"],
+    }
+    _OAUTH_CLIENTS[client_id] = rec
+    return rec
+
+
+def render_consent_html(params: Dict[str, str], error: str = "") -> str:
+    err_html = f'<p style="color:#ef4444;font-weight:600">{html.escape(error)}</p>' if error else ""
+    hidden = "".join(
+        f'<input type="hidden" name="{html.escape(k)}" value="{html.escape(v)}">'
+        for k, v in params.items()
+        if k in ("client_id", "redirect_uri", "state", "code_challenge", "code_challenge_method", "response_type")
+    )
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Authorize Agent Board MCP</title>
+<style>
+body{{font-family:system-ui,sans-serif;background:#0b1120;color:#f8fafc;display:grid;place-items:center;min-height:100vh;margin:0;padding:1rem}}
+.box{{max-width:440px;width:100%;background:#111827;border:1px solid #334155;border-radius:14px;padding:1.5rem}}
+h1{{margin:0 0 .5rem;font-size:1.15rem}} p{{color:#94a3b8;font-size:.9rem;line-height:1.45}}
+label{{display:block;font-size:.82rem;font-weight:600;margin:1rem 0 .35rem}}
+input[type=password]{{width:100%;box-sizing:border-box;padding:.6rem;border-radius:8px;border:1px solid #334155;background:#0b1120;color:#f8fafc;font-family:monospace}}
+button{{margin-top:1rem;width:100%;padding:.65rem;border:0;border-radius:8px;background:#38bdf8;color:#0b1120;font-weight:700;cursor:pointer}}
+</style></head><body><div class="box">
+<h1>Authorize Agent Board MCP</h1>
+<p>Paste an issued scoped board token (<code>abt_...</code>) to grant this MCP client access under that token's exact role and permissions.</p>
+{err_html}
+<form method="POST" action="/oauth/authorize">{hidden}
+<label for="token">Board Lane Token</label>
+<input id="token" name="board_token" type="password" placeholder="abt_..." required autofocus>
+<button type="submit">Approve &amp; Connect</button>
+</form></div></body></html>"""
+
+
+def handle_oauth_authorize_post(form: Dict[str, str], tokens_path: Path | str | None) -> Tuple[int, str, Optional[str]]:
+    """Returns (http_status, body_or_redirect_url, content_type_if_html)."""
+    identity = resolve_token(form.get("board_token"), tokens_path)
+    if not identity:
+        return 401, render_consent_html(form, "Invalid board token. Check your abt_... secret and try again."), "text/html; charset=utf-8"
+
+    redirect_uri = form.get("redirect_uri", "")
+    if not redirect_uri.startswith(("https://", "http://localhost", "http://127.0.0.1")):
+        return 400, render_consent_html(form, "Invalid redirect_uri."), "text/html; charset=utf-8"
+
+    code = "abc_" + secrets.token_hex(20)
+    _PENDING_CODES[code] = {
+        "identity": identity,
+        "client_id": form.get("client_id", ""),
+        "redirect_uri": redirect_uri,
+        "code_challenge": form.get("code_challenge", ""),
+        "expires_at": time.time() + CODE_TTL_SEC,
+    }
+    qs = {"code": code}
+    if form.get("state"):
+        qs["state"] = form["state"]
+    sep = "&" if "?" in redirect_uri else "?"
+    return 302, f"{redirect_uri}{sep}{urlencode(qs)}", None
+
+
+def handle_oauth_token_post(form: Dict[str, str]) -> Tuple[int, Dict[str, Any]]:
+    code = form.get("code", "")
+    rec = _PENDING_CODES.pop(code, None)
+    if not rec or rec["expires_at"] < time.time():
+        return 400, {"error": "invalid_grant", "error_description": "Authorization code invalid or expired."}
+    if rec["code_challenge"]:
+        verifier = form.get("code_verifier", "")
+        if not verifier or _pkce_s256(verifier) != rec["code_challenge"]:
+            return 400, {"error": "invalid_grant", "error_description": "PKCE verification failed."}
+
+    access_token = "abo_" + secrets.token_hex(24)
+    _OAUTH_TOKENS[access_token] = {
+        "identity": rec["identity"],
+        "expires_at": time.time() + ACCESS_TTL_SEC,
+    }
+    return 200, {
+        "access_token": access_token,
+        "token_type": "Bearer",
+        "expires_in": ACCESS_TTL_SEC,
+    }
+
+
+MCP_TOOLS: List[Dict[str, Any]] = [
+    {
+        "name": "board_list",
+        "description": "List tasks on the agent board, optionally filtered by status or role.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "status": {"type": "string", "enum": ["ready", "running", "review", "blocked", "done"]},
+                "role": {"type": "string"},
+                "limit": {"type": "integer", "default": 50},
+            },
+        },
+    },
+    {
+        "name": "board_show",
+        "description": "Get full task details including comments, runs, and handoffs.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"task_id": {"type": "string"}},
+            "required": ["task_id"],
+        },
+    },
+    {
+        "name": "board_create",
+        "description": "Create a new task card on the board.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "body": {"type": "string"},
+                "role": {"type": "string", "default": "general"},
+                "tier": {"type": "string", "enum": ["silent", "notify", "gate"], "default": "notify"},
+                "priority": {"type": "integer", "minimum": 0, "maximum": 5, "default": 1},
+                "acceptance": {"type": "string"},
+            },
+            "required": ["title"],
+        },
+    },
+    {
+        "name": "board_claim_next",
+        "description": "Atomically claim the next ready task matching your authorized roles.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "role": {"type": "string"},
+                "worker_id": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "board_comment",
+        "description": "Append a progress comment to a task.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "body": {"type": "string"},
+            },
+            "required": ["task_id", "body"],
+        },
+    },
+    {
+        "name": "board_handoff",
+        "description": "Submit a structured handoff and transition the task to 'review'.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "observation": {"type": "string"},
+                "conclusion": {"type": "string"},
+                "logic_chain": {"type": "string"},
+                "caveats": {"type": "string"},
+                "verification_method": {"type": "string"},
+                "artifacts": {"type": "string"},
+            },
+            "required": ["task_id", "observation", "conclusion"],
+        },
+    },
+    {
+        "name": "board_complete",
+        "description": "Mark a non-gate (or approved gate) task as done with evidence.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "evidence": {"type": "string"},
+            },
+            "required": ["task_id"],
+        },
+    },
+    {
+        "name": "board_block",
+        "description": "Block a task with a structured reason.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "kind": {"type": "string", "enum": ["dependency", "needs_input", "capability", "transient"], "default": "needs_input"},
+                "reason": {"type": "string"},
+            },
+            "required": ["task_id", "reason"],
+        },
+    },
+    {
+        "name": "board_workers",
+        "description": "List connected worker nodes, their harness/brand, status, uptime, and last action.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+]
+
+
+def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any], store: BoardStore) -> Any:
+    author = identity.get("label") or identity.get("harness") or "mcp-agent"
+    harness = identity.get("harness") or "mcp"
+    is_admin = bool(identity.get("admin"))
+    allowed_roles = None if is_admin else list(identity.get("roles") or [])
+
+    if name == "board_list":
+        req_role = args.get("role")
+        if req_role and not authorized_for_role(identity, req_role):
+            raise BoardError(f"Token not authorized for role '{req_role}'.", 403)
+        return store.list_tasks(
+            status=args.get("status"),
+            role=req_role,
+            allowed_roles=allowed_roles,
+            limit=int(args.get("limit", 50)),
+        )
+
+    if name == "board_show":
+        detail = store.get_task_detail(str(args["task_id"]))
+        if not authorized_for_role(identity, detail["task"]["role"]):
+            raise BoardError("Token not authorized to view this task's role.", 403)
+        return detail
+
+    if name == "board_create":
+        role = str(args.get("role") or identity.get("role") or "general")
+        if not authorized_for_role(identity, role):
+            raise BoardError(f"Token not authorized to create tasks in role '{role}'.", 403)
+        return store.create_task(
+            title=str(args["title"]),
+            body=str(args.get("body") or ""),
+            role=role,
+            tier=str(args.get("tier") or "notify"),
+            priority=int(args.get("priority", 1)),
+            acceptance=str(args.get("acceptance") or ""),
+            created_by=author,
+        )
+
+    if name == "board_claim_next":
+        req_role = args.get("role")
+        roles = [str(req_role)] if req_role else (["*"] if is_admin else list(identity.get("roles") or ["general"]))
+        for r in roles:
+            if r != "*" and not authorized_for_role(identity, r):
+                raise BoardError(f"Token not authorized to claim role '{r}'.", 403)
+        card = store.claim_next(roles=roles, harness=harness, worker_id=str(args.get("worker_id") or author), allow_gate=is_admin)
+        return card or {"claimed": False, "message": "No ready tasks available for your role(s)."}
+
+    if name == "board_comment":
+        detail = store.get_task_detail(str(args["task_id"]))
+        if not authorized_for_role(identity, detail["task"]["role"]):
+            raise BoardError("Token not authorized for this task's role.", 403)
+        return store.add_comment(str(args["task_id"]), author=author, body=str(args["body"]))
+
+    if name == "board_handoff":
+        detail = store.get_task_detail(str(args["task_id"]))
+        if not authorized_for_role(identity, detail["task"]["role"]):
+            raise BoardError("Token not authorized for this task's role.", 403)
+        return store.handoff_task(
+            task_id=str(args["task_id"]),
+            author=author,
+            harness=harness,
+            observation=str(args["observation"]),
+            conclusion=str(args["conclusion"]),
+            logic_chain=str(args.get("logic_chain") or ""),
+            caveats=str(args.get("caveats") or ""),
+            verification_method=str(args.get("verification_method") or ""),
+            artifacts=str(args.get("artifacts") or ""),
+        )
+
+    if name == "board_complete":
+        detail = store.get_task_detail(str(args["task_id"]))
+        if not authorized_for_role(identity, detail["task"]["role"]):
+            raise BoardError("Token not authorized for this task's role.", 403)
+        return store.complete_task(
+            task_id=str(args["task_id"]),
+            author=author,
+            evidence=str(args.get("evidence") or ""),
+            is_admin=is_admin,
+        )
+
+    if name == "board_block":
+        detail = store.get_task_detail(str(args["task_id"]))
+        if not authorized_for_role(identity, detail["task"]["role"]):
+            raise BoardError("Token not authorized for this task's role.", 403)
+        return store.block_task(
+            task_id=str(args["task_id"]),
+            author=author,
+            kind=str(args.get("kind") or "needs_input"),
+            reason=str(args["reason"]),
+        )
+
+    if name == "board_workers":
+        return store.list_workers()
+
+    raise BoardError(f"Unknown MCP tool: {name}", 404)
+
+
+def handle_mcp_jsonrpc(req: Dict[str, Any], identity: Dict[str, Any], store: BoardStore) -> Optional[Dict[str, Any]]:
+    """Process a single MCP JSON-RPC 2.0 request. Returns None for notifications."""
+    req_id = req.get("id")
+    method = req.get("method", "")
+    params = req.get("params") or {}
+
+    if method == "notifications/initialized":
+        return None
+
+    if method == "initialize":
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "agent-board", "version": __version__},
+            },
+        }
+
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}
+
+    if method == "tools/call":
+        tool_name = str(params.get("name") or "")
+        tool_args = params.get("arguments") or {}
+        try:
+            result = _execute_mcp_tool(tool_name, tool_args, identity, store)
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(result, indent=2)}],
+                    "isError": False,
+                },
+            }
+        except BoardError as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": f"Error ({exc.status_code}): {exc}"}],
+                    "isError": True,
+                },
+            }
+
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "error": {"code": -32601, "message": f"Method not found: {method}"},
+    }

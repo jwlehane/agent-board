@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# adapters/agy.sh — Harness adapter for Google Antigravity CLI (`agy` / `agy-headless`).
+# Expected env: PROMPT_FILE, CARD_ID, CARD_PRIORITY, CARD_TIER, RUN_LOG, AGY_SKIP_PERMISSIONS (0|1)
+set -euo pipefail
+
+AGY_BIN="$(command -v agy-headless || command -v agy || echo "$HOME/.local/bin/agy")"
+PROMPT="$(cat "$PROMPT_FILE")"
+EFFORT="medium"
+if [[ "${CARD_TIER:-notify}" == "gate" || "${CARD_PRIORITY:-1}" -ge 3 ]]; then
+  EFFORT="high"
+fi
+
+EXTRA_FLAGS=()
+if [[ "${AGY_SKIP_PERMISSIONS:-0}" == "1" ]]; then
+  EXTRA_FLAGS+=(--dangerously-skip-permissions)
+fi
+
+"$AGY_BIN" "${EXTRA_FLAGS[@]}" --effort "$EFFORT" -p "$PROMPT" 2>&1 | tee -a "$RUN_LOG"

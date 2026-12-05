@@ -1,0 +1,491 @@
+#!/usr/bin/env python3
+"""board/server.py — Zero-dependency HTTP API, Web UI & Streamable HTTP MCP server.
+
+Serves:
+  - `/`                 Lightweight Kanban Board + Worker Monitor + DNS Setup UI
+  - `/health`           Unauthenticated liveness probe
+  - `/api/tasks*`       Scoped REST endpoints for cards, claims, heartbeats, handoffs
+  - `/api/workers*`     Worker fleet heartbeat, status, pause/resume & role overrides
+  - `/api/tokens*`      Admin token minting & revocation
+  - `/mcp`              Streamable HTTP MCP endpoint (static bearer or OAuth 2.1)
+  - `/.well-known/*`    OAuth 2.1 discovery metadata for remote MCP clients
+  - `/oauth/*`          OAuth 2.1 Dynamic Client Registration, consent, and token exchange
+
+Provenance:
+- Assistant Involvement: Created with Google Antigravity Assistant
+- Timestamp: 2026-12-05T18:50:00Z
+- Origin Host: jlc-googlebook
+- Conversation ID: 8e542eca-25e2-4fe4-90ca-84ae01523612
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import time
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, Optional
+from urllib.parse import parse_qs, urlparse
+
+from board import __version__
+from board.mcp import (
+    handle_mcp_jsonrpc,
+    handle_oauth_authorize_post,
+    handle_oauth_token_post,
+    oauth_authorization_server,
+    oauth_protected_resource,
+    register_oauth_client,
+    render_consent_html,
+    resolve_mcp_identity,
+)
+from board.store import BoardError, BoardStore, default_db_path
+from board.tokens import authorized_for_role, default_tokens_path, issue_token, list_tokens, revoke_token
+
+WEB_DIR = Path(__file__).resolve().parent / "web"
+
+
+class AgentBoardServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        store: BoardStore,
+        tokens_path: Path,
+        public_url: str = "",
+        local_admin: bool = False,
+    ):
+        super().__init__(server_address, BoardHTTPHandler)
+        self.store = store
+        self.tokens_path = tokens_path
+        self.public_url = public_url.rstrip("/")
+        self.local_admin = local_admin
+        self.started_at = int(time.time())
+
+
+class BoardHTTPHandler(BaseHTTPRequestHandler):
+    server: AgentBoardServer  # type: ignore[assignment]
+
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+    def _base_url(self) -> str:
+        if self.server.public_url:
+            return self.server.public_url
+        proto = self.headers.get("X-Forwarded-Proto") or "http"
+        host = self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "127.0.0.1:8731"
+        return f"{proto}://{host}"
+
+    def _is_loopback(self) -> bool:
+        ip = self.client_address[0] if self.client_address else ""
+        return ip in ("127.0.0.1", "::1")
+
+    def _send_bytes(self, status: int, content_type: str, body: bytes, extra_headers: Optional[Dict[str, str]] = None) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_json(self, status: int, payload: Any, extra_headers: Optional[Dict[str, str]] = None) -> None:
+        self._send_bytes(status, "application/json; charset=utf-8", json.dumps(payload).encode("utf-8"), extra_headers)
+
+    def _read_body(self, max_bytes: int = 1_048_576) -> bytes:
+        length = min(max_bytes, int(self.headers.get("Content-Length", "0") or "0"))
+        return self.rfile.read(length) if length > 0 else b""
+
+    def _read_json(self) -> Dict[str, Any]:
+        raw = self._read_body()
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            return data if isinstance(data, dict) else {}
+        except ValueError:
+            raise BoardError("Invalid JSON request body.", 400)
+
+    def _read_form(self) -> Dict[str, str]:
+        raw = self._read_body().decode("utf-8", errors="replace")
+        ctype = (self.headers.get("Content-Type") or "").lower()
+        if "application/json" in ctype:
+            try:
+                d = json.loads(raw)
+                return {str(k): str(v) for k, v in d.items()} if isinstance(d, dict) else {}
+            except ValueError:
+                return {}
+        parsed = parse_qs(raw, keep_blank_values=True)
+        return {k: v[0] if v else "" for k, v in parsed.items()}
+
+    def _require_auth(self, allow_local_ui: bool = False) -> Optional[Dict[str, Any]]:
+        ident = resolve_mcp_identity(self.headers.get("Authorization"), self.server.tokens_path)
+        if ident:
+            return ident
+        if allow_local_ui and self.server.local_admin and self._is_loopback():
+            # Only trust loopback local_admin when not forwarded through a reverse proxy
+            if not self.headers.get("X-Forwarded-For") and not self.headers.get("CF-Connecting-IP"):
+                return {"prefix": "local-admin", "roles": ["*"], "role": "admin", "harness": "web-ui", "admin": True, "label": "local-admin"}
+        self._send_json(
+            HTTPStatus.UNAUTHORIZED,
+            {"error": "Unauthorized. Provide Authorization: Bearer abt_..."},
+            {"WWW-Authenticate": f'Bearer resource_metadata="{self._base_url()}/.well-known/oauth-protected-resource"'},
+        )
+        return None
+
+    def _require_admin(self, ident: Dict[str, Any]) -> bool:
+        if not ident.get("admin"):
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Admin token required."})
+            return False
+        return True
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path
+        qs = {k: v[0] for k, v in parse_qs(parsed.query).items() if v}
+
+        try:
+            if path == "/health":
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "service": "agent-board",
+                        "version": __version__,
+                        "uptime_sec": int(time.time()) - self.server.started_at,
+                        "local_admin": self.server.local_admin and self._is_loopback() and not self.headers.get("CF-Connecting-IP"),
+                    },
+                )
+                return
+
+            if path in ("/", "/index.html"):
+                html_path = WEB_DIR / "index.html"
+                self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_path.read_bytes())
+                return
+
+            if path == "/.well-known/oauth-protected-resource":
+                self._send_json(HTTPStatus.OK, oauth_protected_resource(self._base_url()))
+                return
+
+            if path == "/.well-known/oauth-authorization-server":
+                self._send_json(HTTPStatus.OK, oauth_authorization_server(self._base_url()))
+                return
+
+            if path == "/oauth/authorize":
+                self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", render_consent_html(qs).encode("utf-8"))
+                return
+
+            if path == "/api/me":
+                ident = self._require_auth(allow_local_ui=True)
+                if not ident:
+                    return
+                self._send_json(HTTPStatus.OK, {"identity": ident, "public_url": self._base_url()})
+                return
+
+            if path == "/api/tasks":
+                ident = self._require_auth(allow_local_ui=True)
+                if not ident:
+                    return
+                req_role = qs.get("role")
+                if req_role and not authorized_for_role(ident, req_role):
+                    raise BoardError(f"Token not authorized for role '{req_role}'.", 403)
+                allowed = None if ident.get("admin") else list(ident.get("roles") or [])
+                tasks = self.server.store.list_tasks(
+                    status=qs.get("status"),
+                    role=req_role,
+                    allowed_roles=allowed,
+                    limit=int(qs.get("limit", "200")),
+                )
+                self._send_json(HTTPStatus.OK, {"tasks": tasks})
+                return
+
+            if path.startswith("/api/tasks/"):
+                ident = self._require_auth(allow_local_ui=True)
+                if not ident:
+                    return
+                task_id = path.split("/")[3]
+                detail = self.server.store.get_task_detail(task_id)
+                if not authorized_for_role(ident, detail["task"]["role"]):
+                    raise BoardError("Token not authorized for this task's role.", 403)
+                self._send_json(HTTPStatus.OK, detail)
+                return
+
+            if path == "/api/workers":
+                ident = self._require_auth(allow_local_ui=True)
+                if not ident:
+                    return
+                self._send_json(HTTPStatus.OK, {"workers": self.server.store.list_workers()})
+                return
+
+            if path == "/api/tokens":
+                ident = self._require_auth(allow_local_ui=True)
+                if not ident or not self._require_admin(ident):
+                    return
+                self._send_json(HTTPStatus.OK, {"tokens": list_tokens(self.server.tokens_path)})
+                return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})
+        except BoardError as exc:
+            self._send_json(exc.status_code, {"error": str(exc)})
+        except Exception as exc:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+
+    def do_POST(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path
+
+        try:
+            # OAuth 2.1 endpoints
+            if path == "/oauth/register":
+                self._send_json(HTTPStatus.CREATED, register_oauth_client(self._read_json()))
+                return
+
+            if path == "/oauth/authorize":
+                form = self._read_form()
+                status, payload, ctype = handle_oauth_authorize_post(form, self.server.tokens_path)
+                if status == 302:
+                    self._send_bytes(302, "text/plain; charset=utf-8", b"Redirecting...", {"Location": payload})
+                else:
+                    self._send_bytes(status, ctype or "text/html; charset=utf-8", payload.encode("utf-8"))
+                return
+
+            if path == "/oauth/token":
+                status, data = handle_oauth_token_post(self._read_form())
+                self._send_json(status, data)
+                return
+
+            # Streamable HTTP MCP endpoint
+            if path == "/mcp":
+                ident = self._require_auth(allow_local_ui=False)
+                if not ident:
+                    return
+                req = self._read_json()
+                resp = handle_mcp_jsonrpc(req, ident, self.server.store)
+                if resp is None:
+                    self._send_bytes(HTTPStatus.ACCEPTED, "application/json; charset=utf-8", b"")
+                else:
+                    self._send_json(HTTPStatus.OK, resp)
+                return
+
+            # REST API endpoints
+            ident = self._require_auth(allow_local_ui=True)
+            if not ident:
+                return
+            body = self._read_json()
+            author = ident.get("label") or ident.get("harness") or "agent"
+            harness = str(body.get("harness") or ident.get("harness") or "generic")
+            is_admin = bool(ident.get("admin"))
+
+            if path == "/api/tasks":
+                role = str(body.get("role") or ident.get("role") or "general")
+                if not authorized_for_role(ident, role):
+                    raise BoardError(f"Token not authorized to create tasks in role '{role}'.", 403)
+                task = self.server.store.create_task(
+                    title=str(body.get("title") or ""),
+                    body=str(body.get("body") or ""),
+                    role=role,
+                    tier=str(body.get("tier") or "notify"),
+                    priority=int(body.get("priority", 1)),
+                    repo=str(body.get("repo") or ""),
+                    acceptance=str(body.get("acceptance") or ""),
+                    created_by=str(body.get("created_by") or author),
+                )
+                self._send_json(HTTPStatus.CREATED, {"task": task})
+                return
+
+            if path == "/api/tasks/next":
+                req_roles = body.get("roles")
+                if isinstance(req_roles, list) and req_roles:
+                    roles = [str(r) for r in req_roles]
+                elif body.get("role"):
+                    roles = [str(body["role"])]
+                else:
+                    roles = ["*"] if is_admin else list(ident.get("roles") or ["general"])
+                for r in roles:
+                    if r != "*" and not authorized_for_role(ident, r):
+                        raise BoardError(f"Token not authorized to claim role '{r}'.", 403)
+                card = self.server.store.claim_next(
+                    roles=roles,
+                    harness=harness,
+                    worker_id=str(body.get("worker_id") or author),
+                    lease_sec=int(body.get("lease_sec", 900)),
+                    allow_gate=is_admin,
+                )
+                self._send_json(HTTPStatus.OK, {"task": card})
+                return
+
+            if path.startswith("/api/tasks/"):
+                parts = path.strip("/").split("/")
+                if len(parts) == 4:
+                    task_id, verb = parts[2], parts[3]
+                    detail = self.server.store.get_task_detail(task_id)
+                    if not authorized_for_role(ident, detail["task"]["role"]):
+                        raise BoardError("Token not authorized for this task's role.", 403)
+                    run_id = int(body["run_id"]) if body.get("run_id") not in (None, "") else None
+
+                    if verb == "heartbeat":
+                        res = self.server.store.heartbeat_task(task_id, run_id=run_id, lease_sec=int(body.get("lease_sec", 900)))
+                    elif verb == "comment":
+                        res = self.server.store.add_comment(task_id, author=author, body=str(body.get("body") or ""))
+                    elif verb == "handoff":
+                        res = self.server.store.handoff_task(
+                            task_id=task_id,
+                            author=author,
+                            harness=harness,
+                            observation=str(body.get("observation") or ""),
+                            conclusion=str(body.get("conclusion") or ""),
+                            logic_chain=str(body.get("logic_chain") or ""),
+                            caveats=str(body.get("caveats") or ""),
+                            verification_method=str(body.get("verification_method") or ""),
+                            artifacts=str(body.get("artifacts") or ""),
+                            run_id=run_id,
+                        )
+                    elif verb == "complete":
+                        res = self.server.store.complete_task(
+                            task_id=task_id,
+                            author=author,
+                            evidence=str(body.get("evidence") or ""),
+                            run_id=run_id,
+                            is_admin=is_admin,
+                        )
+                    elif verb == "block":
+                        res = self.server.store.block_task(
+                            task_id=task_id,
+                            author=author,
+                            kind=str(body.get("kind") or "needs_input"),
+                            reason=str(body.get("reason") or ""),
+                            run_id=run_id,
+                        )
+                    elif verb == "unblock":
+                        res = self.server.store.unblock_or_requeue(task_id, author=author, note=str(body.get("note") or ""))
+                    elif verb == "approve":
+                        if not self._require_admin(ident):
+                            return
+                        res = self.server.store.approve_task(
+                            task_id,
+                            approver=author,
+                            complete_if_review=bool(body.get("complete_if_review", True)),
+                            note=str(body.get("note") or ""),
+                        )
+                    else:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown task verb: {verb}"})
+                        return
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+            if path == "/api/workers/heartbeat":
+                worker = self.server.store.worker_heartbeat(
+                    worker_id=str(body.get("worker_id") or author),
+                    hostname=str(body.get("hostname") or "unknown"),
+                    harness=harness,
+                    roles=body.get("roles") if isinstance(body.get("roles"), list) else list(ident.get("roles") or ["general"]),
+                    fallbacks=body.get("fallbacks") if isinstance(body.get("fallbacks"), list) else [],
+                    status=str(body.get("status") or "idle"),
+                    current_task_id=body.get("current_task_id"),
+                    last_action=str(body.get("last_action") or ""),
+                    mem_avail_mb=int(body["mem_avail_mb"]) if body.get("mem_avail_mb") is not None else None,
+                    version=str(body.get("version") or ""),
+                )
+                self._send_json(HTTPStatus.OK, {"worker": worker})
+                return
+
+            if path.startswith("/api/workers/") and path.endswith("/config"):
+                if not self._require_admin(ident):
+                    return
+                worker_id = path.strip("/").split("/")[2]
+                worker = self.server.store.update_worker_config(
+                    worker_id=worker_id,
+                    paused=body.get("paused") if "paused" in body else None,
+                    roles=body.get("roles") if isinstance(body.get("roles"), list) else None,
+                    fallbacks=body.get("fallbacks") if isinstance(body.get("fallbacks"), list) else None,
+                )
+                self._send_json(HTTPStatus.OK, {"worker": worker})
+                return
+
+            if path == "/api/tokens":
+                if not self._require_admin(ident):
+                    return
+                res = issue_token(
+                    roles=body.get("roles") or "general",
+                    harness=str(body.get("harness") or "generic"),
+                    label=str(body.get("label") or ""),
+                    admin=bool(body.get("admin", False)),
+                    path=self.server.tokens_path,
+                )
+                self._send_json(HTTPStatus.CREATED, res)
+                return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})
+        except BoardError as exc:
+            self._send_json(exc.status_code, {"error": str(exc)})
+        except Exception as exc:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+
+    def do_DELETE(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path
+        try:
+            ident = self._require_auth(allow_local_ui=True)
+            if not ident or not self._require_admin(ident):
+                return
+            if path.startswith("/api/tokens/"):
+                prefix = path.split("/")[3]
+                n = revoke_token(prefix, self.server.tokens_path)
+                self._send_json(HTTPStatus.OK, {"ok": True, "revoked": n})
+                return
+            if path.startswith("/api/workers/"):
+                worker_id = path.split("/")[3]
+                res = self.server.store.delete_worker(worker_id)
+                self._send_json(HTTPStatus.OK, res)
+                return
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})
+        except BoardError as exc:
+            self._send_json(exc.status_code, {"error": str(exc)})
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    p = argparse.ArgumentParser(prog="agent-board-server", description="Run the agent-board HTTP + MCP + Web UI server")
+    p.add_argument("--host", default=os.environ.get("AGENT_BOARD_HOST", "127.0.0.1"))
+    p.add_argument("--port", type=int, default=int(os.environ.get("AGENT_BOARD_PORT", "8731")))
+    p.add_argument("--db", default=str(default_db_path()))
+    p.add_argument("--tokens", default=str(default_tokens_path()))
+    p.add_argument("--public-url", default=os.environ.get("AGENT_BOARD_PUBLIC_URL", ""))
+    p.add_argument(
+        "--local-admin",
+        action="store_true",
+        default=os.environ.get("AGENT_BOARD_LOCAL_ADMIN", "1") == "1",
+        help="Allow unauthenticated admin access from direct loopback (127.0.0.1/::1, non-proxied) for local Web UI",
+    )
+    p.add_argument("--no-local-admin", action="store_false", dest="local_admin")
+    args = p.parse_args(argv)
+
+    store = BoardStore(args.db)
+    srv = AgentBoardServer(
+        (args.host, args.port),
+        store=store,
+        tokens_path=Path(args.tokens),
+        public_url=args.public_url,
+        local_admin=args.local_admin,
+    )
+    print(
+        f"agent-board v{__version__} listening on http://{args.host}:{args.port} "
+        f"(db={args.db}, local_admin={args.local_admin})",
+        flush=True,
+    )
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

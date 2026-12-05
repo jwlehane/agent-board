@@ -1,0 +1,375 @@
+#!/usr/bin/env python3
+"""board/cli.py — Thin CLI client for agent-board (HTTP API or direct local SQLite).
+
+Works anywhere Python 3 is installed (zero external dependencies):
+  - Set AGENT_BOARD_URL + AGENT_BOARD_TOKEN (or ~/.config/agent-board/worker.json)
+    to talk to a remote board over HTTP/HTTPS.
+  - Omit AGENT_BOARD_URL to operate directly against the local SQLite database.
+
+Provenance:
+- Assistant Involvement: Created with Google Antigravity Assistant
+- Timestamp: 2026-12-05T18:52:00Z
+- Origin Host: jlc-googlebook
+- Conversation ID: 8e542eca-25e2-4fe4-90ca-84ae01523612
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+from board.store import BoardError, BoardStore
+from board.tokens import issue_token, list_tokens, revoke_token
+
+
+def load_worker_config() -> Dict[str, Any]:
+    cfg_env = os.environ.get("AGENT_BOARD_CONFIG")
+    xdg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    cfg_path = Path(cfg_env) if cfg_env else (xdg / "agent-board/worker.json")
+    if cfg_path.is_file():
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except (OSError, ValueError):
+            pass
+    return {}
+
+
+class HTTPClient:
+    def __init__(self, base_url: str, token: str):
+        self.base_url = base_url.rstrip("/")
+        self.token = token
+
+    def _req(self, method: str, path: str, body: Optional[Dict[str, Any]] = None, query: Optional[Dict[str, str]] = None) -> Any:
+        url = self.base_url + path
+        if query:
+            clean_q = {k: v for k, v in query.items() if v is not None and v != ""}
+            if clean_q:
+                url += "?" + urlencode(clean_q)
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        headers = {"Accept": "application/json"}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        req = Request(url, data=data, headers=headers, method=method)
+        try:
+            with urlopen(req, timeout=20) as resp:
+                raw = resp.read().decode("utf-8")
+                return json.loads(raw) if raw else {}
+        except HTTPError as exc:
+            raw = exc.read().decode("utf-8", errors="replace")
+            try:
+                err = json.loads(raw).get("error", raw)
+            except ValueError:
+                err = raw
+            raise BoardError(f"HTTP {exc.code}: {err}", exc.code)
+        except URLError as exc:
+            raise BoardError(f"Connection failed ({self.base_url}): {exc.reason}", 503)
+
+
+def _print_out(data: Any, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(data, indent=2))
+        return
+    if isinstance(data, list):
+        if not data:
+            print("(none)")
+            return
+        for item in data:
+            if "title" in item:
+                print(
+                    f"{item['id']}  [{item['status']:<7}]  p{item.get('priority', 1)}  "
+                    f"role={item.get('role', '')}  tier={item.get('tier', '')}  {item['title']}"
+                )
+            elif "hostname" in item:
+                print(
+                    f"{item['id']}  [{item['status']:<7}]  harness={item['harness']}  "
+                    f"host={item['hostname']}  roles={','.join(item.get('roles', []))}  "
+                    f"last={item.get('last_action', '')}"
+                )
+            else:
+                print(json.dumps(item))
+    else:
+        print(json.dumps(data, indent=2))
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    cfg = load_worker_config()
+    p = argparse.ArgumentParser(prog="agent-board", description="Vendor-agnostic multi-agent Kanban CLI")
+    p.add_argument("--url", default=os.environ.get("AGENT_BOARD_URL") or cfg.get("board_url", ""), help="Remote board URL")
+    p.add_argument("--token", default=os.environ.get("AGENT_BOARD_TOKEN") or cfg.get("token", ""), help="Scoped bearer token")
+    p.add_argument("--db", default=os.environ.get("AGENT_BOARD_DB"), help="Local SQLite path (when --url is unset)")
+    p.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp_list = sub.add_parser("list", help="List tasks")
+    sp_list.add_argument("--status", default=None)
+    sp_list.add_argument("--role", default=None)
+
+    sp_add = sub.add_parser("add", help="Create a new task")
+    sp_add.add_argument("title")
+    sp_add.add_argument("--body", default="")
+    sp_add.add_argument("--role", default="general")
+    sp_add.add_argument("--tier", default="notify", choices=["silent", "notify", "gate"])
+    sp_add.add_argument("--priority", type=int, default=1)
+    sp_add.add_argument("--repo", default="")
+    sp_add.add_argument("--acceptance", default="")
+
+    sp_show = sub.add_parser("show", help="Show task details")
+    sp_show.add_argument("task_id")
+
+    sp_next = sub.add_parser("next", help="Atomically claim the next ready task")
+    sp_next.add_argument("--role", default="")
+    sp_next.add_argument("--roles", default="", help="Comma-separated ordered roles/fallbacks")
+    sp_next.add_argument("--harness", default=cfg.get("harness", "cli"))
+    sp_next.add_argument("--worker-id", default=cfg.get("worker_id", ""))
+
+    sp_hb = sub.add_parser("heartbeat", help="Extend claim lease on a running task")
+    sp_hb.add_argument("task_id")
+    sp_hb.add_argument("--run-id", type=int, default=None)
+
+    sp_cmt = sub.add_parser("comment", help="Add a comment to a task")
+    sp_cmt.add_argument("task_id")
+    sp_cmt.add_argument("body")
+
+    sp_ho = sub.add_parser("handoff", help="Submit structured handoff for review")
+    sp_ho.add_argument("task_id")
+    sp_ho.add_argument("--observation", required=True)
+    sp_ho.add_argument("--conclusion", required=True)
+    sp_ho.add_argument("--logic-chain", default="")
+    sp_ho.add_argument("--caveats", default="")
+    sp_ho.add_argument("--verification-method", default="")
+    sp_ho.add_argument("--artifacts", default="")
+    sp_ho.add_argument("--run-id", type=int, default=None)
+
+    sp_done = sub.add_parser("complete", help="Mark task done")
+    sp_done.add_argument("task_id")
+    sp_done.add_argument("--evidence", default="")
+    sp_done.add_argument("--run-id", type=int, default=None)
+
+    sp_blk = sub.add_parser("block", help="Mark task blocked")
+    sp_blk.add_argument("task_id")
+    sp_blk.add_argument("--kind", default="needs_input", choices=["dependency", "needs_input", "capability", "transient"])
+    sp_blk.add_argument("--reason", required=True)
+    sp_blk.add_argument("--run-id", type=int, default=None)
+
+    sp_unblk = sub.add_parser("unblock", help="Return blocked/review task to ready")
+    sp_unblk.add_argument("task_id")
+    sp_unblk.add_argument("--note", default="")
+
+    sp_app = sub.add_parser("approve", help="Approve gate-tier or review task (admin)")
+    sp_app.add_argument("task_id")
+    sp_app.add_argument("--note", default="")
+
+    sub.add_parser("workers", help="List connected worker nodes")
+
+    sp_whb = sub.add_parser("worker-heartbeat", help="Report worker liveness and pull desired config")
+    sp_whb.add_argument("--worker-id", required=True)
+    sp_whb.add_argument("--hostname", default="")
+    sp_whb.add_argument("--harness", default="custom")
+    sp_whb.add_argument("--roles", default="general")
+    sp_whb.add_argument("--fallbacks", default="")
+    sp_whb.add_argument("--status", default="idle")
+    sp_whb.add_argument("--task-id", default=None)
+    sp_whb.add_argument("--last-action", default="")
+    sp_whb.add_argument("--mem-avail-mb", type=int, default=None)
+
+    sp_tok = sub.add_parser("token", help="Manage scoped tokens (local or admin HTTP)")
+    tok_sub = sp_tok.add_subparsers(dest="tok_cmd", required=True)
+    t_iss = tok_sub.add_parser("issue")
+    t_iss.add_argument("--roles", default="general")
+    t_iss.add_argument("--harness", default="generic")
+    t_iss.add_argument("--label", default="")
+    t_iss.add_argument("--admin", action="store_true")
+    tok_sub.add_parser("list")
+    t_rev = tok_sub.add_parser("revoke")
+    t_rev.add_argument("prefix")
+
+    args = p.parse_args(argv)
+    try:
+        if args.url:
+            client = HTTPClient(args.url, args.token)
+            if args.cmd == "list":
+                res = client._req("GET", "/api/tasks", query={"status": args.status, "role": args.role})
+                _print_out(res.get("tasks", []), args.as_json)
+            elif args.cmd == "add":
+                res = client._req(
+                    "POST",
+                    "/api/tasks",
+                    {
+                        "title": args.title,
+                        "body": args.body,
+                        "role": args.role,
+                        "tier": args.tier,
+                        "priority": args.priority,
+                        "repo": args.repo,
+                        "acceptance": args.acceptance,
+                    },
+                )
+                _print_out(res.get("task"), args.as_json)
+            elif args.cmd == "show":
+                _print_out(client._req("GET", f"/api/tasks/{args.task_id}"), args.as_json)
+            elif args.cmd == "next":
+                role_list = [r.strip() for r in args.roles.split(",") if r.strip()] if args.roles else ([args.role] if args.role else None)
+                payload: Dict[str, Any] = {"harness": args.harness, "worker_id": args.worker_id}
+                if role_list:
+                    payload["roles"] = role_list
+                res = client._req("POST", "/api/tasks/next", payload)
+                _print_out(res.get("task") or {}, args.as_json)
+            elif args.cmd == "heartbeat":
+                _print_out(client._req("POST", f"/api/tasks/{args.task_id}/heartbeat", {"run_id": args.run_id}), args.as_json)
+            elif args.cmd == "comment":
+                _print_out(client._req("POST", f"/api/tasks/{args.task_id}/comment", {"body": args.body}), args.as_json)
+            elif args.cmd == "handoff":
+                _print_out(
+                    client._req(
+                        "POST",
+                        f"/api/tasks/{args.task_id}/handoff",
+                        {
+                            "observation": args.observation,
+                            "conclusion": args.conclusion,
+                            "logic_chain": args.logic_chain,
+                            "caveats": args.caveats,
+                            "verification_method": args.verification_method,
+                            "artifacts": args.artifacts,
+                            "run_id": args.run_id,
+                        },
+                    ),
+                    args.as_json,
+                )
+            elif args.cmd == "complete":
+                _print_out(
+                    client._req("POST", f"/api/tasks/{args.task_id}/complete", {"evidence": args.evidence, "run_id": args.run_id}),
+                    args.as_json,
+                )
+            elif args.cmd == "block":
+                _print_out(
+                    client._req(
+                        "POST",
+                        f"/api/tasks/{args.task_id}/block",
+                        {"kind": args.kind, "reason": args.reason, "run_id": args.run_id},
+                    ),
+                    args.as_json,
+                )
+            elif args.cmd == "unblock":
+                _print_out(client._req("POST", f"/api/tasks/{args.task_id}/unblock", {"note": args.note}), args.as_json)
+            elif args.cmd == "approve":
+                _print_out(client._req("POST", f"/api/tasks/{args.task_id}/approve", {"note": args.note}), args.as_json)
+            elif args.cmd == "workers":
+                res = client._req("GET", "/api/workers")
+                _print_out(res.get("workers", []), args.as_json)
+            elif args.cmd == "worker-heartbeat":
+                res = client._req(
+                    "POST",
+                    "/api/workers/heartbeat",
+                    {
+                        "worker_id": args.worker_id,
+                        "hostname": args.hostname,
+                        "harness": args.harness,
+                        "roles": [r.strip() for r in args.roles.split(",") if r.strip()],
+                        "fallbacks": [r.strip() for r in args.fallbacks.split(",") if r.strip()],
+                        "status": args.status,
+                        "current_task_id": args.task_id,
+                        "last_action": args.last_action,
+                        "mem_avail_mb": args.mem_avail_mb,
+                    },
+                )
+                _print_out(res.get("worker"), args.as_json)
+            elif args.cmd == "token":
+                if args.tok_cmd == "issue":
+                    res = client._req(
+                        "POST",
+                        "/api/tokens",
+                        {"roles": args.roles, "harness": args.harness, "label": args.label, "admin": args.admin},
+                    )
+                    print(res["token"] if not args.as_json else json.dumps(res, indent=2))
+                elif args.tok_cmd == "list":
+                    res = client._req("GET", "/api/tokens")
+                    _print_out(res.get("tokens", []), args.as_json)
+                elif args.tok_cmd == "revoke":
+                    _print_out(client._req("DELETE", f"/api/tokens/{args.prefix}"), args.as_json)
+        else:
+            store = BoardStore(args.db)
+            if args.cmd == "list":
+                _print_out(store.list_tasks(status=args.status, role=args.role), args.as_json)
+            elif args.cmd == "add":
+                _print_out(
+                    store.create_task(args.title, args.body, args.role, args.tier, args.priority, args.repo, args.acceptance),
+                    args.as_json,
+                )
+            elif args.cmd == "show":
+                _print_out(store.get_task_detail(args.task_id), args.as_json)
+            elif args.cmd == "next":
+                roles = [r.strip() for r in args.roles.split(",") if r.strip()] if args.roles else ([args.role] if args.role else ["*"])
+                _print_out(store.claim_next(roles, args.harness, args.worker_id, allow_gate=True) or {}, args.as_json)
+            elif args.cmd == "heartbeat":
+                _print_out(store.heartbeat_task(args.task_id, run_id=args.run_id), args.as_json)
+            elif args.cmd == "comment":
+                _print_out(store.add_comment(args.task_id, "local-cli", args.body), args.as_json)
+            elif args.cmd == "handoff":
+                _print_out(
+                    store.handoff_task(
+                        args.task_id,
+                        "local-cli",
+                        "cli",
+                        args.observation,
+                        args.conclusion,
+                        args.logic_chain,
+                        args.caveats,
+                        args.verification_method,
+                        args.artifacts,
+                        args.run_id,
+                    ),
+                    args.as_json,
+                )
+            elif args.cmd == "complete":
+                _print_out(store.complete_task(args.task_id, "local-cli", args.evidence, args.run_id, is_admin=True), args.as_json)
+            elif args.cmd == "block":
+                _print_out(store.block_task(args.task_id, "local-cli", args.kind, args.reason, args.run_id), args.as_json)
+            elif args.cmd == "unblock":
+                _print_out(store.unblock_or_requeue(args.task_id, "local-cli", args.note), args.as_json)
+            elif args.cmd == "approve":
+                _print_out(store.approve_task(args.task_id, "local-cli", note=args.note), args.as_json)
+            elif args.cmd == "workers":
+                _print_out(store.list_workers(), args.as_json)
+            elif args.cmd == "worker-heartbeat":
+                _print_out(
+                    store.worker_heartbeat(
+                        args.worker_id,
+                        args.hostname or "localhost",
+                        args.harness,
+                        [r.strip() for r in args.roles.split(",") if r.strip()],
+                        [r.strip() for r in args.fallbacks.split(",") if r.strip()],
+                        args.status,
+                        args.task_id,
+                        args.last_action,
+                        args.mem_avail_mb,
+                    ),
+                    args.as_json,
+                )
+            elif args.cmd == "token":
+                if args.tok_cmd == "issue":
+                    res = issue_token(args.roles, args.harness, args.label, args.admin)
+                    print(res["token"] if not args.as_json else json.dumps(res, indent=2))
+                elif args.tok_cmd == "list":
+                    _print_out(list_tokens(), args.as_json)
+                elif args.tok_cmd == "revoke":
+                    _print_out({"revoked": revoke_token(args.prefix)}, args.as_json)
+        return 0
+    except BoardError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

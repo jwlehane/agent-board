@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# worker-install.sh — One-command setup for an additional agent-board worker node.
+#
+# Usage:
+#   bash worker-install.sh \
+#     --url "https://board.example.com" \
+#     --token "abt_..." \
+#     --worker-id "macbook-claude" \
+#     --role "backend" \
+#     [--fallbacks "general"] \
+#     [--harness "agy|claude|codex|gemini|custom"] \
+#     [--repo "/path/to/repo"] \
+#     [--interval "60s"] \
+#     [--no-timer]
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BOARD_URL=""
+TOKEN=""
+WORKER_ID="$(hostname -s 2>/dev/null || echo "worker")"
+ROLES="general"
+FALLBACKS=""
+HARNESS="agy"
+TARGET_REPO=""
+INTERVAL="60s"
+INSTALL_TIMER=1
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --url) BOARD_URL="$2"; shift 2 ;;
+    --token) TOKEN="$2"; shift 2 ;;
+    --worker-id) WORKER_ID="$2"; shift 2 ;;
+    --role|--roles) ROLES="$2"; shift 2 ;;
+    --fallbacks) FALLBACKS="$2"; shift 2 ;;
+    --harness) HARNESS="$2"; shift 2 ;;
+    --repo) TARGET_REPO="$2"; shift 2 ;;
+    --interval) INTERVAL="$2"; shift 2 ;;
+    --no-timer) INSTALL_TIMER=0; shift ;;
+    *) echo "Unknown flag: $1" >&2; exit 2 ;;
+  esac
+done
+
+if [[ -z "$BOARD_URL" || -z "$TOKEN" ]]; then
+  echo "Usage: bash worker-install.sh --url <BOARD_URL> --token <abt_...> [--worker-id NAME] [--role ROLES] [--harness agy|claude|codex|gemini|custom]" >&2
+  exit 2
+fi
+
+chmod +x "$REPO_DIR/scripts/agent-board" "$REPO_DIR/scripts/agent-worker.sh" "$REPO_DIR/adapters/"*.sh
+
+CFG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/agent-board"
+mkdir -p "$HOME/.local/bin" "$CFG_DIR"
+ln -sf "$REPO_DIR/scripts/agent-board" "$HOME/.local/bin/agent-board"
+ln -sf "$REPO_DIR/scripts/agent-worker.sh" "$HOME/.local/bin/agent-worker"
+
+CFG_FILE="$CFG_DIR/worker.json"
+/usr/bin/python3 - "$CFG_FILE" "$BOARD_URL" "$TOKEN" "$WORKER_ID" "$ROLES" "$FALLBACKS" "$HARNESS" "$TARGET_REPO" << 'PYEOF'
+import json, os, sys
+path, url, tok, wid, roles, fb, harness, repo = sys.argv[1:9]
+data = {
+    "board_url": url.rstrip("/"),
+    "token": tok,
+    "worker_id": wid,
+    "roles": [r.strip() for r in roles.split(",") if r.strip()] or ["general"],
+    "fallbacks": [r.strip() for r in fb.split(",") if r.strip()],
+    "harness": harness,
+    "repo_dir": repo,
+    "min_mem_mb": 512,
+    "heartbeat_sec": 240,
+}
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as fh:
+    json.dump(data, fh, indent=2)
+    fh.write("\n")
+os.chmod(tmp, 0o600)
+os.replace(tmp, path)
+PYEOF
+echo "✓ Wrote worker config (0600): $CFG_FILE"
+
+if [[ "$INSTALL_TIMER" -eq 1 ]] && command -v systemctl >/dev/null 2>&1; then
+  mkdir -p "$HOME/.config/systemd/user"
+  cat > "$HOME/.config/systemd/user/agent-board-worker.service" << EOF
+[Unit]
+Description=Agent Board Pull-Worker (${WORKER_ID} / ${HARNESS})
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment="HOME=${HOME}"
+Environment="PATH=${HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin"
+ExecStart=${HOME}/.local/bin/agent-worker
+StandardOutput=journal
+StandardError=journal
+EOF
+
+  cat > "$HOME/.config/systemd/user/agent-board-worker.timer" << EOF
+[Unit]
+Description=Poll Agent Board every ${INTERVAL} (${WORKER_ID})
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=${INTERVAL}
+Unit=agent-board-worker.service
+
+[Install]
+WantedBy=timers.target
+EOF
+
+  loginctl enable-linger "$USER" 2>/dev/null || true
+  systemctl --user daemon-reload || true
+  systemctl --user enable --now agent-board-worker.timer || true
+  echo "✓ Enabled systemd timer: agent-board-worker.timer (every ${INTERVAL})"
+fi
+
+echo "✓ Worker '${WORKER_ID}' configured. Test immediately with: agent-worker"

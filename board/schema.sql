@@ -1,0 +1,120 @@
+-- board/schema.sql
+-- Vendor-agnostic multi-agent task board schema (SQLite WAL mode).
+-- Zero external dependencies; any CLI or MCP-capable agent interacts via HTTP/CLI/MCP.
+--
+-- Provenance:
+--   Assistant Involvement: Created with Google Antigravity Assistant
+--   Timestamp: 2026-12-05T18:42:00Z
+--   Origin Host: jlc-googlebook
+--   Conversation ID: 8e542eca-25e2-4fe4-90ca-84ae01523612
+
+CREATE TABLE IF NOT EXISTS tasks (
+    id               TEXT PRIMARY KEY,
+    title            TEXT NOT NULL,
+    body             TEXT NOT NULL DEFAULT '',
+    status           TEXT NOT NULL DEFAULT 'ready',   -- ready | running | review | blocked | done
+    role             TEXT NOT NULL DEFAULT 'general', -- target lane / specialist role
+    harness          TEXT,                            -- worker harness that claimed it
+    worker_id        TEXT,                            -- worker instance that claimed it
+    tier             TEXT NOT NULL DEFAULT 'notify',  -- gate | notify | silent
+    priority         INTEGER NOT NULL DEFAULT 1,      -- 0 (low) .. 5 (critical)
+    repo             TEXT,                            -- optional target repo hint
+    branch_name      TEXT,
+    acceptance       TEXT,                            -- optional acceptance criteria
+    block_kind       TEXT,                            -- dependency | needs_input | capability | transient
+    block_reason     TEXT,
+    approved_by      TEXT,                            -- human/admin approval for gate-tier tasks
+    approved_at      INTEGER,
+    created_by       TEXT NOT NULL DEFAULT 'human',
+    created_at       INTEGER NOT NULL,
+    started_at       INTEGER,
+    completed_at     INTEGER,
+    heartbeat_at     INTEGER,
+    lease_expires_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS comments (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id    TEXT NOT NULL,
+    author     TEXT NOT NULL,
+    body       TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS runs (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id      TEXT NOT NULL,
+    worker_id    TEXT,
+    harness      TEXT,
+    started_at   INTEGER NOT NULL,
+    ended_at     INTEGER,
+    outcome      TEXT,                                -- completed | review | blocked | failed | expired
+    notes        TEXT,
+    heartbeat_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS handoffs (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id             TEXT NOT NULL,
+    run_id              INTEGER,
+    harness             TEXT,
+    author              TEXT,
+    observation         TEXT NOT NULL,
+    logic_chain         TEXT NOT NULL DEFAULT '',
+    caveats             TEXT NOT NULL DEFAULT '',
+    conclusion          TEXT NOT NULL,
+    verification_method TEXT NOT NULL DEFAULT '',
+    artifacts           TEXT NOT NULL DEFAULT '',
+    verified_by         TEXT,
+    verified_at         INTEGER,
+    verify_outcome      TEXT,                         -- approved | rejected
+    verify_notes        TEXT,
+    created_at          INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS dead_ends (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id    TEXT NOT NULL,
+    harness    TEXT,
+    author     TEXT,
+    approach   TEXT NOT NULL,
+    why_failed TEXT NOT NULL,
+    evidence   TEXT,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id    TEXT NOT NULL,
+    run_id     INTEGER,
+    kind       TEXT NOT NULL,
+    payload    TEXT,
+    created_at INTEGER NOT NULL
+);
+
+-- Live worker registry & fleet monitor (pull-based heartbeat + server-side config overrides)
+CREATE TABLE IF NOT EXISTS workers (
+    id              TEXT PRIMARY KEY,
+    hostname        TEXT NOT NULL,
+    harness         TEXT NOT NULL,                    -- agy | claude | codex | gemini | custom | mcp
+    roles_json      TEXT NOT NULL DEFAULT '["general"]',
+    fallbacks_json  TEXT NOT NULL DEFAULT '[]',
+    status          TEXT NOT NULL DEFAULT 'idle',     -- idle | running | paused
+    paused          INTEGER NOT NULL DEFAULT 0,       -- 1 = finish current card, do not claim new ones
+    current_task_id TEXT,
+    last_action     TEXT NOT NULL DEFAULT '',
+    last_action_at  INTEGER,
+    mem_avail_mb    INTEGER,
+    version         TEXT NOT NULL DEFAULT '',
+    started_at      INTEGER NOT NULL,
+    last_seen_at    INTEGER NOT NULL,
+    config_updated_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_status   ON tasks(status);
+CREATE INDEX IF NOT EXISTS idx_tasks_role     ON tasks(role);
+CREATE INDEX IF NOT EXISTS idx_comments_task  ON comments(task_id);
+CREATE INDEX IF NOT EXISTS idx_runs_task      ON runs(task_id);
+CREATE INDEX IF NOT EXISTS idx_handoffs_task  ON handoffs(task_id);
+CREATE INDEX IF NOT EXISTS idx_events_task    ON events(task_id);
+CREATE INDEX IF NOT EXISTS idx_workers_seen   ON workers(last_seen_at);

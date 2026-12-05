@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# install.sh — Install the core agent-board HTTP/MCP/Web UI server as a systemd --user service.
+#
+# Usage:
+#   bash install.sh [--host 127.0.0.1] [--port 8731] [--public-url https://board.example.com]
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HOST="${AGENT_BOARD_HOST:-127.0.0.1}"
+PORT="${AGENT_BOARD_PORT:-8731}"
+PUBLIC_URL="${AGENT_BOARD_PUBLIC_URL:-}"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --host) HOST="$2"; shift 2 ;;
+    --port) PORT="$2"; shift 2 ;;
+    --public-url) PUBLIC_URL="$2"; shift 2 ;;
+    *) echo "Unknown flag: $1" >&2; exit 2 ;;
+  esac
+done
+
+chmod +x "$REPO_DIR/scripts/agent-board" \
+         "$REPO_DIR/scripts/agent-worker.sh" \
+         "$REPO_DIR/adapters/"*.sh \
+         "$REPO_DIR/worker-install.sh" \
+         "$REPO_DIR/uninstall.sh"
+
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/agent-board"
+CFG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/agent-board"
+mkdir -p "$HOME/.local/bin" "$HOME/.config/systemd/user" "$DATA_DIR" "$CFG_DIR"
+
+ln -sf "$REPO_DIR/scripts/agent-board" "$HOME/.local/bin/agent-board"
+ln -sf "$REPO_DIR/scripts/agent-worker.sh" "$HOME/.local/bin/agent-worker"
+
+# Mint an initial admin token if tokens.json does not exist yet
+TOKENS_FILE="$CFG_DIR/tokens.json"
+ADMIN_TOKEN_FILE="$CFG_DIR/admin.token"
+if [[ ! -f "$TOKENS_FILE" ]]; then
+  ADMIN_TOK="$(PYTHONPATH="$REPO_DIR" /usr/bin/python3 -m board.tokens issue --roles admin --harness cli --label initial-admin --admin --path "$TOKENS_FILE")"
+  printf '%s\n' "$ADMIN_TOK" > "$ADMIN_TOKEN_FILE"
+  chmod 600 "$ADMIN_TOKEN_FILE"
+  echo "✓ Minted initial admin token (saved 0600 to $ADMIN_TOKEN_FILE)"
+fi
+
+cat > "$HOME/.config/systemd/user/agent-board.service" << EOF
+[Unit]
+Description=Agent Board — Multi-Agent Kanban, Worker Monitor & MCP Server (${HOST}:${PORT})
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=${REPO_DIR}
+Environment="HOME=${HOME}"
+Environment="PYTHONPATH=${REPO_DIR}"
+Environment="AGENT_BOARD_HOST=${HOST}"
+Environment="AGENT_BOARD_PORT=${PORT}"
+Environment="AGENT_BOARD_DB=${DATA_DIR}/board.db"
+Environment="AGENT_BOARD_TOKENS=${TOKENS_FILE}"
+Environment="AGENT_BOARD_PUBLIC_URL=${PUBLIC_URL}"
+Environment="AGENT_BOARD_LOCAL_ADMIN=1"
+ExecStart=/usr/bin/python3 -m board.server
+Restart=on-failure
+RestartSec=3s
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
+EOF
+
+if command -v loginctl >/dev/null 2>&1; then
+  loginctl enable-linger "$USER" 2>/dev/null || true
+fi
+
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl --user daemon-reload || true
+  systemctl --user enable --now agent-board.service || true
+  systemctl --user restart agent-board.service || true
+fi
+
+echo "✓ Agent Board installed and running at http://${HOST}:${PORT}"
+echo "  Open the Web UI to view the Kanban board, add workers, and configure DNS/MCP."
+echo "  CLI: agent-board list | agent-board add \"My first task\" --role general"
