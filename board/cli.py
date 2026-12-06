@@ -18,6 +18,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import platform
+import shutil
+import stat
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -25,8 +28,9 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from board.store import BoardError, BoardStore
-from board.tokens import issue_token, list_tokens, revoke_token
+from board import __version__
+from board.store import BoardError, BoardStore, default_db_path
+from board.tokens import default_tokens_path, issue_token, list_tokens, revoke_token
 
 
 def load_worker_config() -> Dict[str, Any]:
@@ -172,6 +176,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_app.add_argument("--note", default="")
 
     sub.add_parser("workers", help="List connected worker nodes")
+    sub.add_parser("doctor", help="Run environment, config, and connectivity diagnostics (redacts secrets)")
 
     sp_whb = sub.add_parser("worker-heartbeat", help="Report worker liveness and pull desired config")
     sp_whb.add_argument("--worker-id", required=True)
@@ -197,6 +202,56 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     args = p.parse_args(argv)
     try:
+        if args.cmd == "doctor":
+            db_p = Path(args.db) if args.db else default_db_path()
+            tok_p = default_tokens_path()
+            tok_mode = oct(stat.S_IMODE(tok_p.stat().st_mode)) if tok_p.is_file() else None
+            probe_url = (args.url or "http://127.0.0.1:8731").rstrip("/")
+            health_ok = False
+            health_detail = ""
+            try:
+                with urlopen(Request(probe_url + "/health", method="GET"), timeout=3) as resp:
+                    health_detail = resp.read().decode("utf-8", errors="replace").strip()
+                    health_ok = resp.status == 200
+            except Exception as exc:
+                health_detail = str(exc)
+
+            found_bins = [
+                b for b in ("claude", "agy", "agy-headless", "codex", "aider", "opencode", "muse", "cloudflared", "tailscale")
+                if shutil.which(b)
+            ]
+            report = {
+                "version": __version__,
+                "python": platform.python_version(),
+                "platform": platform.platform(),
+                "board_url": args.url or "(local sqlite mode)",
+                "token_configured": bool(args.token),
+                "db_path": str(db_p),
+                "db_exists": db_p.is_file(),
+                "tokens_path": str(tok_p),
+                "tokens_exists": tok_p.is_file(),
+                "tokens_mode": tok_mode,
+                "tokens_count": len(list_tokens(tok_p)) if tok_p.is_file() else 0,
+                "health_url": probe_url + "/health",
+                "health_ok": health_ok,
+                "health_detail": health_detail[:200],
+                "detected_binaries": found_bins,
+                "worker_config_loaded": bool(cfg),
+            }
+            if args.as_json:
+                print(json.dumps(report, indent=2))
+            else:
+                print(f"agent-board doctor (v{report['version']})")
+                print(f"  Python / OS:   {report['python']} / {report['platform']}")
+                print(f"  Board URL:     {report['board_url']} (token={'set (redacted)' if report['token_configured'] else 'not set'})")
+                print(f"  Health Check:  {'OK' if health_ok else 'UNREACHABLE'} ({report['health_url']})")
+                if not health_ok:
+                    print(f"                 {report['health_detail']}")
+                print(f"  SQLite DB:     {report['db_path']} ({'exists' if report['db_exists'] else 'not created yet'})")
+                print(f"  Tokens File:   {report['tokens_path']} ({report['tokens_count']} issued, mode={tok_mode or 'n/a'})")
+                print(f"  Detected CLIs: {', '.join(found_bins) if found_bins else '(none on PATH)'}")
+            return 0
+
         if args.url:
             client = HTTPClient(args.url, args.token)
             if args.cmd == "list":

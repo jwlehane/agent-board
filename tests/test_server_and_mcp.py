@@ -216,6 +216,19 @@ class TestServerAndMCP(unittest.TestCase):
         self.assertEqual(res_show.returncode, 0, res_show.stderr)
         self.assertEqual(json.loads(res_show.stdout)["task"]["title"], "CLI task")
 
+        # Doctor diagnostics redact secret tokens and verify live /health
+        res_doc = subprocess.run(
+            [str(REPO_DIR / "scripts/agent-board"), "--url", self.base, "--token", self.admin_tok, "--json", "doctor"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_doc.returncode, 0, res_doc.stderr)
+        self.assertNotIn(self.admin_tok, res_doc.stdout)
+        doc = json.loads(res_doc.stdout)
+        self.assertTrue(doc["health_ok"])
+        self.assertTrue(doc["token_configured"])
+
 
 if __name__ == "__main__":
     unittest.main()

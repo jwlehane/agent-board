@@ -44,6 +44,14 @@ This initializes the SQLite database (`~/.local/share/agent-board/board.db`), mi
 
 Open `http://127.0.0.1:8731` in your browser to view the Kanban board, mint worker tokens, and configure remote access.
 
+### macOS or Linux Without `systemd` (or Zero-Footprint Preview)
+```bash
+git clone https://github.com/jwlehane/agent-board.git ~/projects/agent-board
+cd ~/projects/agent-board
+python3 -m board.server --host 127.0.0.1 --port 8731 --local-admin
+```
+Then open `http://127.0.0.1:8731` in your browser and click **Load Sample Board**.
+
 ---
 
 ## Adding Worker Machines (Any Brand / Any OS)
@@ -112,6 +120,20 @@ agent-board workers
 - **Hashed Token Storage:** Only SHA-256 hashes and non-secret prefixes are stored in `tokens.json` (`0600`). Raw `abt_*` tokens are displayed once at issuance.
 - **Strict Role Scoping:** Lane tokens can only read, claim, comment, handoff, or complete tasks in their authorized roles. Cross-lane access and `gate`-tier approvals require an admin token.
 - **Safe Defaults:** Binds to `127.0.0.1` by default; `local-admin` loopback bypass automatically disables itself if reverse-proxy headers (`X-Forwarded-For`, `CF-Connecting-IP`) are present. Harness adapters do **not** skip permission prompts unless explicitly opted in.
+
+---
+
+## Troubleshooting & Diagnostics
+
+Run the built-in diagnostic command (automatically redacts all tokens and secrets) to check your environment, database, permissions, and server health:
+```bash
+agent-board doctor
+```
+
+Common quick fixes:
+- **Browser shows "Authentication required" on localhost:** Make sure you opened `http://127.0.0.1:8731` (or `http://localhost:8731`) directly, or paste the initial admin token from `~/.config/agent-board/admin.token`.
+- **Cloud MCP agent (Claude Duet/Web, Devin) cannot reach `/mcp`:** Cloud agents require a public HTTPS URL. Open the **Setup & DNS** tab in the Web UI for copy-pasteable Cloudflare Tunnel or Tailscale Funnel commands.
+- **Desktop/IDE agent (Claude Desktop, Cursor, Windsurf) on a private network:** Use the local `agent-board-mcp` stdio bridge instead of exposing a public tunnel.
 
 ---
 
