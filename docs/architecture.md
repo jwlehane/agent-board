@@ -40,4 +40,6 @@ flowchart LR
 
 ---
 
-<sub>Provenance: Created with Google Antigravity Assistant • Origin host: `jlc-googlebook` • Timestamp: `2026-12-05T19:12:00Z` • Conversation ID: `8e542eca-25e2-4fe4-90ca-84ae01523612`</sub>
+Created by **JLC** ([johnnylehane.com](https://johnnylehane.com))
+
+<!-- Provenance: Created with Google Antigravity Assistant | Origin host: jlc-googlebook | Updated: 2026-12-06T20:25:00Z | Conversation ID: 8e542eca-25e2-4fe4-90ca-84ae01523612 -->
