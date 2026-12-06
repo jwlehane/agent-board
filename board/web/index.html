@@ -55,7 +55,7 @@
       padding: 0.9rem clamp(0.75rem, 2.2vw, 1.75rem) 2rem;
     }
 
-    .shell { max-inline-size: 1440px; margin-inline: auto; display: grid; gap: 1rem; }
+    .shell { inline-size: 100%; max-inline-size: 1440px; margin-inline: auto; display: grid; gap: 1rem; min-inline-size: 0; }
 
     header.topbar {
       display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem;
@@ -104,25 +104,74 @@
     .field textarea { min-block-size: 84px; resize: vertical; font-family: var(--font-sans); }
 
     /* Kanban Columns */
+    .mobile-col-bar {
+      display: none;
+      gap: 0.4rem;
+      overflow-x: auto;
+      overscroll-behavior-x: contain;
+      padding-block: 0.1rem;
+      min-inline-size: 0;
+    }
+    .mobile-col-btn {
+      appearance: none; cursor: pointer; font-family: inherit; font-size: 0.78rem; font-weight: 600;
+      border: 1px solid var(--border); background: var(--surface); color: var(--muted);
+      border-radius: 999px; padding: 0.35rem 0.75rem; white-space: nowrap; flex: 0 0 auto;
+      transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
+    }
+    .mobile-col-btn:hover { border-color: var(--accent); color: var(--text); }
+    .mobile-col-btn[aria-pressed="true"] {
+      background: color-mix(in srgb, var(--accent) 18%, var(--surface-2));
+      border-color: var(--accent); color: var(--accent);
+    }
     .kanban {
       display: grid; gap: 0.85rem;
-      grid-template-columns: repeat(auto-fit, minmax(min(100%, 245px), 1fr));
+      grid-template-columns: repeat(5, minmax(0, 1fr));
       align-items: start;
+      min-inline-size: 0;
     }
     .col {
       background: var(--surface); border: 1px solid var(--border);
       border-radius: var(--radius); padding: 0.75rem; display: grid; gap: 0.6rem;
+      min-inline-size: 0;
     }
     .col-head { display: flex; align-items: center; justify-content: space-between; gap: 0.4rem; }
     .col-head h2 { margin: 0; font-size: 0.88rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+    .col-cards {
+      display: grid; gap: 0.55rem; align-content: start;
+      max-block-size: calc(100dvh - 240px);
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      padding-inline-end: 2px;
+      min-inline-size: 0;
+    }
     .task-card {
       background: var(--surface-2); border: 1px solid var(--border);
       border-radius: 10px; padding: 0.7rem 0.75rem; display: grid; gap: 0.4rem;
       cursor: pointer; text-align: start; color: inherit; font-family: inherit;
+      min-inline-size: 0; inline-size: 100%; overflow: hidden;
     }
     .task-card:hover { border-color: var(--accent); }
-    .task-title { margin: 0; font-size: 0.86rem; font-weight: 650; }
-    .task-meta { display: flex; flex-wrap: wrap; gap: 0.35rem; align-items: center; font-size: 0.72rem; color: var(--muted); font-family: var(--font-mono); }
+    .task-title {
+      margin: 0; font-size: 0.86rem; font-weight: 650;
+      overflow-wrap: anywhere; word-break: break-word; line-height: 1.35;
+    }
+    .task-meta {
+      display: flex; flex-wrap: wrap; gap: 0.35rem; align-items: center;
+      font-size: 0.72rem; color: var(--muted); font-family: var(--font-mono);
+      min-inline-size: 0;
+    }
+    .task-meta > * {
+      max-inline-size: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .task-meta .pill { display: inline-block; }
+    .btn-show-more { inline-size: 100%; text-align: center; }
+
+    @media (max-width: 959px) {
+      .mobile-col-bar { display: flex; }
+      .kanban { grid-template-columns: minmax(0, 1fr); }
+      .kanban .col[data-mobile-hidden="true"] { display: none; }
+      .col-cards { max-block-size: none; overflow-y: visible; padding-inline-end: 0; }
+    }
 
     /* Cards & Tables */
     .card {
@@ -224,6 +273,7 @@
         <h1>Agent Board</h1>
         <p id="subtitle">Vendor-Agnostic Multi-Agent Kanban, Worker Monitor &amp; MCP Bridge</p>
       </div>
+      <a id="update-pill" class="pill" data-tone="warn" hidden target="_blank" rel="noopener" style="text-decoration:none" title="Run 'agent-board update' on your server to upgrade"></a>
       <nav class="tabs" role="tablist" aria-label="Main views">
         <button type="button" class="tab-btn" role="tab" data-tab="board" aria-selected="true">Board</button>
         <button type="button" class="tab-btn" role="tab" data-tab="workers" aria-selected="false">Workers</button>
@@ -257,6 +307,7 @@
           <button type="button" class="btn" id="btn-welcome-worker">Add a Worker</button>
         </div>
       </div>
+      <div class="mobile-col-bar" id="mobile-col-bar" role="group" aria-label="Select Kanban column"></div>
       <div class="kanban" id="kanban-grid"></div>
     </section>
 
@@ -678,6 +729,9 @@
     let awTypeFilter = 'all';
     let isAdmin = false;
     let toastTimer = null;
+    let activeMobileCol = null;
+    let userPickedMobileCol = false;
+    let doneLimit = 15;
 
     function showToast(msg) {
       const el = document.getElementById('toast');
@@ -748,10 +802,30 @@ Authorization: Bearer abt_<your-scoped-token>`;
     function renderBoard() {
       const filter = (document.getElementById('filter-role').value || '').trim().toLowerCase();
       const filtered = filter ? currentTasks.filter((t) => (t.role || '').toLowerCase().includes(filter)) : currentTasks;
+
+      const byStatus = Object.fromEntries(COLUMNS.map(([status]) => [status, []]));
+      for (const t of filtered) {
+        if (byStatus[t.status]) byStatus[t.status].push(t);
+      }
+
+      if (!userPickedMobileCol && activeMobileCol === null && filtered.length > 0) {
+        const preferredOrder = ['running', 'review', 'blocked', 'ready', 'done'];
+        activeMobileCol = preferredOrder.find((s) => byStatus[s].length > 0) || 'ready';
+      }
+      const selectedCol = activeMobileCol || 'ready';
+
+      const mobileBar = document.getElementById('mobile-col-bar');
+      mobileBar.innerHTML = COLUMNS.map(([status, label]) => {
+        const count = byStatus[status].length;
+        const pressed = status === selectedCol ? 'true' : 'false';
+        return `<button type="button" class="mobile-col-btn" data-mobile-col="${status}" aria-pressed="${pressed}">${label} (${count})</button>`;
+      }).join('');
+
       const grid = document.getElementById('kanban-grid');
       grid.innerHTML = COLUMNS.map(([status, label]) => {
-        const items = filtered.filter((t) => t.status === status);
-        const cards = items.map((t) => {
+        const items = byStatus[status];
+        const visibleItems = status === 'done' ? items.slice(0, doneLimit) : items;
+        const cards = visibleItems.map((t) => {
           const tierTone = t.tier === 'gate' ? 'warn' : 'ok';
           return `<button type="button" class="task-card" data-task-id="${esc(t.id)}">
             <p class="task-title">${esc(t.title)}</p>
@@ -763,9 +837,16 @@ Authorization: Bearer abt_<your-scoped-token>`;
             </div>
           </button>`;
         }).join('') || `<div style="font-size:0.78rem;color:var(--muted);padding:0.4rem">Empty</div>`;
-        return `<section class="col">
+        const showMore = status === 'done' && items.length > doneLimit
+          ? `<button type="button" class="btn btn-show-more" data-done-more="1">Show 25 more (${items.length - doneLimit} remaining)</button>`
+          : '';
+        const mobileHidden = status !== selectedCol ? 'true' : 'false';
+        return `<section class="col" data-col-status="${status}" data-mobile-hidden="${mobileHidden}">
           <div class="col-head"><h2>${label}</h2><span class="pill">${items.length}</span></div>
-          ${cards}
+          <div class="col-cards">
+            ${cards}
+            ${showMore}
+          </div>
         </section>`;
       }).join('');
       document.getElementById('board-summary').textContent = `${filtered.length} task(s)`;
@@ -951,6 +1032,14 @@ Authorization: Bearer abt_<your-scoped-token>`;
         publicUrl = me.public_url || window.location.origin;
         document.getElementById('tokens-card').hidden = !isAdmin;
         document.getElementById('btn-add-worker').hidden = !isAdmin;
+        const updatePill = document.getElementById('update-pill');
+        if (me.update && me.update.update_available) {
+          updatePill.textContent = `Update ${me.update.latest} available`;
+          updatePill.href = me.update.url || '#';
+          updatePill.hidden = false;
+        } else {
+          updatePill.hidden = true;
+        }
 
         const [tRes, wRes] = await Promise.all([api('GET', '/api/tasks'), api('GET', '/api/workers')]);
         currentTasks = tRes.tasks || [];
@@ -1040,7 +1129,21 @@ Authorization: Bearer abt_<your-scoped-token>`;
       }
     });
 
+    document.getElementById('mobile-col-bar').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-mobile-col]');
+      if (!btn) return;
+      activeMobileCol = btn.dataset.mobileCol;
+      userPickedMobileCol = true;
+      renderBoard();
+    });
+
     document.getElementById('kanban-grid').addEventListener('click', (e) => {
+      const moreBtn = e.target.closest('[data-done-more]');
+      if (moreBtn) {
+        doneLimit += 25;
+        renderBoard();
+        return;
+      }
       const card = e.target.closest('[data-task-id]');
       if (card) openTaskDetail(card.dataset.taskId);
     });

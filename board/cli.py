@@ -19,8 +19,10 @@ import argparse
 import json
 import os
 import platform
+import shlex
 import shutil
 import stat
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -29,8 +31,10 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from board import __version__
-from board.store import BoardError, BoardStore, default_db_path
+from board.migrations import run_migrations
+from board.store import SCHEMA_PATH, BoardError, BoardStore, default_db_path
 from board.tokens import default_tokens_path, issue_token, list_tokens, revoke_token
+from board.updater import check_for_update
 
 
 def load_worker_config() -> Dict[str, Any]:
@@ -106,6 +110,28 @@ def _print_out(data: Any, as_json: bool) -> None:
         print(json.dumps(data, indent=2))
 
 
+def _print_issued_token(token: str, board_url: str, roles: str, harness: str, label: str) -> None:
+    url = (board_url or os.environ.get("AGENT_BOARD_PUBLIC_URL") or "http://127.0.0.1:8731").rstrip("/")
+    role_list = [r.strip() for r in (roles or "general").split(",") if r.strip()]
+    primary_role = role_list[0] if role_list else "general"
+    fallbacks = ",".join(role_list[1:]) if len(role_list) > 1 else ""
+    worker_id = label.strip() if label and label.strip() else f"worker-{harness}"
+    cmd_parts = [
+        "bash worker-install.sh",
+        f"--url {shlex.quote(url)}",
+        f"--token {shlex.quote(token)}",
+        f"--worker-id {shlex.quote(worker_id)}",
+        f"--role {shlex.quote(primary_role)}",
+    ]
+    if fallbacks:
+        cmd_parts.append(f"--fallbacks {shlex.quote(fallbacks)}")
+    cmd_parts.append(f"--harness {shlex.quote(harness or 'generic')}")
+    print(token)
+    print()
+    print("# Connect a worker with this token:")
+    print(" ".join(cmd_parts))
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     cfg = load_worker_config()
     p = argparse.ArgumentParser(prog="agent-board", description="Vendor-agnostic multi-agent Kanban CLI")
@@ -178,6 +204,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     sub.add_parser("workers", help="List connected worker nodes")
     sub.add_parser("doctor", help="Run environment, config, and connectivity diagnostics (redacts secrets)")
 
+    sp_mig = sub.add_parser("migrate", help="Apply pending SQLite schema migrations")
+    sp_mig.add_argument("--dry-run", action="store_true", help="Show pending migrations without modifying the database")
+
+    sp_upd = sub.add_parser("update", help="Pull latest release, run migrations, and restart services")
+    sp_upd.add_argument("--force", action="store_true", help="Proceed even if the git working tree has uncommitted changes")
+
     sp_whb = sub.add_parser("worker-heartbeat", help="Report worker liveness and pull desired config")
     sp_whb.add_argument("--worker-id", required=True)
     sp_whb.add_argument("--hostname", default="")
@@ -202,6 +234,43 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     args = p.parse_args(argv)
     try:
+        if args.cmd == "migrate":
+            db_p = Path(args.db) if args.db else default_db_path()
+            res = run_migrations(db_p, SCHEMA_PATH, dry_run=args.dry_run)
+            if args.as_json:
+                print(json.dumps(res, indent=2))
+            else:
+                if args.dry_run:
+                    pending = res.get("pending", [])
+                    print(f"SQLite schema version: v{res['current_version']} (dry-run)")
+                    if pending:
+                        print("Pending migrations:")
+                        for m in pending:
+                            print(f"  v{m['version']}: {m['name']}")
+                    else:
+                        print("No pending migrations.")
+                else:
+                    applied = res.get("applied", [])
+                    if res.get("backup_path"):
+                        print(f"Backup created: {res['backup_path']}")
+                    if applied:
+                        for m in applied:
+                            print(f"Applied v{m['version']}: {m['name']}")
+                    else:
+                        print("Database schema is already up to date.")
+                    print(f"Current schema version: v{res['current_version']}")
+            return 0
+
+        if args.cmd == "update":
+            update_script = Path(__file__).resolve().parent.parent / "update.sh"
+            if not update_script.is_file():
+                raise BoardError(f"Update script not found: {update_script}", 404)
+            cmd = ["bash", str(update_script)]
+            if args.force:
+                cmd.append("--force")
+            proc = subprocess.run(cmd)
+            return proc.returncode
+
         if args.cmd == "doctor":
             db_p = Path(args.db) if args.db else default_db_path()
             tok_p = default_tokens_path()
@@ -220,6 +289,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 b for b in ("claude", "agy", "agy-headless", "codex", "aider", "opencode", "muse", "cloudflared", "tailscale")
                 if shutil.which(b)
             ]
+            upd = check_for_update(__version__)
             report = {
                 "version": __version__,
                 "python": platform.python_version(),
@@ -237,6 +307,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "health_detail": health_detail[:200],
                 "detected_binaries": found_bins,
                 "worker_config_loaded": bool(cfg),
+                "update": upd,
             }
             if args.as_json:
                 print(json.dumps(report, indent=2))
@@ -250,6 +321,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(f"  SQLite DB:     {report['db_path']} ({'exists' if report['db_exists'] else 'not created yet'})")
                 print(f"  Tokens File:   {report['tokens_path']} ({report['tokens_count']} issued, mode={tok_mode or 'n/a'})")
                 print(f"  Detected CLIs: {', '.join(found_bins) if found_bins else '(none on PATH)'}")
+                if upd.get("disabled"):
+                    print("  Updates:       disabled (AGENT_BOARD_NO_UPDATE_CHECK)")
+                elif upd.get("update_available"):
+                    print(f"  Updates:       v{upd['latest']} available -> {upd.get('url', '')} (run: agent-board update)")
+                elif upd.get("checked"):
+                    print(f"  Updates:       up to date (latest v{upd.get('latest')})")
+                else:
+                    print("  Updates:       check skipped (offline or unavailable)")
             return 0
 
         if args.url:
@@ -347,7 +426,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                         "/api/tokens",
                         {"roles": args.roles, "harness": args.harness, "label": args.label, "admin": args.admin},
                     )
-                    print(res["token"] if not args.as_json else json.dumps(res, indent=2))
+                    if args.as_json:
+                        print(json.dumps(res, indent=2))
+                    else:
+                        _print_issued_token(res["token"], args.url, args.roles, args.harness, args.label)
                 elif args.tok_cmd == "list":
                     res = client._req("GET", "/api/tokens")
                     _print_out(res.get("tokens", []), args.as_json)
@@ -415,7 +497,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             elif args.cmd == "token":
                 if args.tok_cmd == "issue":
                     res = issue_token(args.roles, args.harness, args.label, args.admin)
-                    print(res["token"] if not args.as_json else json.dumps(res, indent=2))
+                    if args.as_json:
+                        print(json.dumps(res, indent=2))
+                    else:
+                        _print_issued_token(res["token"], args.url, args.roles, args.harness, args.label)
                 elif args.tok_cmd == "list":
                     _print_out(list_tokens(), args.as_json)
                 elif args.tok_cmd == "revoke":

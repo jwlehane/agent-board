@@ -22,6 +22,8 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from board.migrations import run_migrations
+
 SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
 VALID_STATUSES = frozenset({"ready", "running", "review", "blocked", "done"})
 VALID_TIERS = frozenset({"gate", "notify", "silent"})
@@ -60,16 +62,8 @@ class BoardStore:
         return conn
 
     def _init_db(self) -> None:
-        schema = SCHEMA_PATH.read_text(encoding="utf-8")
         with self._lock:
-            conn = self._connect()
-            try:
-                conn.executescript(schema)
-                cols = {r["name"] for r in conn.execute("PRAGMA table_info(workers)").fetchall()}
-                if "agent_type" not in cols:
-                    conn.execute("ALTER TABLE workers ADD COLUMN agent_type TEXT NOT NULL DEFAULT 'cli'")
-            finally:
-                conn.close()
+            run_migrations(self.db_path, SCHEMA_PATH)
 
     def _log_event(
         self,

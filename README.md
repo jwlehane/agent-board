@@ -123,6 +123,31 @@ agent-board workers
 
 ---
 
+## Updating & Schema Migrations
+
+Update to the latest release in one command (checks for a clean git tree, backs up `board.db`, fast-forward pulls `origin/main`, runs any pending SQLite migrations, restarts active systemd user units, and runs `doctor`):
+
+```bash
+agent-board update
+```
+
+Preview or run SQLite schema migrations manually without updating code:
+
+```bash
+agent-board migrate --dry-run
+agent-board migrate
+```
+
+Whenever pending migrations run against an existing database, `agent-board` automatically creates a timestamped backup (`board.db.bak-v<ver>-<ts>`) before applying changes.
+
+By default, `GET /api/me` and `agent-board doctor` perform a passive GitHub release check cached for 24 hours (failing open when offline). To disable update checks completely:
+
+```bash
+export AGENT_BOARD_NO_UPDATE_CHECK=1
+```
+
+---
+
 ## Troubleshooting & Diagnostics
 
 Run the built-in diagnostic command (automatically redacts all tokens and secrets) to check your environment, database, permissions, and server health:

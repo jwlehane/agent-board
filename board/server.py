@@ -43,6 +43,7 @@ from board.mcp import (
 )
 from board.store import BoardError, BoardStore, default_db_path
 from board.tokens import authorized_for_role, default_tokens_path, issue_token, list_tokens, revoke_token
+from board.updater import check_for_update
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 
@@ -185,7 +186,15 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 ident = self._require_auth(allow_local_ui=True)
                 if not ident:
                     return
-                self._send_json(HTTPStatus.OK, {"identity": ident, "public_url": self._base_url()})
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "identity": ident,
+                        "public_url": self._base_url(),
+                        "version": __version__,
+                        "update": check_for_update(__version__),
+                    },
+                )
                 return
 
             if path == "/api/tasks":
