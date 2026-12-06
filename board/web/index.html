@@ -281,13 +281,17 @@
         <button type="button" class="tab-btn" role="tab" data-tab="workers" aria-selected="false">Workers</button>
         <button type="button" class="tab-btn" role="tab" data-tab="setup" aria-selected="false">Setup &amp; DNS</button>
         <button type="button" class="btn" id="btn-help" title="Documentation &amp; shortcuts (?)">? Docs</button>
+        <button type="button" class="btn" id="btn-signout" hidden title="Clear stored token from this browser">Sign out</button>
         <button type="button" class="btn" id="btn-refresh" title="Refresh now (r)">↻</button>
       </nav>
     </header>
 
     <section class="auth-banner" id="auth-banner" hidden>
       <strong>Authentication required:</strong>
-      <input type="password" id="token-input" placeholder="Paste admin or lane token (abt_...)" style="flex:1 1 240px;padding:0.42rem 0.65rem;border-radius:8px;border:1px solid var(--border);background:var(--surface);color:var(--text);font-family:var(--font-mono)">
+      <input type="password" id="token-input" autocomplete="off" placeholder="Paste admin or lane token (abt_...)" style="flex:1 1 240px;padding:0.42rem 0.65rem;border-radius:8px;border:1px solid var(--border);background:var(--surface);color:var(--text);font-family:var(--font-mono)">
+      <label style="display:inline-flex;align-items:center;gap:0.35rem;font-size:0.8rem;cursor:pointer;white-space:nowrap">
+        <input type="checkbox" id="auth-remember"> Remember on this browser
+      </label>
       <button type="button" class="btn btn-primary" id="btn-save-token">Connect</button>
     </section>
 
@@ -723,7 +727,12 @@
       { id: 'copilot-cloud', name: 'GitHub Copilot Coding Agent (Cloud)', type: 'cloud', desc: 'Cloud GitHub agent. Connects over HTTPS to /mcp with a scoped Bearer token.' },
     ];
 
-    let authToken = sessionStorage.getItem('agent_board_token') || '';
+    let authToken = sessionStorage.getItem('agent_board_token') || localStorage.getItem('agent_board_token') || '';
+    function syncSignoutBtn() {
+      const btn = document.getElementById('btn-signout');
+      if (btn) btn.hidden = !authToken;
+    }
+    syncSignoutBtn();
     let publicUrl = window.location.origin;
     let currentTasks = [];
     let currentWorkers = [];
@@ -1101,7 +1110,24 @@ Authorization: Bearer abt_<your-scoped-token>`;
 
     document.getElementById('btn-save-token').addEventListener('click', () => {
       authToken = document.getElementById('token-input').value.trim();
-      sessionStorage.setItem('agent_board_token', authToken);
+      const remember = document.getElementById('auth-remember').checked;
+      sessionStorage.removeItem('agent_board_token');
+      localStorage.removeItem('agent_board_token');
+      if (authToken) {
+        if (remember) localStorage.setItem('agent_board_token', authToken);
+        else sessionStorage.setItem('agent_board_token', authToken);
+      }
+      syncSignoutBtn();
+      refreshAll();
+    });
+
+    document.getElementById('btn-signout').addEventListener('click', () => {
+      authToken = '';
+      sessionStorage.removeItem('agent_board_token');
+      localStorage.removeItem('agent_board_token');
+      document.getElementById('token-input').value = '';
+      syncSignoutBtn();
+      showToast('Signed out — token cleared');
       refreshAll();
     });
 
