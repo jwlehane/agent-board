@@ -41,15 +41,16 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -z "$BOARD_URL" || -z "$TOKEN" ]]; then
-  echo "Usage: bash worker-install.sh --url <BOARD_URL> --token <abt_...> [--worker-id NAME] [--role ROLES] [--harness agy|claude|codex|gemini|custom]" >&2
+  echo "Usage: bash worker-install.sh --url <BOARD_URL> --token <abt_...> [--worker-id NAME] [--role ROLES] [--harness agy|claude|codex|aider|opencode|muse|custom]" >&2
   exit 2
 fi
 
-chmod +x "$REPO_DIR/scripts/agent-board" "$REPO_DIR/scripts/agent-worker.sh" "$REPO_DIR/adapters/"*.sh
+chmod +x "$REPO_DIR/scripts/agent-board" "$REPO_DIR/scripts/agent-board-mcp" "$REPO_DIR/scripts/agent-worker.sh" "$REPO_DIR/adapters/"*.sh
 
 CFG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/agent-board"
 mkdir -p "$HOME/.local/bin" "$CFG_DIR"
 ln -sf "$REPO_DIR/scripts/agent-board" "$HOME/.local/bin/agent-board"
+ln -sf "$REPO_DIR/scripts/agent-board-mcp" "$HOME/.local/bin/agent-board-mcp"
 ln -sf "$REPO_DIR/scripts/agent-worker.sh" "$HOME/.local/bin/agent-worker"
 
 CFG_FILE="$CFG_DIR/worker.json"

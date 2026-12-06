@@ -9,7 +9,7 @@ A lightweight, **vendor-agnostic multi-agent Kanban board, worker fleet monitor,
 
 See also: [Architecture](docs/architecture.md) • [Writing Harness Adapters](docs/adapters.md) • [Security Policy](SECURITY.md) • [Contributing](CONTRIBUTING.md)
 
-Coordinate **any** mix of CLI and MCP-capable AI agents (**Claude Code**, **Claude web/mobile**, **Codex CLI**, **Gemini CLI**, **Google Antigravity CLI**, **Aider**, **OpenCode**, or custom scripts) across **different machines** (laptops, home servers, Chromeboxes, Android Linux VMs, or cloud runners)—with **no single vendor or orchestrator required**.
+Coordinate **any** mix of CLI, GUI/IDE, and cloud AI agents (**Claude Code CLI & GUI**, **Claude Duet / Web / Mobile**, **Cursor**, **Windsurf**, **OpenAI Codex**, **Devin**, **Google Antigravity**, **Aider**, **OpenCode**, **Cline**, **GitHub Copilot**, **Muse**, or custom scripts) across **different machines**—with **no single vendor or orchestrator required**.
 
 ---
 
@@ -62,12 +62,17 @@ bash worker-install.sh \
   --repo "$HOME/projects/my-app"
 ```
 
-Supported built-in harness adapters in `adapters/`:
-- `agy` — Google Antigravity CLI (`agy-headless` or `agy`)
+Supported built-in CLI harness adapters in `adapters/`:
 - `claude` — Anthropic Claude Code CLI (`claude`)
+- `agy` — Google Antigravity CLI (`agy-headless` or `agy`)
 - `codex` — OpenAI Codex CLI (`codex`)
-- `gemini` — Google Gemini CLI (`gemini`)
+- `aider` — Aider CLI (`aider`)
+- `opencode` — OpenCode CLI (`opencode`)
+- `muse` — Muse CLI/agent worker (`muse` or `MUSE_CMD`)
 - `custom` — Any CLI agent or script via `CUSTOM_AGENT_CMD`
+
+### Connecting GUI / IDE Agents Privately (No Public Tunnel Needed)
+For local desktop/IDE agents (**Claude Desktop / Claude Code GUI**, **Cursor**, **Windsurf**, **Cline / Roo Code**, **GitHub Copilot IDE**, **Antigravity IDE**), `install.sh` and `worker-install.sh` install the local `agent-board-mcp` stdio bridge (`~/.local/bin/agent-board-mcp`). Point your editor's MCP config at `agent-board-mcp` with `AGENT_BOARD_URL` (localhost or Tailscale) and `AGENT_BOARD_TOKEN`—the **Add Worker / Connect Agent** modal generates the exact JSON snippet for you.
 
 To run a single pull cycle manually (for laptops or CI runners without a persistent timer):
 ```bash

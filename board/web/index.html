@@ -178,6 +178,24 @@
       border-radius: var(--radius); padding: 0.85rem 1rem;
       display: flex; flex-wrap: wrap; align-items: center; gap: 0.65rem;
     }
+    .desc { margin: 0; font-size: 0.8rem; color: var(--muted); }
+    .chip-group { display: inline-flex; flex-wrap: wrap; gap: 0.3rem; }
+    .chip {
+      appearance: none; cursor: pointer; font-family: inherit; font-size: 0.74rem; font-weight: 600;
+      border: 1px solid var(--border); background: var(--surface-2); color: var(--muted);
+      border-radius: 999px; padding: 0.22rem 0.65rem;
+    }
+    .chip[aria-pressed="true"] {
+      color: var(--accent); border-color: var(--accent);
+      background: color-mix(in srgb, var(--accent) 14%, var(--surface-2));
+    }
+    details.tip-box {
+      border: 1px solid var(--border); border-radius: 10px;
+      background: var(--surface-2); padding: 0.55rem 0.8rem; font-size: 0.8rem;
+    }
+    details.tip-box summary { cursor: pointer; font-weight: 650; color: var(--text); user-select: none; }
+    details.tip-box p, details.tip-box ul { margin: 0.45rem 0 0; color: var(--muted); }
+    .docs-tabs { display: flex; flex-wrap: wrap; gap: 0.35rem; border-block-end: 1px solid var(--border); padding-block-end: 0.65rem; }
     .code-wrap { position: relative; }
     .copy-btn {
       position: absolute; inset-block-start: 0.4rem; inset-inline-end: 0.45rem;
@@ -210,7 +228,7 @@
         <button type="button" class="tab-btn" role="tab" data-tab="board" aria-selected="true">Board</button>
         <button type="button" class="tab-btn" role="tab" data-tab="workers" aria-selected="false">Workers</button>
         <button type="button" class="tab-btn" role="tab" data-tab="setup" aria-selected="false">Setup &amp; DNS</button>
-        <button type="button" class="btn" id="btn-help" title="Keyboard shortcuts (?)">?</button>
+        <button type="button" class="btn" id="btn-help" title="Documentation &amp; shortcuts (?)">? Docs</button>
         <button type="button" class="btn" id="btn-refresh" title="Refresh now (r)">↻</button>
       </nav>
     </header>
@@ -227,6 +245,7 @@
         <button type="button" class="btn btn-primary" id="btn-new-task">+ New Task</button>
         <input type="search" id="filter-role" placeholder="Filter by role (e.g. backend, review)">
         <span class="pill" id="board-summary">Loading...</span>
+        <span class="desc" style="margin-inline-start:auto">Click any card to view handoffs, comments, or approve gate-tier tasks.</span>
       </div>
       <div class="welcome-box" id="welcome-box" hidden>
         <div>
@@ -245,16 +264,34 @@
     <section id="panel-workers" class="shell" style="gap:0.85rem" hidden>
       <div class="card">
         <div class="card-head">
-          <h2>Connected Workers</h2>
+          <div>
+            <h2>Connected Workers &amp; Agents</h2>
+            <p class="desc">Monitor live status, uptime, last action, and RAM across CLI pull-workers, local GUI/IDE editors, and cloud MCP agents.</p>
+          </div>
           <div class="toolbar">
-            <button type="button" class="btn btn-primary" id="btn-add-worker">+ Add Worker / Mint Token</button>
+            <div class="chip-group" id="worker-type-filter" role="group" aria-label="Filter workers by type">
+              <button type="button" class="chip" data-wtype="all" aria-pressed="true">All</button>
+              <button type="button" class="chip" data-wtype="cli" aria-pressed="false">CLI</button>
+              <button type="button" class="chip" data-wtype="gui" aria-pressed="false">GUI / IDE</button>
+              <button type="button" class="chip" data-wtype="cloud" aria-pressed="false">Cloud</button>
+            </div>
+            <button type="button" class="btn btn-primary" id="btn-add-worker">+ Add Worker / Connect Agent</button>
           </div>
         </div>
+        <details class="tip-box">
+          <summary>How CLI vs. GUI/IDE vs. Cloud agents connect</summary>
+          <ul style="padding-inline-start:1.2rem;display:grid;gap:0.3rem">
+            <li><strong>CLI Workers</strong> (Claude Code CLI, Antigravity CLI, Codex CLI, Aider, OpenCode, Muse): Run <code>worker-install.sh</code> on any machine to pull tasks autonomously over HTTP or Tailscale—zero open inbound ports.</li>
+            <li><strong>GUI / IDE Agents</strong> (Claude Code GUI / Desktop, Cursor, Windsurf, Cline, Copilot IDE): Connect privately via the local <code>agent-board-mcp</code> stdio bridge (no public URL needed) or Streamable HTTP.</li>
+            <li><strong>Cloud / Hosted Agents</strong> (Claude Duet / Web / Mobile, Devin, OpenAI Codex Web): Connect over HTTPS to <code>/mcp</code> using OAuth 2.1 + PKCE or a scoped bearer token (see <strong>Setup &amp; DNS</strong>).</li>
+          </ul>
+        </details>
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
                 <th>Worker</th>
+                <th>Type</th>
                 <th>Status</th>
                 <th>Harness</th>
                 <th>Roles / Fallbacks</th>
@@ -434,53 +471,84 @@
     </div>
   </dialog>
 
-  <!-- ADD WORKER / MINT TOKEN MODAL -->
+  <!-- ADD WORKER / CONNECT AGENT MODAL -->
   <dialog id="add-worker-dialog" class="modal" aria-labelledby="aw-title">
     <form class="modal-inner" id="add-worker-form">
       <div class="modal-head">
-        <h3 id="aw-title">Add Worker / Issue Scoped Token</h3>
+        <h3 id="aw-title">Add Worker / Connect Agent</h3>
         <button type="button" class="btn btn-sm" data-close="add-worker-dialog">Close</button>
       </div>
       <div class="modal-body">
+        <div class="toolbar" style="justify-content:space-between">
+          <span class="desc">Filter agent catalog by surface:</span>
+          <div class="chip-group" id="aw-type-filter" role="group" aria-label="Filter agent brands">
+            <button type="button" class="chip" data-awtype="all" aria-pressed="true">All</button>
+            <button type="button" class="chip" data-awtype="cli" aria-pressed="false">CLI Workers</button>
+            <button type="button" class="chip" data-awtype="gui" aria-pressed="false">GUI / IDE</button>
+            <button type="button" class="chip" data-awtype="cloud" aria-pressed="false">Cloud / Web</button>
+          </div>
+        </div>
         <div class="grid-2">
           <div class="field">
-            <label for="aw-label">Worker Label</label>
-            <input id="aw-label" required placeholder="e.g. macbook-claude or chromebox-agy">
+            <label for="aw-label">Agent / Worker Label</label>
+            <input id="aw-label" required placeholder="e.g. macbook-claude, cursor-ide, claude-duet">
           </div>
           <div class="field">
-            <label for="aw-harness">Harness / Agent Brand</label>
-            <select id="aw-harness">
-              <option value="agy">agy (Google Antigravity CLI)</option>
-              <option value="claude">claude (Claude Code CLI)</option>
-              <option value="codex">codex (OpenAI Codex CLI)</option>
-              <option value="gemini">gemini (Gemini CLI)</option>
-              <option value="mcp">mcp (Hosted / Web / Mobile MCP Agent)</option>
-              <option value="custom">custom (Any CLI / Script)</option>
-            </select>
+            <label for="aw-harness">Agent / Harness Brand</label>
+            <select id="aw-harness"></select>
           </div>
           <div class="field">
             <label for="aw-roles">Authorized Roles (comma-separated)</label>
             <input id="aw-roles" value="general" required>
           </div>
           <div class="field">
-            <label for="aw-admin">Scope</label>
+            <label for="aw-admin">Token Scope</label>
             <select id="aw-admin">
-              <option value="0">Lane-scoped (recommended for workers)</option>
-              <option value="1">Admin (cross-lane + approve gates)</option>
+              <option value="0">Lane-scoped (recommended for workers &amp; agents)</option>
+              <option value="1">Admin (cross-lane + approve gate tasks)</option>
             </select>
           </div>
         </div>
-        <div id="aw-result" hidden style="display:grid;gap:0.6rem">
-          <p style="margin:0;font-size:0.82rem;color:var(--ok);font-weight:600">Token minted (copy now — it will not be shown again):</p>
+        <p class="desc" id="aw-agent-desc" style="padding:0.5rem 0.7rem;border:1px solid var(--border);border-radius:8px;background:var(--surface-2)"></p>
+        <div id="aw-result" hidden style="display:grid;gap:0.65rem">
+          <p style="margin:0;font-size:0.82rem;color:var(--ok);font-weight:600">Scoped token minted (copy now — it will not be shown again):</p>
           <div class="code-wrap">
             <button type="button" class="btn copy-btn" data-copy="aw-token-out">Copy</button>
             <pre class="codebox" id="aw-token-out"></pre>
           </div>
-          <p style="margin:0;font-size:0.8rem;color:var(--muted)">One-line worker setup command:</p>
-          <div class="code-wrap">
-            <button type="button" class="btn copy-btn" data-copy="aw-cmd-out">Copy</button>
-            <pre class="codebox" id="aw-cmd-out"></pre>
+          <div>
+            <p style="margin:0 0 0.3rem;font-size:0.82rem;font-weight:600" id="aw-primary-label">Suggested Setup:</p>
+            <div class="code-wrap">
+              <button type="button" class="btn copy-btn" data-copy="aw-primary-out">Copy</button>
+              <pre class="codebox" id="aw-primary-out"></pre>
+            </div>
           </div>
+          <details class="tip-box" id="aw-other-methods">
+            <summary>Show other connection methods (CLI pull-worker, local stdio MCP, remote HTTPS MCP)</summary>
+            <div style="display:grid;gap:0.6rem;margin-block-start:0.55rem">
+              <div>
+                <p style="margin:0 0 0.25rem;font-size:0.76rem;font-weight:600">CLI Pull-Worker (worker-install.sh)</p>
+                <div class="code-wrap">
+                  <button type="button" class="btn copy-btn" data-copy="aw-alt-cli">Copy</button>
+                  <pre class="codebox" id="aw-alt-cli"></pre>
+                </div>
+              </div>
+              <div>
+                <p style="margin:0 0 0.25rem;font-size:0.76rem;font-weight:600">Private GUI / IDE Local stdio MCP Bridge (Zero Public Tunnel)</p>
+                <div class="code-wrap">
+                  <button type="button" class="btn copy-btn" data-copy="aw-alt-stdio">Copy</button>
+                  <pre class="codebox" id="aw-alt-stdio"></pre>
+                </div>
+              </div>
+              <div>
+                <p style="margin:0 0 0.25rem;font-size:0.76rem;font-weight:600">Cloud / Remote Streamable HTTP MCP (/mcp)</p>
+                <div class="code-wrap">
+                  <button type="button" class="btn copy-btn" data-copy="aw-alt-http">Copy</button>
+                  <pre class="codebox" id="aw-alt-http"></pre>
+                </div>
+              </div>
+            </div>
+          </details>
         </div>
       </div>
       <div class="modal-foot">
@@ -516,25 +584,54 @@
     </form>
   </dialog>
 
-  <!-- KEYBOARD SHORTCUTS MODAL -->
+  <!-- TABBED DOCUMENTATION & SHORTCUTS MODAL -->
   <dialog id="help-dialog" class="modal" aria-labelledby="help-title">
     <div class="modal-inner">
       <div class="modal-head">
-        <h3 id="help-title">Keyboard Shortcuts &amp; Quick Guide</h3>
+        <h3 id="help-title">Agent Board — Documentation</h3>
         <button type="button" class="btn btn-sm" data-close="help-dialog">Close</button>
       </div>
       <div class="modal-body" style="font-size:0.84rem">
-        <ul style="margin:0;padding-inline-start:1.2rem;display:grid;gap:0.4rem">
-          <li><strong><code>n</code></strong> — Create a new task</li>
-          <li><strong><code>1</code> / <code>2</code> / <code>3</code></strong> — Switch between Board, Workers, and Setup &amp; DNS tabs</li>
-          <li><strong><code>r</code></strong> — Refresh board and worker telemetry</li>
-          <li><strong><code>?</code></strong> — Toggle this shortcuts guide</li>
-          <li><strong><code>Esc</code></strong> — Close any open dialog</li>
-        </ul>
-        <p style="margin:0;color:var(--muted)">Workers poll this board over HTTP/HTTPS or Tailscale with zero open inbound ports. Hosted/cloud agents connect to <code>/mcp</code> via Streamable HTTP MCP (OAuth 2.1 + PKCE or static <code>abt_*</code> bearer token).</p>
+        <div class="docs-tabs" role="tablist" aria-label="Documentation sections">
+          <button type="button" class="chip" data-doc-tab="workflow" aria-pressed="true">Workflow</button>
+          <button type="button" class="chip" data-doc-tab="agents" aria-pressed="false">CLI vs GUI vs Cloud</button>
+          <button type="button" class="chip" data-doc-tab="security" aria-pressed="false">Tokens &amp; Security</button>
+          <button type="button" class="chip" data-doc-tab="shortcuts" aria-pressed="false">Shortcuts</button>
+        </div>
+        <div id="doc-workflow">
+          <p style="margin:0 0 0.5rem">Tasks move through five deterministic states: <code>ready</code> → <code>running</code> → <code>review</code> / <code>blocked</code> / <code>done</code>.</p>
+          <ul style="margin:0;padding-inline-start:1.2rem;display:grid;gap:0.35rem">
+            <li><strong>Atomic Claiming:</strong> Workers claim tasks via <code>POST /api/tasks/next</code> under a SQLite write lock so parallel machines never collide.</li>
+            <li><strong>Lease Heartbeats &amp; Dead-Man's Switch:</strong> Running tasks hold a 15-minute renewable lease. If a laptop sleeps or a worker crashes, expired leases automatically transition to <code>blocked (transient)</code>.</li>
+            <li><strong>Gate Tier (<code>tier=gate</code>):</strong> High-impact tasks cannot be claimed or completed by lane tokens until an admin approves them from the Board UI or CLI.</li>
+          </ul>
+        </div>
+        <div id="doc-agents" hidden>
+          <ul style="margin:0;padding-inline-start:1.2rem;display:grid;gap:0.45rem">
+            <li><strong>CLI Pull-Workers (Autonomous):</strong> Claude Code CLI, Antigravity CLI (<code>agy</code>), Codex CLI, Aider, OpenCode, Muse, or custom scripts. Install with <code>worker-install.sh</code>—no open inbound ports needed.</li>
+            <li><strong>GUI / IDE Agents (Local Desktop):</strong> Claude Desktop / Claude Code (GUI), Cursor, Windsurf, Cline / Roo Code, Copilot IDE, Antigravity IDE. Use the local <code>agent-board-mcp</code> stdio bridge to stay 100% private on localhost/Tailscale, or point directly at <code>/mcp</code>.</li>
+            <li><strong>Cloud / Hosted Agents:</strong> Claude Duet / Web / Mobile, Devin, OpenAI Codex Web / ChatGPT, Copilot Coding Agent. Require a public HTTPS URL (Cloudflare Tunnel or Tailscale Funnel) pointed at <code>/mcp</code> with OAuth 2.1 + PKCE or a scoped bearer token.</li>
+          </ul>
+        </div>
+        <div id="doc-security" hidden>
+          <ul style="margin:0;padding-inline-start:1.2rem;display:grid;gap:0.4rem">
+            <li><strong>SHA-256 Token Registry:</strong> Raw <code>abt_*</code> secrets are shown once at mint time; only hashes and display prefixes are stored in <code>tokens.json</code> (<code>0600</code>).</li>
+            <li><strong>Per-Lane Isolation:</strong> Lane tokens can only list, claim, comment, handoff, or complete tasks matching their authorized roles.</li>
+            <li><strong>Proxy-Safe Local Admin:</strong> Direct loopback requests (<code>127.0.0.1</code>) auto-authenticate only when no reverse-proxy headers (<code>X-Forwarded-For</code>, <code>CF-Connecting-IP</code>) are present.</li>
+          </ul>
+        </div>
+        <div id="doc-shortcuts" hidden>
+          <ul style="margin:0;padding-inline-start:1.2rem;display:grid;gap:0.4rem">
+            <li><strong><code>n</code></strong> — Create a new task</li>
+            <li><strong><code>1</code> / <code>2</code> / <code>3</code></strong> — Switch between Board, Workers, and Setup &amp; DNS tabs</li>
+            <li><strong><code>r</code></strong> — Refresh board and worker telemetry</li>
+            <li><strong><code>?</code></strong> — Toggle this documentation modal</li>
+            <li><strong><code>Esc</code></strong> — Close any open dialog</li>
+          </ul>
+        </div>
       </div>
       <div class="modal-foot">
-        <span class="mono" style="font-size:0.74rem;color:var(--muted)">Zero external dependencies • SQLite WAL</span>
+        <span class="mono" style="font-size:0.74rem;color:var(--muted)">Zero external dependencies • SQLite WAL • Streamable HTTP &amp; stdio MCP</span>
       </div>
     </div>
   </dialog>
@@ -550,10 +647,35 @@
       ['done', 'Done'],
     ];
 
+    const AGENT_CATALOG = [
+      // CLI Pull-Workers
+      { id: 'claude', name: 'Claude Code (CLI)', type: 'cli', desc: 'Anthropic terminal agent. Runs autonomously via worker-install.sh + adapters/claude.sh.' },
+      { id: 'agy', name: 'Google Antigravity CLI (agy)', type: 'cli', desc: 'Antigravity terminal CLI (uses agy-headless automatically if installed). Pulls tasks via adapters/agy.sh.' },
+      { id: 'codex', name: 'OpenAI Codex (CLI)', type: 'cli', desc: 'OpenAI terminal coding agent. Pulls tasks via adapters/codex.sh or connects via codex mcp add.' },
+      { id: 'aider', name: 'Aider (CLI)', type: 'cli', desc: 'Open-source git-native terminal pair programmer. Pulls tasks via adapters/aider.sh.' },
+      { id: 'opencode', name: 'OpenCode (CLI)', type: 'cli', desc: 'Open-source BYO-key terminal coding agent. Pulls tasks via adapters/opencode.sh.' },
+      { id: 'muse', name: 'Muse (CLI / Autonomous)', type: 'cli', desc: 'Persistent CLI/bot worker. Pulls tasks via adapters/muse.sh or direct CLI.' },
+      { id: 'custom', name: 'Custom CLI / Script', type: 'cli', desc: 'Any executable CLI agent or shell script via CUSTOM_AGENT_CMD in adapters/custom.sh.' },
+      // GUI / IDE Agents
+      { id: 'claude-gui', name: 'Claude Code (GUI) / Claude Desktop', type: 'gui', desc: 'Desktop app supporting local stdio MCP (100% private via agent-board-mcp) or Streamable HTTP.' },
+      { id: 'cursor', name: 'Cursor (IDE)', type: 'gui', desc: 'AI-native IDE. Add to .cursor/mcp.json using local agent-board-mcp or Streamable HTTP.' },
+      { id: 'windsurf', name: 'Windsurf (IDE)', type: 'gui', desc: 'Collaborative AI IDE. Connects via local stdio MCP bridge or Streamable HTTP.' },
+      { id: 'cline', name: 'Cline / Roo Code (VS Code / JetBrains)', type: 'gui', desc: 'Open-source editor agent extension. Connects via local stdio MCP or Streamable HTTP.' },
+      { id: 'copilot-ide', name: 'GitHub Copilot (IDE)', type: 'gui', desc: 'VS Code / JetBrains agent mode via .vscode/mcp.json (local stdio or Streamable HTTP).' },
+      { id: 'agy-ide', name: 'Antigravity IDE / App', type: 'gui', desc: 'Antigravity desktop/IDE surface via local stdio MCP or Streamable HTTP.' },
+      // Cloud / Hosted Agents
+      { id: 'claude-duet', name: 'Claude Duet / Web / Mobile (claude.ai)', type: 'cloud', desc: 'Cloud-hosted Claude surface. Requires HTTPS /mcp endpoint (Cloudflare Tunnel / Funnel) using OAuth 2.1.' },
+      { id: 'devin', name: 'Devin (Cognition Cloud)', type: 'cloud', desc: 'Cloud autonomous software engineer. Connects over HTTPS to /mcp with a scoped Bearer token.' },
+      { id: 'codex-web', name: 'OpenAI Codex Web / ChatGPT', type: 'cloud', desc: 'Hosted OpenAI agent surface. Connects over HTTPS to /mcp with OAuth 2.1 or Bearer auth.' },
+      { id: 'copilot-cloud', name: 'GitHub Copilot Coding Agent (Cloud)', type: 'cloud', desc: 'Cloud GitHub agent. Connects over HTTPS to /mcp with a scoped Bearer token.' },
+    ];
+
     let authToken = sessionStorage.getItem('agent_board_token') || '';
     let publicUrl = window.location.origin;
     let currentTasks = [];
     let currentWorkers = [];
+    let workerTypeFilter = 'all';
+    let awTypeFilter = 'all';
     let isAdmin = false;
     let toastTimer = null;
 
@@ -652,13 +774,18 @@ Authorization: Bearer abt_<your-scoped-token>`;
 
     function renderWorkers(workers) {
       currentWorkers = workers;
+      const filtered = workerTypeFilter === 'all'
+        ? workers
+        : workers.filter((w) => (w.agent_type || 'cli') === workerTypeFilter);
       const tbody = document.getElementById('workers-tbody');
-      if (!workers.length) {
-        tbody.innerHTML = `<tr><td colspan="8" style="color:var(--muted);text-align:center;padding:1rem">No workers registered yet. Click "+ Add Worker / Mint Token" to connect your first machine or agent.</td></tr>`;
+      if (!filtered.length) {
+        tbody.innerHTML = `<tr><td colspan="9" style="color:var(--muted);text-align:center;padding:1rem">${workers.length ? 'No workers match the selected type filter.' : 'No workers registered yet. Click "+ Add Worker / Connect Agent" to connect your first machine or agent.'}</td></tr>`;
         return;
       }
-      tbody.innerHTML = workers.map((w) => {
+      const typeLabels = { cli: 'CLI', gui: 'GUI / IDE', cloud: 'Cloud' };
+      tbody.innerHTML = filtered.map((w) => {
         const tone = w.status === 'running' || w.status === 'idle' ? 'ok' : (w.status === 'paused' ? 'warn' : 'danger');
+        const atype = w.agent_type || 'cli';
         const rolesTxt = (w.roles || []).join(', ');
         const fbTxt = (w.fallbacks || []).length ? ` -> ${(w.fallbacks || []).join(', ')}` : '';
         const memTxt = w.mem_avail_mb != null ? `${w.mem_avail_mb} MiB` : '—';
@@ -672,6 +799,7 @@ Authorization: Bearer abt_<your-scoped-token>`;
           : '—';
         return `<tr>
           <td><strong>${esc(w.id)}</strong><br><span class="mono" style="font-size:0.72rem;color:var(--muted)">${esc(w.hostname)}</span></td>
+          <td><span class="pill">${esc(typeLabels[atype] || atype)}</span></td>
           <td><span class="pill" data-tone="${tone}"><span class="dot"></span>${esc(w.status)}</span></td>
           <td class="mono">${esc(w.harness)}</td>
           <td class="mono">${esc(rolesTxt + fbTxt)}</td>
@@ -681,6 +809,57 @@ Authorization: Bearer abt_<your-scoped-token>`;
           <td>${controls}</td>
         </tr>`;
       }).join('');
+    }
+
+    function populateAgentSelect() {
+      const sel = document.getElementById('aw-harness');
+      const prev = sel.value;
+      const list = awTypeFilter === 'all' ? AGENT_CATALOG : AGENT_CATALOG.filter((a) => a.type === awTypeFilter);
+      const groups = [
+        ['cli', 'CLI Pull-Workers'],
+        ['gui', 'GUI / IDE Agents'],
+        ['cloud', 'Cloud / Hosted Agents'],
+      ];
+      sel.innerHTML = groups.map(([t, lbl]) => {
+        const items = list.filter((a) => a.type === t);
+        if (!items.length) return '';
+        return `<optgroup label="${lbl}">${items.map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join('')}</optgroup>`;
+      }).join('');
+      if (list.some((a) => a.id === prev)) sel.value = prev;
+      updateAgentDesc();
+    }
+
+    function updateAgentDesc() {
+      const id = document.getElementById('aw-harness').value;
+      const item = AGENT_CATALOG.find((a) => a.id === id) || AGENT_CATALOG[0];
+      document.getElementById('aw-agent-desc').textContent = item ? item.desc : '';
+    }
+
+    function buildConnectionSnippets(agent, url, token, label, roles) {
+      const cliSnippet = `bash worker-install.sh --url "${url}" --token "${token}" --worker-id "${label}" --role "${roles}" --harness "${agent.id}"`;
+      const stdioSnippet = JSON.stringify({
+        mcpServers: {
+          'agent-board': {
+            command: 'agent-board-mcp',
+            env: { AGENT_BOARD_URL: url, AGENT_BOARD_TOKEN: token },
+          },
+        },
+      }, null, 2);
+      const mcpUrl = `${url.replace(/\/$/, '')}/mcp`;
+      const httpSnippet = agent.id === 'claude-duet'
+        ? `1. Expose your board over HTTPS (see Setup & DNS tab, e.g. Cloudflare Tunnel).\n2. In Claude (Web / Mobile / Duet) -> Settings -> Connectors -> Add Custom Connector:\n   URL: ${mcpUrl}\n3. When the OAuth 2.1 consent page opens, paste your token:\n   ${token}`
+        : `Streamable HTTP MCP URL: ${mcpUrl}\nHeader: Authorization: Bearer ${token}\n\n# Note: Cloud agents require a public HTTPS URL (see Setup & DNS tab).`;
+
+      let primaryLabel = 'Suggested Setup (CLI Pull-Worker):';
+      let primaryOut = cliSnippet;
+      if (agent.type === 'gui') {
+        primaryLabel = `Suggested Setup (${agent.name} — Private Local stdio MCP Bridge):`;
+        primaryOut = stdioSnippet;
+      } else if (agent.type === 'cloud') {
+        primaryLabel = `Suggested Setup (${agent.name} — Streamable HTTP MCP):`;
+        primaryOut = httpSnippet;
+      }
+      return { primaryLabel, primaryOut, cliSnippet, stdioSnippet, httpSnippet };
     }
 
     function renderTokens(tokens) {
@@ -941,9 +1120,39 @@ Authorization: Bearer abt_<your-scoped-token>`;
       await refreshAll();
     });
 
+    document.getElementById('worker-type-filter').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-wtype]');
+      if (!btn) return;
+      workerTypeFilter = btn.dataset.wtype;
+      document.querySelectorAll('#worker-type-filter button').forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+      renderWorkers(currentWorkers);
+    });
+
+    document.getElementById('aw-type-filter').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-awtype]');
+      if (!btn) return;
+      awTypeFilter = btn.dataset.awtype;
+      document.querySelectorAll('#aw-type-filter button').forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+      populateAgentSelect();
+    });
+
+    document.getElementById('aw-harness').addEventListener('change', updateAgentDesc);
+
+    document.querySelectorAll('button[data-doc-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = btn.dataset.docTab;
+        document.querySelectorAll('button[data-doc-tab]').forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+        ['workflow', 'agents', 'security', 'shortcuts'].forEach((name) => {
+          document.getElementById(`doc-${name}`).hidden = name !== target;
+        });
+      });
+    });
+
     document.getElementById('btn-add-worker').addEventListener('click', () => {
       document.getElementById('aw-result').hidden = true;
+      document.getElementById('aw-other-methods').open = false;
       document.getElementById('aw-status').textContent = '';
+      populateAgentSelect();
       document.getElementById('add-worker-dialog').showModal();
     });
 
@@ -953,19 +1162,26 @@ Authorization: Bearer abt_<your-scoped-token>`;
       const harness = document.getElementById('aw-harness').value;
       const roles = document.getElementById('aw-roles').value.trim();
       const admin = document.getElementById('aw-admin').value === '1';
+      const agent = AGENT_CATALOG.find((a) => a.id === harness) || { id: harness, name: harness, type: 'cli' };
       try {
         const res = await api('POST', '/api/tokens', { label, harness, roles, admin });
+        const snips = buildConnectionSnippets(agent, publicUrl, res.token, label, roles);
         document.getElementById('aw-token-out').textContent = res.token;
-        document.getElementById('aw-cmd-out').textContent =
-          `bash worker-install.sh --url "${publicUrl}" --token "${res.token}" --worker-id "${label}" --role "${roles}" --harness "${harness}"`;
+        document.getElementById('aw-primary-label').textContent = snips.primaryLabel;
+        document.getElementById('aw-primary-out').textContent = snips.primaryOut;
+        document.getElementById('aw-alt-cli').textContent = snips.cliSnippet;
+        document.getElementById('aw-alt-stdio').textContent = snips.stdioSnippet;
+        document.getElementById('aw-alt-http').textContent = snips.httpSnippet;
         document.getElementById('aw-result').hidden = false;
-        document.getElementById('aw-status').textContent = 'Token issued.';
+        document.getElementById('aw-status').textContent = 'Scoped token issued.';
+        showToast(`Minted token for ${label}`);
         await refreshAll();
       } catch (err) {
         document.getElementById('aw-status').textContent = err.message;
       }
     });
 
+    populateAgentSelect();
     updateSetupSnippets();
     refreshAll();
     setInterval(refreshAll, 10000);

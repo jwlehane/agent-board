@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# scripts/agent-board-mcp — Local stdio MCP bridge for Claude Desktop, Cursor, Windsurf, Cline, etc.
+set -euo pipefail
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")"
+REPO_DIR="$(cd "$(dirname "$SCRIPT_PATH")/.." && pwd)"
+export PYTHONPATH="${REPO_DIR}${PYTHONPATH:+:$PYTHONPATH}"
+exec /usr/bin/python3 -m board.mcp_stdio "$@"

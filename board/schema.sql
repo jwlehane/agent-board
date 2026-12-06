@@ -96,7 +96,8 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE TABLE IF NOT EXISTS workers (
     id              TEXT PRIMARY KEY,
     hostname        TEXT NOT NULL,
-    harness         TEXT NOT NULL,                    -- agy | claude | codex | gemini | custom | mcp
+    harness         TEXT NOT NULL,                    -- agy | claude | codex | aider | opencode | muse | cursor | windsurf | claude-duet | devin | etc.
+    agent_type      TEXT NOT NULL DEFAULT 'cli',      -- cli | gui | cloud
     roles_json      TEXT NOT NULL DEFAULT '["general"]',
     fallbacks_json  TEXT NOT NULL DEFAULT '[]',
     status          TEXT NOT NULL DEFAULT 'idle',     -- idle | running | paused

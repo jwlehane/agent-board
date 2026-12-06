@@ -28,9 +28,11 @@ class TestWorkerAndScripts(unittest.TestCase):
             REPO_DIR / "worker-install.sh",
             REPO_DIR / "uninstall.sh",
             REPO_DIR / "scripts/agent-board",
+            REPO_DIR / "scripts/agent-board-mcp",
             REPO_DIR / "scripts/agent-worker.sh",
             *sorted((REPO_DIR / "adapters").glob("*.sh")),
         ]
+        self.assertFalse((REPO_DIR / "adapters/gemini.sh").exists(), "Deprecated gemini.sh should be removed")
         for sc in scripts:
             res = subprocess.run(["bash", "-n", str(sc)], capture_output=True, text=True, check=False)
             self.assertEqual(res.returncode, 0, f"bash -n failed on {sc}: {res.stderr}")
@@ -148,6 +150,35 @@ class TestWorkerAndScripts(unittest.TestCase):
             self.assertEqual(res_u.returncode, 0, res_u.stderr)
             self.assertFalse((fake_home / ".config/systemd/user/agent-board-worker.timer").exists())
             self.assertTrue((fake_home / ".config/agent-board/worker.json").exists())
+
+    def test_local_stdio_mcp_bridge_local_and_http(self) -> None:
+        import io
+        from board.mcp_stdio import run_stdio_loop
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "stdio.db")
+            in_lines = "\n".join(
+                [
+                    json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+                    json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "method": "tools/call",
+                            "params": {"name": "board_create", "arguments": {"title": "From stdio MCP", "role": "general"}},
+                        }
+                    ),
+                ]
+            ) + "\n"
+            out_buf = io.StringIO()
+            rc = run_stdio_loop(db_path=db_path, stdin=io.StringIO(in_lines), stdout=out_buf)
+            self.assertEqual(rc, 0)
+            resps = [json.loads(line) for line in out_buf.getvalue().strip().splitlines()]
+            self.assertEqual(len(resps), 3)
+            self.assertEqual(resps[0]["result"]["serverInfo"]["name"], "agent-board")
+            self.assertFalse(resps[2]["result"]["isError"])
+            self.assertIn("From stdio MCP", resps[2]["result"]["content"][0]["text"])
 
 
 if __name__ == "__main__":

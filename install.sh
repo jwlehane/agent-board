@@ -20,6 +20,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 chmod +x "$REPO_DIR/scripts/agent-board" \
+         "$REPO_DIR/scripts/agent-board-mcp" \
          "$REPO_DIR/scripts/agent-worker.sh" \
          "$REPO_DIR/adapters/"*.sh \
          "$REPO_DIR/worker-install.sh" \
@@ -30,6 +31,7 @@ CFG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/agent-board"
 mkdir -p "$HOME/.local/bin" "$HOME/.config/systemd/user" "$DATA_DIR" "$CFG_DIR"
 
 ln -sf "$REPO_DIR/scripts/agent-board" "$HOME/.local/bin/agent-board"
+ln -sf "$REPO_DIR/scripts/agent-board-mcp" "$HOME/.local/bin/agent-board-mcp"
 ln -sf "$REPO_DIR/scripts/agent-worker.sh" "$HOME/.local/bin/agent-worker"
 
 # Mint an initial admin token if tokens.json does not exist yet

@@ -18,6 +18,7 @@ rm -f "$HOME/.config/systemd/user/agent-board.service" \
       "$HOME/.config/systemd/user/agent-board-worker.service" \
       "$HOME/.config/systemd/user/agent-board-worker.timer" \
       "$HOME/.local/bin/agent-board" \
+      "$HOME/.local/bin/agent-board-mcp" \
       "$HOME/.local/bin/agent-worker"
 
 if command -v systemctl >/dev/null 2>&1; then

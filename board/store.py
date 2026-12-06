@@ -65,6 +65,9 @@ class BoardStore:
             conn = self._connect()
             try:
                 conn.executescript(schema)
+                cols = {r["name"] for r in conn.execute("PRAGMA table_info(workers)").fetchall()}
+                if "agent_type" not in cols:
+                    conn.execute("ALTER TABLE workers ADD COLUMN agent_type TEXT NOT NULL DEFAULT 'cli'")
             finally:
                 conn.close()
 
@@ -560,10 +563,12 @@ class BoardStore:
         last_action: str = "",
         mem_avail_mb: Optional[int] = None,
         version: str = "",
+        agent_type: str = "cli",
     ) -> Dict[str, Any]:
         worker_id = (worker_id or "").strip()
         if not worker_id:
             raise BoardError("worker_id is required.")
+        atype = agent_type if agent_type in ("cli", "gui", "cloud") else "cli"
         now = int(time.time())
         with self._lock:
             conn = self._connect()
@@ -582,12 +587,13 @@ class BoardStore:
                     last_act_at = now if last_action else existing["last_action_at"]
                     eff_status = "paused" if (existing["paused"] and status == "idle") else status
                     conn.execute(
-                        "UPDATE workers SET hostname=?, harness=?, roles_json=?, fallbacks_json=?, status=?, "
+                        "UPDATE workers SET hostname=?, harness=?, agent_type=?, roles_json=?, fallbacks_json=?, status=?, "
                         "current_task_id=?, last_action=?, last_action_at=?, mem_avail_mb=?, version=?, last_seen_at=? "
                         "WHERE id=?",
                         (
                             hostname or existing["hostname"],
                             harness or existing["harness"],
+                            atype or existing["agent_type"],
                             roles_json,
                             fallbacks_json,
                             eff_status,
@@ -602,13 +608,14 @@ class BoardStore:
                     )
                 else:
                     conn.execute(
-                        "INSERT INTO workers(id, hostname, harness, roles_json, fallbacks_json, status, paused, "
+                        "INSERT INTO workers(id, hostname, harness, agent_type, roles_json, fallbacks_json, status, paused, "
                         "current_task_id, last_action, last_action_at, mem_avail_mb, version, started_at, last_seen_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)",
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)",
                         (
                             worker_id,
                             hostname or "unknown",
                             harness or "custom",
+                            atype,
                             json.dumps(roles or ["general"]),
                             json.dumps(fallbacks or []),
                             status or "idle",
@@ -641,6 +648,7 @@ class BoardStore:
             "id": row["id"],
             "hostname": row["hostname"],
             "harness": row["harness"],
+            "agent_type": row["agent_type"] if "agent_type" in row.keys() else "cli",
             "roles": json.loads(row["roles_json"] or '["general"]'),
             "fallbacks": json.loads(row["fallbacks_json"] or "[]"),
             "status": display_status,

@@ -391,6 +391,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     last_action=str(body.get("last_action") or ""),
                     mem_avail_mb=int(body["mem_avail_mb"]) if body.get("mem_avail_mb") is not None else None,
                     version=str(body.get("version") or ""),
+                    agent_type=str(body.get("agent_type") or "cli"),
                 )
                 self._send_json(HTTPStatus.OK, {"worker": worker})
                 return
@@ -468,12 +469,13 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 self.server.store.worker_heartbeat(
                     "laptop-claude",
                     "macbook-pro",
-                    "claude",
+                    "claude-gui",
                     roles=["backend", "review"],
                     fallbacks=["general"],
                     status="idle",
                     last_action=f"Submitted handoff on {t2['id']}",
                     mem_avail_mb=12400,
+                    agent_type="gui",
                 )
                 self.server.store.worker_heartbeat(
                     "devbox-agy",
@@ -484,8 +486,20 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     status="idle",
                     last_action=f"Completed {t4['id']}",
                     mem_avail_mb=4200,
+                    agent_type="cli",
                 )
-                self._send_json(HTTPStatus.CREATED, {"ok": True, "seeded_tasks": 4, "seeded_workers": 2})
+                self.server.store.worker_heartbeat(
+                    "claude-duet-mobile",
+                    "claude.ai",
+                    "claude-duet",
+                    roles=["review", "general"],
+                    fallbacks=[],
+                    status="idle",
+                    last_action="Connected via Streamable HTTP MCP",
+                    mem_avail_mb=None,
+                    agent_type="cloud",
+                )
+                self._send_json(HTTPStatus.CREATED, {"ok": True, "seeded_tasks": 4, "seeded_workers": 3})
                 return
 
             if path == "/api/tokens":
