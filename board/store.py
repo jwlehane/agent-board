@@ -184,7 +184,18 @@ class BoardStore:
                     params.extend(allowed_roles)
 
                 where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-                sql = f"SELECT * FROM tasks{where} ORDER BY priority DESC, created_at ASC LIMIT ?"
+                sql = (
+                    f"SELECT * FROM tasks{where} "
+                    "ORDER BY "
+                    "CASE status "
+                    "WHEN 'running' THEN 0 "
+                    "WHEN 'review' THEN 1 "
+                    "WHEN 'blocked' THEN 2 "
+                    "WHEN 'ready' THEN 3 "
+                    "ELSE 4 END ASC, "
+                    "CASE WHEN status = 'done' THEN COALESCE(completed_at, created_at) ELSE 0 END DESC, "
+                    "priority DESC, created_at ASC LIMIT ?"
+                )
                 params.append(max(1, min(500, int(limit))))
                 rows = conn.execute(sql, params).fetchall()
                 return [dict(r) for r in rows]

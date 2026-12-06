@@ -93,6 +93,30 @@ class TestStoreAndTokens(unittest.TestCase):
             self.assertEqual(w2["status"], "paused")
             self.assertEqual(w2["roles"], ["backend"])
 
+    def test_list_tasks_prioritizes_active_statuses_over_many_done_cards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = BoardStore(Path(tmp) / "board.db")
+            # Insert 210 high-priority done tasks that would previously crowd out active tasks
+            for i in range(210):
+                t = store.create_task(f"Done #{i}", role="general", priority=5)
+                store.complete_task(t["id"], author="worker", is_admin=True)
+            t_ready = store.create_task("Active ready", role="general", priority=0)
+            t_blocked = store.create_task("Active blocked", role="general", priority=0)
+            store.block_task(t_blocked["id"], author="worker", kind="needs_input", reason="wait")
+            t_review = store.create_task("Active review", role="general", priority=0)
+            store.handoff_task(t_review["id"], author="worker", harness="agy", observation="o", conclusion="c")
+
+            listed = store.list_tasks(limit=200)
+            self.assertEqual(len(listed), 200)
+            ids = {t["id"] for t in listed}
+            self.assertIn(t_ready["id"], ids)
+            self.assertIn(t_blocked["id"], ids)
+            self.assertIn(t_review["id"], ids)
+            # Active tasks must appear before done tasks
+            self.assertEqual(listed[0]["status"], "review")
+            self.assertEqual(listed[1]["status"], "blocked")
+            self.assertEqual(listed[2]["status"], "ready")
+
 
 if __name__ == "__main__":
     unittest.main()
