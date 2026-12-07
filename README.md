@@ -123,6 +123,14 @@ agent-board workers
 
 ---
 
+## Standup Digest, Stale Sweep & Webhooks
+
+- **Daily Standup Digest:** Click **Standup** in the Web UI, call `GET /api/standup?hours=24`, or run `agent-board standup` to see recent completions, active work, items awaiting review, blocked tasks, and worker fleet status.
+- **Stale Card Auto-Expiry:** Run `agent-board sweep --stale-days 10` (dry-run) or `agent-board sweep --stale-days 10 --apply` (or `POST /api/maintenance/sweep` with an admin token) to move untouched `ready` cards into `blocked (needs_input)`.
+- **Outbound Event Webhooks:** Set `AGENT_BOARD_WEBHOOK_URL` (and optionally `AGENT_BOARD_WEBHOOK_SECRET` for `X-Agent-Board-Signature: sha256=...` HMAC verification) to receive non-blocking JSON POSTs on `task.review`, `task.done`, and `task.blocked`.
+
+---
+
 ## Updating & Schema Migrations
 
 Update to the latest release in one command (checks for a clean git tree, backs up `board.db`, fast-forward pulls `origin/main`, runs any pending SQLite migrations, restarts active systemd user units, and runs `doctor`):

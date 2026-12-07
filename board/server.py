@@ -197,6 +197,15 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+            if path == "/api/standup":
+                ident = self._require_auth(allow_local_ui=True)
+                if not ident:
+                    return
+                hours = int(qs.get("hours", "24"))
+                allowed = None if ident.get("admin") else list(ident.get("roles") or [])
+                self._send_json(HTTPStatus.OK, self.server.store.standup_summary(hours=hours, allowed_roles=allowed))
+                return
+
             if path == "/api/tasks":
                 ident = self._require_auth(allow_local_ui=True)
                 if not ident:
@@ -416,6 +425,18 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     fallbacks=body.get("fallbacks") if isinstance(body.get("fallbacks"), list) else None,
                 )
                 self._send_json(HTTPStatus.OK, {"worker": worker})
+                return
+
+            if path == "/api/maintenance/sweep":
+                if not ident["admin"]:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Admin token required."})
+                    return
+                res = self.server.store.sweep_stale_tasks(
+                    stale_days=int(body.get("stale_days", 10)),
+                    apply=bool(body.get("apply", False)),
+                    author=author,
+                )
+                self._send_json(HTTPStatus.OK, res)
                 return
 
             if path == "/api/demo/seed":

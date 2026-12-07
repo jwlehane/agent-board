@@ -84,6 +84,40 @@ class HTTPClient:
             raise BoardError(f"Connection failed ({self.base_url}): {exc.reason}", 503)
 
 
+def _print_standup(out: Dict[str, Any], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(out, indent=2))
+        return
+    c = out["counts"]
+    w = out["workers"]
+    print(f"=== Agent Board Standup (last {out['window_hours']}h) ===")
+    print(f"Counts:  ready={c['ready']}  running={c['running']}  review={c['review']}  blocked={c['blocked']}  done={c['done']}")
+    print(f"Workers: {w['online']}/{w['total']} online ({w['paused']} paused)")
+    if out.get("completed_recent"):
+        print(f"\nCompleted in last {out['window_hours']}h ({len(out['completed_recent'])}):")
+        for t in out["completed_recent"][:10]:
+            print(f"  - [{t['id']}] ({t['role']}) {t['title']}")
+    if out.get("in_review"):
+        print(f"\nAwaiting Review ({len(out['in_review'])}):")
+        for t in out["in_review"]:
+            print(f"  - [{t['id']}] ({t['role']}) {t['title']}")
+    if out.get("blocked"):
+        print(f"\nBlocked ({len(out['blocked'])}):")
+        for t in out["blocked"]:
+            reason = t.get("block_reason") or t.get("block_kind") or ""
+            print(f"  - [{t['id']}] ({t['role']}) {t['title']}{' — ' + reason if reason else ''}")
+
+
+def _print_sweep(out: Dict[str, Any], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(out, indent=2))
+        return
+    mode = "DRY-RUN" if out.get("dry_run") else "APPLIED"
+    print(f"Stale sweep ({mode}, >{out['stale_days']}d): {out['count']} card(s) matched, {out['expired_count']} expired.")
+    for t in out.get("tasks", [])[:20]:
+        print(f"  - [{t['id']}] ({t['role']}) {t['title']}")
+
+
 def _print_out(data: Any, as_json: bool) -> None:
     if as_json:
         print(json.dumps(data, indent=2))
@@ -202,6 +236,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_app.add_argument("--note", default="")
 
     sub.add_parser("workers", help="List connected worker nodes")
+    sp_st = sub.add_parser("standup", help="Show daily standup digest of recent completions and active work")
+    sp_st.add_argument("--hours", type=int, default=24, help="Lookback window in hours (default 24)")
+    sp_sw = sub.add_parser("sweep", help="Find or expire untouched stale ready tasks")
+    sp_sw.add_argument("--stale-days", type=int, default=10, help="Age threshold in days (default 10)")
+    sp_sw.add_argument("--apply", action="store_true", help="Expire stale cards to blocked (default: dry-run)")
     sub.add_parser("doctor", help="Run environment, config, and connectivity diagnostics (redacts secrets)")
 
     sp_mig = sub.add_parser("migrate", help="Apply pending SQLite schema migrations")
@@ -402,6 +441,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             elif args.cmd == "workers":
                 res = client._req("GET", "/api/workers")
                 _print_out(res.get("workers", []), args.as_json)
+            elif args.cmd == "standup":
+                res = client._req("GET", f"/api/standup?hours={args.hours}")
+                _print_standup(res, args.as_json)
+            elif args.cmd == "sweep":
+                res = client._req("POST", "/api/maintenance/sweep", {"stale_days": args.stale_days, "apply": bool(args.apply)})
+                _print_sweep(res, args.as_json)
             elif args.cmd == "worker-heartbeat":
                 res = client._req(
                     "POST",
@@ -479,6 +524,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 _print_out(store.approve_task(args.task_id, "local-cli", note=args.note), args.as_json)
             elif args.cmd == "workers":
                 _print_out(store.list_workers(), args.as_json)
+            elif args.cmd == "standup":
+                _print_standup(store.standup_summary(hours=args.hours), args.as_json)
+            elif args.cmd == "sweep":
+                _print_sweep(store.sweep_stale_tasks(stale_days=args.stale_days, apply=bool(args.apply)), args.as_json)
             elif args.cmd == "worker-heartbeat":
                 _print_out(
                     store.worker_heartbeat(

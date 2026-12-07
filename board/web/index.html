@@ -288,18 +288,22 @@
     </header>
 
     <section class="auth-banner" id="auth-banner" hidden>
-      <strong>Authentication required:</strong>
-      <input type="password" id="token-input" autocomplete="off" placeholder="Paste admin or lane token (abt_...)" style="flex:1 1 240px;padding:0.42rem 0.65rem;border-radius:8px;border:1px solid var(--border);background:var(--surface);color:var(--text);font-family:var(--font-mono)">
-      <label style="display:inline-flex;align-items:center;gap:0.35rem;font-size:0.8rem;cursor:pointer;white-space:nowrap">
-        <input type="checkbox" id="auth-remember"> Remember on this browser
-      </label>
-      <button type="button" class="btn btn-primary" id="btn-save-token">Connect</button>
+      <form id="auth-form" style="display:flex;flex-wrap:wrap;align-items:center;gap:0.65rem;inline-size:100%">
+        <strong>Authentication required:</strong>
+        <input type="text" name="username" value="agent-board" autocomplete="username" hidden>
+        <input type="password" id="token-input" name="password" autocomplete="current-password" placeholder="Paste admin or lane token (abt_...)" style="flex:1 1 240px;padding:0.42rem 0.65rem;border-radius:8px;border:1px solid var(--border);background:var(--surface);color:var(--text);font-family:var(--font-mono)">
+        <label style="display:inline-flex;align-items:center;gap:0.35rem;font-size:0.8rem;cursor:pointer;white-space:nowrap">
+          <input type="checkbox" id="auth-remember"> Remember on this browser
+        </label>
+        <button type="submit" class="btn btn-primary" id="btn-save-token">Connect</button>
+      </form>
     </section>
 
     <!-- TAB 1: KANBAN BOARD -->
     <section id="panel-board" class="shell" style="gap:0.85rem">
       <div class="toolbar">
         <button type="button" class="btn btn-primary" id="btn-new-task">+ New Task</button>
+        <button type="button" class="btn" id="btn-standup">Standup</button>
         <input type="search" id="filter-role" placeholder="Filter by role (e.g. backend, review)">
         <span class="pill" id="board-summary">Loading...</span>
         <span class="desc" style="margin-inline-start:auto">Click any card to view handoffs, comments, or approve gate-tier tasks.</span>
@@ -640,6 +644,20 @@
         <button type="submit" class="btn btn-primary">Save Routing</button>
       </div>
     </form>
+  </dialog>
+
+  <!-- STANDUP DIGEST MODAL -->
+  <dialog id="standup-dialog" class="modal" aria-labelledby="st-title">
+    <div class="modal-inner">
+      <div class="modal-head">
+        <h3 id="st-title">Daily Standup Digest (Last 24h)</h3>
+        <button type="button" class="btn btn-sm" data-close="standup-dialog">Close</button>
+      </div>
+      <div class="modal-body" id="standup-body" style="font-size:0.84rem">Loading...</div>
+      <div class="modal-foot">
+        <span class="mono" style="font-size:0.74rem;color:var(--muted)">Also available via <code>GET /api/standup</code> or <code>agent-board standup</code></span>
+      </div>
+    </div>
   </dialog>
 
   <!-- TABBED DOCUMENTATION & SHORTCUTS MODAL -->
@@ -1109,7 +1127,8 @@ Authorization: Bearer abt_<your-scoped-token>`;
     document.getElementById('filter-role').addEventListener('input', renderBoard);
     document.getElementById('dns-domain').addEventListener('input', updateSetupSnippets);
 
-    document.getElementById('btn-save-token').addEventListener('click', () => {
+    document.getElementById('auth-form').addEventListener('submit', (e) => {
+      e.preventDefault();
       authToken = document.getElementById('token-input').value.trim();
       const remember = document.getElementById('auth-remember').checked;
       sessionStorage.removeItem('agent_board_token');
@@ -1120,6 +1139,36 @@ Authorization: Bearer abt_<your-scoped-token>`;
       }
       syncSignoutBtn();
       refreshAll();
+    });
+
+    document.getElementById('btn-standup').addEventListener('click', async () => {
+      const dlg = document.getElementById('standup-dialog');
+      const body = document.getElementById('standup-body');
+      body.textContent = 'Loading standup digest...';
+      dlg.showModal();
+      try {
+        const s = await api('GET', '/api/standup?hours=24');
+        const c = s.counts;
+        const w = s.workers;
+        const listHtml = (items, empty) => items.length
+          ? `<ul style="margin:0.35rem 0 0;padding-inline-start:1.2rem;display:grid;gap:0.25rem">${items.map((t) => `<li><code>${esc(t.id)}</code> <span class="pill">${esc(t.role)}</span> ${esc(t.title)}</li>`).join('')}</ul>`
+          : `<p class="desc" style="margin-block-start:0.25rem">${empty}</p>`;
+        body.innerHTML = `
+          <div style="display:flex;flex-wrap:wrap;gap:0.4rem">
+            <span class="pill">Ready ${c.ready}</span>
+            <span class="pill" data-tone="${c.running ? 'ok' : ''}">Running ${c.running}</span>
+            <span class="pill" data-tone="${c.review ? 'warn' : ''}">Review ${c.review}</span>
+            <span class="pill" data-tone="${c.blocked ? 'danger' : ''}">Blocked ${c.blocked}</span>
+            <span class="pill">Done ${c.done}</span>
+            <span class="pill" style="margin-inline-start:auto">Workers ${w.online}/${w.total} online</span>
+          </div>
+          <div><strong>Completed (last ${s.window_hours}h): ${s.completed_recent.length}</strong>${listHtml(s.completed_recent, 'No tasks completed in this window.')}</div>
+          <div><strong>Awaiting Review: ${s.in_review.length}</strong>${listHtml(s.in_review, 'Nothing awaiting review.')}</div>
+          <div><strong>Blocked: ${s.blocked.length}</strong>${listHtml(s.blocked, 'No blocked tasks.')}</div>
+        `;
+      } catch (err) {
+        body.textContent = `Error loading standup: ${err.message}`;
+      }
     });
 
     document.getElementById('btn-signout').addEventListener('click', () => {

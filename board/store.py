@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from board.migrations import run_migrations
+from board.webhooks import emit_event
 
 SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
 VALID_STATUSES = frozenset({"ready", "running", "review", "blocked", "done"})
@@ -402,6 +403,7 @@ class BoardStore:
                     )
                 self._log_event(conn, task_id, "handoff", {"author": author, "harness": harness}, run_id)
                 conn.execute("COMMIT")
+                emit_event("task.review", {"task_id": task_id, "title": row["title"], "role": row["role"], "author": author, "harness": harness})
                 return {"ok": True, "handoff_id": int(cur.lastrowid), "task_id": task_id, "status": "review"}
             except Exception:
                 conn.execute("ROLLBACK")
@@ -446,6 +448,7 @@ class BoardStore:
                     )
                 self._log_event(conn, task_id, "completed", {"author": author, "evidence": evidence[:200]}, run_id)
                 conn.execute("COMMIT")
+                emit_event("task.done", {"task_id": task_id, "title": row["title"], "role": row["role"], "author": author})
                 return {"ok": True, "task_id": task_id, "status": "done"}
             except Exception:
                 conn.execute("ROLLBACK")
@@ -720,6 +723,160 @@ class BoardStore:
                 cur = conn.execute("DELETE FROM workers WHERE id=?", (worker_id,))
                 conn.execute("COMMIT")
                 return {"ok": True, "deleted": cur.rowcount}
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def standup_summary(
+        self,
+        hours: int = 24,
+        allowed_roles: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Return a structured daily standup digest for humans or external tools."""
+        now = int(time.time())
+        window_h = max(1, min(168, int(hours)))
+        cutoff = now - window_h * 3600
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                self._sweep_expired_leases(conn)
+                conn.execute("COMMIT")
+
+                role_clause = ""
+                role_params: List[Any] = []
+                if allowed_roles is not None and "*" not in allowed_roles:
+                    if not allowed_roles:
+                        return {
+                            "generated_at": now,
+                            "window_hours": window_h,
+                            "counts": {"ready": 0, "running": 0, "review": 0, "blocked": 0, "done": 0},
+                            "completed_recent": [],
+                            "running": [],
+                            "in_review": [],
+                            "blocked": [],
+                            "workers": {"total": 0, "online": 0, "paused": 0},
+                        }
+                    placeholders = ",".join("?" for _ in allowed_roles)
+                    role_clause = f" AND role IN ({placeholders})"
+                    role_params = list(allowed_roles)
+
+                counts = {"ready": 0, "running": 0, "review": 0, "blocked": 0, "done": 0}
+                for r in conn.execute(
+                    f"SELECT status, count(*) AS cnt FROM tasks WHERE 1=1{role_clause} GROUP BY status",
+                    role_params,
+                ).fetchall():
+                    if r["status"] in counts:
+                        counts[r["status"]] = int(r["cnt"])
+
+                def _short(rows: List[sqlite3.Row]) -> List[Dict[str, Any]]:
+                    return [
+                        {
+                            "id": r["id"],
+                            "title": r["title"],
+                            "role": r["role"],
+                            "worker_id": r["worker_id"],
+                            "harness": r["harness"],
+                            "tier": r["tier"],
+                            "block_kind": r["block_kind"],
+                            "block_reason": r["block_reason"],
+                            "completed_at": r["completed_at"],
+                        }
+                        for r in rows
+                    ]
+
+                completed_recent = _short(
+                    conn.execute(
+                        f"SELECT * FROM tasks WHERE status='done' AND COALESCE(completed_at, created_at) >= ?{role_clause} "
+                        "ORDER BY COALESCE(completed_at, created_at) DESC LIMIT 25",
+                        [cutoff, *role_params],
+                    ).fetchall()
+                )
+                running = _short(
+                    conn.execute(
+                        f"SELECT * FROM tasks WHERE status='running'{role_clause} ORDER BY started_at ASC LIMIT 25",
+                        role_params,
+                    ).fetchall()
+                )
+                in_review = _short(
+                    conn.execute(
+                        f"SELECT * FROM tasks WHERE status='review'{role_clause} ORDER BY priority DESC, created_at ASC LIMIT 25",
+                        role_params,
+                    ).fetchall()
+                )
+                blocked = _short(
+                    conn.execute(
+                        f"SELECT * FROM tasks WHERE status='blocked'{role_clause} ORDER BY priority DESC, created_at ASC LIMIT 25",
+                        role_params,
+                    ).fetchall()
+                )
+
+                worker_rows = [self._format_worker(r, now) for r in conn.execute("SELECT * FROM workers").fetchall()]
+                workers_summary = {
+                    "total": len(worker_rows),
+                    "online": sum(1 for w in worker_rows if w["online"]),
+                    "paused": sum(1 for w in worker_rows if w["paused"]),
+                }
+                return {
+                    "generated_at": now,
+                    "window_hours": window_h,
+                    "counts": counts,
+                    "completed_recent": completed_recent,
+                    "running": running,
+                    "in_review": in_review,
+                    "blocked": blocked,
+                    "workers": workers_summary,
+                }
+            finally:
+                conn.close()
+
+    def sweep_stale_tasks(
+        self,
+        stale_days: int = 10,
+        apply: bool = False,
+        author: str = "maintenance",
+    ) -> Dict[str, Any]:
+        """Identify (or expire to blocked/needs_input) untouched ready tasks older than stale_days."""
+        now = int(time.time())
+        days = max(1, int(stale_days))
+        cutoff = now - days * 86400
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                rows = conn.execute(
+                    """
+                    SELECT t.* FROM tasks t
+                    WHERE t.status = 'ready'
+                      AND t.created_at < ?
+                      AND NOT EXISTS (SELECT 1 FROM comments c WHERE c.task_id = t.id AND c.created_at >= ?)
+                      AND NOT EXISTS (SELECT 1 FROM events e WHERE e.task_id = t.id AND e.created_at >= ?)
+                    ORDER BY t.created_at ASC
+                    """,
+                    (cutoff, cutoff, cutoff),
+                ).fetchall()
+                targets = [{"id": r["id"], "title": r["title"], "role": r["role"], "created_at": r["created_at"]} for r in rows]
+                if not apply:
+                    conn.execute("ROLLBACK")
+                    return {"dry_run": True, "stale_days": days, "count": len(targets), "expired_count": 0, "tasks": targets}
+
+                reason = f"Auto-expired after {days}d untouched in ready queue"
+                for t in targets:
+                    conn.execute(
+                        "UPDATE tasks SET status='blocked', block_kind='needs_input', block_reason=? WHERE id=?",
+                        (reason, t["id"]),
+                    )
+                    conn.execute(
+                        "INSERT INTO comments(task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
+                        (t["id"], author, f"[stale-sweep] {reason}. Requeue if still needed.", now),
+                    )
+                    self._log_event(conn, t["id"], "stale_expired", {"stale_days": days, "author": author})
+                conn.execute("COMMIT")
+                for t in targets:
+                    emit_event("task.blocked", {"task_id": t["id"], "title": t["title"], "role": t["role"], "reason": reason})
+                return {"dry_run": False, "stale_days": days, "count": len(targets), "expired_count": len(targets), "tasks": targets}
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
