@@ -6,7 +6,7 @@
 flowchart LR
     subgraph Clients["Agents & Humans (Any Brand, Any Machine)"]
         W1["Laptop Worker (Claude Code)"]
-        W2["Linux VM Worker (AGY / Gemini)"]
+        W2["Linux VM Worker (AGY / Aider / OpenCode)"]
         W3["Cloud / CI Worker (Codex / Custom)"]
         MCP["Web / Mobile / Hosted MCP Agent"]
         UI["Human Operator (Browser / Phone)"]
@@ -42,4 +42,4 @@ flowchart LR
 
 Created by **JLC** ([johnnylehane.com](https://johnnylehane.com))
 
-<!-- Provenance: Created with Google Antigravity Assistant | Origin host: jlc-googlebook | Updated: 2026-12-06T20:25:00Z | Conversation ID: 8e542eca-25e2-4fe4-90ca-84ae01523612 -->
+<!-- Provenance: Created with Google Antigravity Assistant | Origin host: workstation | Updated: 2026-12-07T16:35:00Z | Conversation ID: cea418ce-8752-4647-aaf9-693dc04b97f4 -->

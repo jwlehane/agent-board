@@ -14,6 +14,7 @@ import unittest
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 REPO_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_DIR))
@@ -21,7 +22,7 @@ sys.path.insert(0, str(REPO_DIR))
 from board.server import AgentBoardServer  # noqa: E402
 from board.store import BoardStore  # noqa: E402
 from board.tokens import issue_token  # noqa: E402
-from board.webhooks import sign_payload  # noqa: E402
+from board.webhooks import emit_event, is_valid_webhook_url, sign_payload  # noqa: E402
 
 
 class TestStandupSweepAndWebhooks(unittest.TestCase):
@@ -161,6 +162,112 @@ class TestStandupSweepAndWebhooks(unittest.TestCase):
         payload = json.loads(raw.decode("utf-8"))
         self.assertEqual(payload["event"], "task.done")
         self.assertEqual(payload["data"]["title"], "Webhook test card")
+
+    def test_webhook_url_scheme_validation(self) -> None:
+        self.assertTrue(is_valid_webhook_url("http://127.0.0.1:8080/hook"))
+        self.assertTrue(is_valid_webhook_url("https://hooks.example.com/events"))
+        self.assertFalse(is_valid_webhook_url(""))
+        self.assertFalse(is_valid_webhook_url("file:///etc/passwd"))
+        self.assertFalse(is_valid_webhook_url("FILE:///etc/shadow"))
+        self.assertFalse(is_valid_webhook_url("ftp://example.com/hook"))
+        self.assertFalse(is_valid_webhook_url("javascript:alert(1)"))
+        self.assertFalse(is_valid_webhook_url("http://"))
+        self.assertFalse(is_valid_webhook_url("https://example.com/bad path"))
+
+        with mock.patch.dict(os.environ, {"AGENT_BOARD_WEBHOOK_URL": "file:///etc/passwd"}):
+            with mock.patch("board.webhooks.urlopen") as mock_open:
+                emit_event("task.done", {"task_id": "t_123"})
+                mock_open.assert_not_called()
+
+    def test_block_and_approve_emit_webhooks(self) -> None:
+        received: list[tuple[dict, bytes]] = []
+        all_done = threading.Event()
+
+        class HookHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length)
+                received.append((dict(self.headers), raw))
+                self.send_response(200)
+                self.end_headers()
+                if len(received) >= 3:
+                    all_done.set()
+
+        hook_srv = ThreadingHTTPServer(("127.0.0.1", 0), HookHandler)
+        hook_port = hook_srv.server_address[1]
+        threading.Thread(target=hook_srv.serve_forever, daemon=True).start()
+
+        try:
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "AGENT_BOARD_WEBHOOK_URL": f"http://127.0.0.1:{hook_port}/hook",
+                    "AGENT_BOARD_WEBHOOK_SECRET": "block-approve-secret",
+                },
+            ):
+                t_blk = self.srv.store.create_task("Block webhook card", role="backend")
+                self.srv.store.block_task(t_blk["id"], author="worker-1", kind="needs_input", reason="Missing env var")
+
+                t_app = self.srv.store.create_task("Approve webhook card", role="backend", tier="gate")
+                self.srv.store.handoff_task(
+                    t_app["id"],
+                    author="worker-1",
+                    harness="claude",
+                    observation="Ready for sign-off",
+                    conclusion="Approve merge",
+                )
+                self.srv.store.approve_task(t_app["id"], approver="lead-admin", note="LGTM")
+                self.assertTrue(all_done.wait(timeout=3.0), f"Expected 3 webhooks, got {len(received)}")
+        finally:
+            hook_srv.shutdown()
+            hook_srv.server_close()
+
+        events_by_name = {}
+        for headers, raw in received:
+            lower_h = {k.lower(): v for k, v in headers.items()}
+            self.assertEqual(lower_h.get("x-agent-board-signature"), sign_payload(raw, "block-approve-secret"))
+            payload = json.loads(raw.decode("utf-8"))
+            events_by_name[payload["event"]] = payload["data"]
+
+        self.assertIn("task.blocked", events_by_name)
+        self.assertEqual(events_by_name["task.blocked"]["kind"], "needs_input")
+        self.assertEqual(events_by_name["task.blocked"]["reason"], "Missing env var")
+        self.assertIn("task.review", events_by_name)
+        self.assertIn("task.approved", events_by_name)
+        self.assertEqual(events_by_name["task.approved"]["approver"], "lead-admin")
+        self.assertEqual(events_by_name["task.approved"]["status"], "done")
+
+    def test_invalid_query_and_maintenance_params_return_400(self) -> None:
+        for bad_path in (
+            "/api/standup?hours=abc",
+            "/api/standup?hours=0",
+            "/api/tasks?limit=abc",
+            "/api/tasks?limit=-5",
+        ):
+            st, body = self._req("GET", bad_path, self.admin_tok)
+            self.assertEqual(st, 400, f"Expected 400 for {bad_path}, got {st}: {body}")
+
+        for bad_sweep in (
+            {"stale_days": "abc", "apply": False},
+            {"stale_days": 0, "apply": False},
+            {"stale_days": -2, "apply": False},
+            {"stale_days": None, "apply": False},
+            {"stale_days": True, "apply": False},
+            {"stale_days": 10, "apply": "maybe"},
+        ):
+            st, body = self._req("POST", "/api/maintenance/sweep", self.admin_tok, bad_sweep)
+            self.assertEqual(st, 400, f"Expected 400 for sweep {bad_sweep}, got {st}: {body}")
+
+        # String "false" must remain dry_run=True (never coerced to True via bool("false"))
+        st_str_false, str_false_body = self._req("POST", "/api/maintenance/sweep", self.admin_tok, {"stale_days": 10, "apply": "false"})
+        self.assertEqual(st_str_false, 200)
+        self.assertTrue(str_false_body["dry_run"])
+
+        st_prio, _ = self._req("POST", "/api/tasks", self.admin_tok, {"title": "Bad prio", "priority": "high"})
+        self.assertEqual(st_prio, 400)
 
 
 if __name__ == "__main__":

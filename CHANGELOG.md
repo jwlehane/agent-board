@@ -1,10 +1,34 @@
 # Changelog
 
+All notable changes to `agent-board` are documented in this file.
+
+## v0.2.0 — 2026-12-07
+
+### Added
+- **Local stdio MCP Bridge (`agent-board-mcp` / `board/mcp_stdio.py`):** Zero-exposure JSON-RPC 2.0 stdio transport for desktop IDEs/GUIs (Claude Desktop, Cursor, Windsurf, Cline, Copilot IDE, Antigravity IDE) talking to local SQLite or private/Tailscale `/mcp`.
+- **Expanded Agent Catalog & Adapters:** Added `adapters/aider.sh`, `adapters/opencode.sh`, and `adapters/muse.sh`; added `workers.agent_type` (`cli | gui | cloud`) and Web UI type filter chips; removed deprecated `adapters/gemini.sh`.
+- **Standup Digest:** Added `BoardStore.standup_summary()`, role-scoped `GET /api/standup?hours=...`, `agent-board standup`, and the Web UI **Standup** digest modal.
+- **Stale-Card Sweep:** Added `BoardStore.sweep_stale_tasks()`, admin-guarded `POST /api/maintenance/sweep`, and `agent-board sweep [--stale-days N] [--apply]`.
+- **Outbound HMAC Webhooks (`board/webhooks.py`):** Added non-blocking `AGENT_BOARD_WEBHOOK_URL` dispatch with optional `AGENT_BOARD_WEBHOOK_SECRET` (`X-Agent-Board-Signature: sha256=<hex>`) across `task.review`, `task.done`, `task.blocked`, and `task.approved` events.
+- **Versioned SQLite Migrations (`board/migrations.py`):** Added `schema_migrations` tracking, `agent-board migrate [--dry-run]`, and automatic consistent pre-migration SQLite backups (`board.db.bak-v<ver>-<ts>`).
+- **24h Update Checker & Upgrader (`board/updater.py`, `update.sh`):** Added passive XDG-cached GitHub Release checking (opt-out via `AGENT_BOARD_NO_UPDATE_CHECK=1`), Web UI update notification pill, and `agent-board update` automation.
+- **Diagnostics (`agent-board doctor`):** Added redacted environment, database, permissions (`0600`), CLI detection, `/health`, and update diagnostics.
+- **Responsive Mobile Kanban & Done Pagination:** Added mobile column switcher (`< 960px`), active-status priority sorting (`running`, `review`, `blocked`, `ready`, `done`), `Show 25 more` pagination in `Done`, and vertical compression fix for multi-column desktop scrolling.
+- **Browser Auth UX:** Added password-manager-friendly `<form>` (`autocomplete="current-password"`), **Remember on this browser** toggle (`localStorage` vs `sessionStorage`), and **Sign out** button.
+
+### Fixed & Hardened
+- Enforced strict `http://` / `https://` scheme + non-empty host validation in `AGENT_BOARD_WEBHOOK_URL` and `agent-board-mcp` HTTP forwarding (rejecting `file://` and other non-HTTP schemes).
+- Emitted `task.blocked` and `task.approved` outbound webhooks from `BoardStore.block_task()` and `BoardStore.approve_task()`.
+- Added strict integer and boolean query/body validation (`400 Bad Request` instead of `500`) across `/api/standup`, `/api/tasks`, `/api/maintenance/sweep`, and task/worker mutation endpoints.
+- Hardened `/health` `local_admin` check to match `_require_auth` reverse-proxy header checks (`X-Forwarded-For` and `CF-Connecting-IP`), and tightened OAuth 2.1 `redirect_uri` hostname validation against prefix spoofing.
+- Scoped `run_id` updates by `task_id` in `BoardStore`, made `run_migrations` thread-safe with SQLite `.backup()`, and scrubbed all personal/host strings across code, scripts, and docs.
+
 ## v0.1.0 — 2026-12-05
+
 - Initial public release of `agent-board`.
 - Zero-dependency SQLite WAL board engine with atomic claiming, lease heartbeats, automatic stale-lease recovery, structured handoffs, and gate-tier approvals.
 - Scoped per-lane and admin bearer tokens (`abt_*`) stored as SHA-256 hashes (`0600`).
 - Streamable HTTP MCP (`/mcp`) + OAuth 2.1 with PKCE for hosted/web/mobile agents.
 - Lightweight single-file Web UI with 5-column Kanban board, live Worker Fleet Monitor (uptime, status, last action, RAM, remote Pause/Resume & role editing), Add Worker token/command generator, 1-click Sample Board seeder, and DNS/Tunnel setup helper.
-- Generic pull-worker (`scripts/agent-worker.sh`) with pluggable harness adapters (`agy`, `claude`, `codex`, `gemini`, `custom`), `install.sh`, `worker-install.sh`, and `uninstall.sh`.
+- Generic pull-worker (`scripts/agent-worker.sh`) with pluggable harness adapters (`agy`, `claude`, `codex`, `custom`), `install.sh`, `worker-install.sh`, and `uninstall.sh`.
 - Zero-dependency `unittest` suite and GitHub Actions CI.

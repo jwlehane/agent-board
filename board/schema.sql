@@ -5,7 +5,7 @@
 -- Provenance:
 --   Assistant Involvement: Created with Google Antigravity Assistant
 --   Timestamp: 2026-12-05T18:42:00Z
---   Origin Host: jlc-googlebook
+--   Origin Host: workstation
 --   Conversation ID: 8e542eca-25e2-4fe4-90ca-84ae01523612
 
 CREATE TABLE IF NOT EXISTS tasks (

@@ -7,13 +7,13 @@
 #   3. Pre-claim MemAvailable safety floor (defers claiming on low-RAM VMs)
 #   4. Atomic claim (`agent-board next --json`)
 #   5. Background task-lease heartbeat loop during execution
-#   6. Pluggable harness adapter (`adapters/<harness>.sh`: agy, claude, codex, gemini, custom)
+#   6. Pluggable harness adapter (`adapters/<harness>.sh`: agy, claude, codex, aider, opencode, muse, custom)
 #   7. Dead-man's switch: marks any card left in 'running' state as 'blocked --kind transient'
 #
 # Provenance:
 # - Assistant Involvement: Created with Google Antigravity Assistant
 # - Timestamp: 2026-12-05T19:00:00Z
-# - Origin Host: jlc-googlebook
+# - Origin Host: workstation
 # - Conversation ID: 8e542eca-25e2-4fe4-90ca-84ae01523612
 set -euo pipefail
 
@@ -22,9 +22,11 @@ REPO_DIR="$(cd "$(dirname "$SCRIPT_PATH")/.." && pwd)"
 BOARD_CLI="$REPO_DIR/scripts/agent-board"
 CFG_FILE="${AGENT_BOARD_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/agent-board/worker.json}"
 
+PYTHON_BIN="$(command -v python3 || echo /usr/bin/python3)"
+
 # Load worker.json defaults if present
 if [[ -f "$CFG_FILE" ]]; then
-  eval "$(/usr/bin/python3 - "$CFG_FILE" << 'PYEOF'
+  eval "$("$PYTHON_BIN" - "$CFG_FILE" << 'PYEOF'
 import json, shlex, sys
 try:
     d = json.loads(open(sys.argv[1], encoding="utf-8").read())
@@ -58,7 +60,7 @@ WORKER_ROLES="${WORKER_ROLES:-general}"
 WORKER_FALLBACKS="${WORKER_FALLBACKS:-}"
 MIN_MEM_MB="${MIN_MEM_MB:-512}"
 HEARTBEAT_SEC="${HEARTBEAT_SEC:-240}"
-LOG_DIR="${AGENT_BOARD_LOG_DIR:-$HOME/.local/state/agent-board/logs}"
+LOG_DIR="${AGENT_BOARD_LOG_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/agent-board/logs}"
 mkdir -p "$LOG_DIR"
 
 LOCK_FILE="${XDG_RUNTIME_DIR:-/tmp}/agent-board-worker-${WORKER_ID}.lock"
@@ -84,14 +86,14 @@ HB_OUT="$("$BOARD_CLI" --json worker-heartbeat \
   --status idle \
   --mem-avail-mb "$MEM_MB" 2>/dev/null || echo "{}")"
 
-PAUSED="$(/usr/bin/python3 -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print("1" if d.get("paused") else "0")' <<< "$HB_OUT" 2>/dev/null || echo "0")"
+PAUSED="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print("1" if d.get("paused") else "0")' <<< "$HB_OUT" 2>/dev/null || echo "0")"
 if [[ "$PAUSED" == "1" ]]; then
   echo "[$(date -Iseconds)] Worker '${WORKER_ID}' is paused from board UI. Skipping claim."
   exit 0
 fi
 
 # Merge server-configured roles/fallbacks if updated remotely
-SERVER_ROLES="$(/usr/bin/python3 -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); r=d.get("roles") or []; fb=d.get("fallbacks") or []; print(",".join(r + [x for x in fb if x not in r]))' <<< "$HB_OUT" 2>/dev/null || true)"
+SERVER_ROLES="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); r=d.get("roles") or []; fb=d.get("fallbacks") or []; print(",".join(r + [x for x in fb if x not in r]))' <<< "$HB_OUT" 2>/dev/null || true)"
 CLAIM_ROLES="${SERVER_ROLES:-${WORKER_ROLES}${WORKER_FALLBACKS:+,$WORKER_FALLBACKS}}"
 
 # 2. Pre-claim RAM safety floor
@@ -102,16 +104,16 @@ fi
 
 # 3. Atomic claim
 CLAIM_JSON="$("$BOARD_CLI" --json next --roles "$CLAIM_ROLES" --harness "$WORKER_HARNESS" --worker-id "$WORKER_ID" 2>/dev/null || echo "{}")"
-CARD_ID="$(/usr/bin/python3 -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("id",""))' <<< "$CLAIM_JSON" 2>/dev/null || echo "")"
+CARD_ID="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("id",""))' <<< "$CLAIM_JSON" 2>/dev/null || echo "")"
 if [[ -z "$CARD_ID" ]]; then
   exit 0
 fi
 
-RUN_ID="$(/usr/bin/python3 -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("run_id",""))' <<< "$CLAIM_JSON" 2>/dev/null || echo "")"
-CARD_TITLE="$(/usr/bin/python3 -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("title",""))' <<< "$CLAIM_JSON" 2>/dev/null || echo "")"
-CARD_ROLE="$(/usr/bin/python3 -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("role","general"))' <<< "$CLAIM_JSON" 2>/dev/null || echo "general")"
-CARD_PRIORITY="$(/usr/bin/python3 -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("priority",1))' <<< "$CLAIM_JSON" 2>/dev/null || echo "1")"
-CARD_TIER="$(/usr/bin/python3 -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("tier","notify"))' <<< "$CLAIM_JSON" 2>/dev/null || echo "notify")"
+RUN_ID="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("run_id",""))' <<< "$CLAIM_JSON" 2>/dev/null || echo "")"
+CARD_TITLE="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("title",""))' <<< "$CLAIM_JSON" 2>/dev/null || echo "")"
+CARD_ROLE="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("role","general"))' <<< "$CLAIM_JSON" 2>/dev/null || echo "general")"
+CARD_PRIORITY="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("priority",1))' <<< "$CLAIM_JSON" 2>/dev/null || echo "1")"
+CARD_TIER="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("tier","notify"))' <<< "$CLAIM_JSON" 2>/dev/null || echo "notify")"
 
 echo "[$(date -Iseconds)] Claimed ${CARD_ID} (run=${RUN_ID}, role=${CARD_ROLE}): ${CARD_TITLE}"
 
@@ -197,7 +199,7 @@ if [[ -n "$HB_PID" ]]; then
 fi
 
 # 7. Dead-man's switch: inspect final task status on the board
-FINAL_STATUS="$("$BOARD_CLI" --json show "$CARD_ID" 2>/dev/null | /usr/bin/python3 -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("task",{}).get("status",""))' 2>/dev/null || echo "")"
+FINAL_STATUS="$("$BOARD_CLI" --json show "$CARD_ID" 2>/dev/null | "$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("task",{}).get("status",""))' 2>/dev/null || echo "")"
 if [[ "$FINAL_STATUS" == "running" ]]; then
   echo "[$(date -Iseconds)] Dead-man's switch: ${CARD_ID} still running after exit=${ADAPTER_EXIT}; marking blocked (transient)."
   "$BOARD_CLI" block "$CARD_ID" ${RUN_ID:+--run-id "$RUN_ID"} \

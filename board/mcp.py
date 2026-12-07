@@ -12,7 +12,7 @@ Every MCP tool call executes strictly under the resolved token's role/admin scop
 Provenance:
 - Assistant Involvement: Created with Google Antigravity Assistant
 - Timestamp: 2026-12-05T18:47:00Z
-- Origin Host: jlc-googlebook
+- Origin Host: workstation
 - Conversation ID: 8e542eca-25e2-4fe4-90ca-84ae01523612
 """
 
@@ -26,7 +26,7 @@ import secrets
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 from board import __version__
 from board.store import BoardError, BoardStore
@@ -130,6 +130,26 @@ button{{margin-top:1rem;width:100%;padding:.65rem;border:0;border-radius:8px;bac
 </form></div></body></html>"""
 
 
+def _is_valid_redirect_uri(redirect_uri: str, client_id: str = "") -> bool:
+    if not redirect_uri or any(ch.isspace() for ch in redirect_uri):
+        return False
+    parsed = urlparse(redirect_uri)
+    scheme = parsed.scheme.lower()
+    if scheme == "https":
+        valid_origin = bool(parsed.netloc)
+    elif scheme == "http":
+        valid_origin = parsed.hostname in ("localhost", "127.0.0.1", "::1")
+    else:
+        valid_origin = False
+    if not valid_origin:
+        return False
+    if client_id and client_id in _OAUTH_CLIENTS:
+        registered = _OAUTH_CLIENTS[client_id].get("redirect_uris") or []
+        if registered and redirect_uri not in registered:
+            return False
+    return True
+
+
 def handle_oauth_authorize_post(form: Dict[str, str], tokens_path: Path | str | None) -> Tuple[int, str, Optional[str]]:
     """Returns (http_status, body_or_redirect_url, content_type_if_html)."""
     identity = resolve_token(form.get("board_token"), tokens_path)
@@ -137,13 +157,14 @@ def handle_oauth_authorize_post(form: Dict[str, str], tokens_path: Path | str | 
         return 401, render_consent_html(form, "Invalid board token. Check your abt_... secret and try again."), "text/html; charset=utf-8"
 
     redirect_uri = form.get("redirect_uri", "")
-    if not redirect_uri.startswith(("https://", "http://localhost", "http://127.0.0.1")):
+    client_id = form.get("client_id", "")
+    if not _is_valid_redirect_uri(redirect_uri, client_id=client_id):
         return 400, render_consent_html(form, "Invalid redirect_uri."), "text/html; charset=utf-8"
 
     code = "abc_" + secrets.token_hex(20)
     _PENDING_CODES[code] = {
         "identity": identity,
-        "client_id": form.get("client_id", ""),
+        "client_id": client_id,
         "redirect_uri": redirect_uri,
         "code_challenge": form.get("code_challenge", ""),
         "expires_at": time.time() + CODE_TTL_SEC,
@@ -156,10 +177,17 @@ def handle_oauth_authorize_post(form: Dict[str, str], tokens_path: Path | str | 
 
 
 def handle_oauth_token_post(form: Dict[str, str]) -> Tuple[int, Dict[str, Any]]:
+    grant_type = form.get("grant_type")
+    if grant_type and grant_type != "authorization_code":
+        return 400, {"error": "unsupported_grant_type", "error_description": "Only authorization_code is supported."}
     code = form.get("code", "")
     rec = _PENDING_CODES.pop(code, None)
     if not rec or rec["expires_at"] < time.time():
         return 400, {"error": "invalid_grant", "error_description": "Authorization code invalid or expired."}
+    if form.get("client_id") and rec["client_id"] and form["client_id"] != rec["client_id"]:
+        return 400, {"error": "invalid_grant", "error_description": "client_id mismatch."}
+    if form.get("redirect_uri") and form["redirect_uri"] != rec["redirect_uri"]:
+        return 400, {"error": "invalid_grant", "error_description": "redirect_uri mismatch."}
     if rec["code_challenge"]:
         verifier = form.get("code_verifier", "")
         if not verifier or _pkce_s256(verifier) != rec["code_challenge"]:
@@ -288,6 +316,17 @@ MCP_TOOLS: List[Dict[str, Any]] = [
 ]
 
 
+def _mcp_int(val: Any, default: int, name: str) -> int:
+    if val is None or val == "":
+        return default
+    if isinstance(val, (bool, float)):
+        raise BoardError(f"Invalid integer for '{name}'.", 400)
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        raise BoardError(f"Invalid integer for '{name}'.", 400)
+
+
 def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any], store: BoardStore) -> Any:
     author = identity.get("label") or identity.get("harness") or "mcp-agent"
     harness = identity.get("harness") or "mcp"
@@ -302,7 +341,7 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
             status=args.get("status"),
             role=req_role,
             allowed_roles=allowed_roles,
-            limit=int(args.get("limit", 50)),
+            limit=_mcp_int(args.get("limit"), 50, "limit"),
         )
 
     if name == "board_show":
@@ -320,7 +359,7 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
             body=str(args.get("body") or ""),
             role=role,
             tier=str(args.get("tier") or "notify"),
-            priority=int(args.get("priority", 1)),
+            priority=_mcp_int(args.get("priority"), 1, "priority"),
             acceptance=str(args.get("acceptance") or ""),
             created_by=author,
         )

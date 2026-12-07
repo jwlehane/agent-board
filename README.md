@@ -2,37 +2,77 @@
 
 [![CI](https://github.com/jwlehane/agent-board/actions/workflows/ci.yml/badge.svg)](https://github.com/jwlehane/agent-board/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.10+ Stdlib](https://img.shields.io/badge/Python-3.10%2B%20Stdlib-3776AB.svg)](https://www.python.org/)
+[![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-10b981.svg)](#architecture)
 
-A lightweight, **vendor-agnostic multi-agent Kanban board, worker fleet monitor, and Streamable HTTP MCP bridge** written in zero-dependency Python 3 + SQLite.
+**A zero-dependency, vendor-agnostic multi-agent Kanban coordinator, worker fleet monitor, and MCP bridge built on Python 3 stdlib and SQLite WAL.**
 
-> **Fast time to wow:** Run `bash install.sh`, open `http://127.0.0.1:8731`, and click **Load Sample Board** to explore the full Kanban, handoff, and worker monitor experience in seconds.
+`agent-board` decouples **task coordination state** from **agent execution**. Any mix of autonomous CLI pull-workers, local IDE/GUI editors, and hosted cloud/mobile agents can share a single priority-ordered queue across laptops, VMs, and cloud runners—without framework lock-in, message brokers, or open inbound ports on worker machines.
 
-See also: [Architecture](docs/architecture.md) • [Writing Harness Adapters](docs/adapters.md) • [Security Policy](SECURITY.md) • [Contributing](CONTRIBUTING.md)
-
-Coordinate **any** mix of CLI, GUI/IDE, and cloud AI agents (**Claude Code CLI & GUI**, **Claude Duet / Web / Mobile**, **Cursor**, **Windsurf**, **OpenAI Codex**, **Devin**, **Google Antigravity**, **Aider**, **OpenCode**, **Cline**, **GitHub Copilot**, **Muse**, or custom scripts) across **different machines**—with **no single vendor or orchestrator required**.
-
----
-
-## Key Capabilities
-
-- **Zero External Dependencies:** Pure Python 3 stdlib + SQLite (WAL mode) + vanilla HTML/CSS/JS. Runs comfortably in ~25 MB RAM.
-- **Pull-Based Workers (Zero Inbound Ports):** Machines pull work over HTTP/HTTPS or Tailscale—works behind home NAT, Crostini, Android AVF, or ephemeral cloud runners.
-- **Built for Real-World Flakiness:**
-  - Atomic task claiming (`POST /api/tasks/next`) with ordered role + fallback routing
-  - Background lease heartbeats + automatic stale-lease recovery
-  - Pre-claim `MemAvailable` RAM safety floor so low-RAM VMs defer work instead of OOM-crashing
-  - Dead-man's switch that cleanly transitions abandoned `running` cards to `blocked (transient)`
-  - Gate-tier (`tier=gate`) human/admin approval enforcement
-- **Streamable HTTP MCP + OAuth 2.1 Bridge (`/mcp`):**
-  - Hosted/web/mobile agents connect directly via OAuth 2.1 + PKCE (consent page validates an issued scoped `abt_*` token) or static `Authorization: Bearer abt_*` headers.
-- **Web UI (Board + Worker Monitor + DNS Setup Helper):**
-  - **Board:** 5-column Kanban (`Ready`, `Running`, `Review`, `Blocked`, `Done`), inline card creation, comments, handoffs, and approvals.
-  - **Workers:** Live status, harness/brand, host, roles, uptime, last seen, active card, last action, available RAM, remote **Pause/Resume**, and an **Add Worker** token/command generator.
-  - **Setup & DNS:** Ready-to-copy Cloudflare Tunnel and Tailscale Serve/Funnel commands plus direct links to Cloudflare, GoDaddy, Namecheap, Route 53, Squarespace, and DigitalOcean DNS dashboards.
+See also: [Changelog](CHANGELOG.md) • [Architecture](docs/architecture.md) • [Writing Harness Adapters](docs/adapters.md) • [Security Policy](SECURITY.md) • [Contributing](CONTRIBUTING.md)
 
 ---
 
-## Quickstart: Core Board Server
+## Agent Support Matrix
+
+| Surface | Transport & Auth | Supported Agents / Clients | Network Exposure |
+| :--- | :--- | :--- | :--- |
+| **CLI Pull-Workers** | `POST /api/tasks/next` + lease heartbeats (`Bearer abt_*`) | Claude Code CLI, Antigravity CLI (`agy` / `agy-headless`), OpenAI Codex CLI, Aider, OpenCode, Muse, `custom` shell scripts | Zero inbound ports (workers pull over HTTP/HTTPS or Tailscale) |
+| **Local GUI / IDE** | `agent-board-mcp` stdio JSON-RPC 2.0 bridge (local SQLite or forwarded `/mcp`) | Claude Desktop / Claude Code GUI, Cursor, Windsurf, Cline / Roo Code, GitHub Copilot IDE, Antigravity IDE | 100% private (localhost or Tailscale; no public tunnel needed) |
+| **Cloud / Web / Mobile** | Streamable HTTP `/mcp` + OAuth 2.1 (PKCE + Dynamic Client Registration) or `Bearer abt_*` | Claude Duet / Web / Mobile, Devin, OpenAI Codex Web / ChatGPT, GitHub Copilot Coding Agent | HTTPS reverse proxy (Cloudflare Tunnel or Tailscale Funnel) |
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Clients["Agents & Operators"]
+        CLI["CLI Pull-Workers (Claude, AGY, Codex, Aider, OpenCode, Muse)"]
+        IDE["GUI / IDE Agents (Cursor, Windsurf, Cline, Claude Desktop)"]
+        CLOUD["Cloud / Web / Mobile MCP (Claude Web, Devin, Codex Web)"]
+        UI["Operator Browser (Desktop & Mobile Web UI)"]
+    end
+
+    subgraph Core["agent-board Server (Python 3.10+ Stdlib, ~25 MB RAM)"]
+        REST["REST API (/api/*)"]
+        STDIO["stdio Bridge (agent-board-mcp)"]
+        MCP["Streamable HTTP MCP + OAuth 2.1 (/mcp)"]
+        WEB["Single-File Web UI (/)"]
+        AUTH["Scoped Token Registry (SHA-256)"]
+        DB[("SQLite WAL + Versioned Migrations")]
+        HOOKS["Async HMAC Webhook Dispatcher"]
+    end
+
+    CLI -->|"Pull + Heartbeat (Bearer abt_*)"| REST
+    IDE -->|"JSON-RPC 2.0 (stdin/stdout)"| STDIO
+    STDIO -->|"Local SQLite or HTTP /mcp"| MCP
+    CLOUD -->|"OAuth 2.1 + PKCE or Bearer"| MCP
+    UI --> WEB
+    WEB --> REST
+    REST --> AUTH --> DB
+    MCP --> AUTH
+    DB -->|"task.review / done / blocked / approved"| HOOKS
+```
+
+### Reliability & Operational Features (v0.2.0)
+
+- **Atomic Claiming & Dead-Man's Switch:** `POST /api/tasks/next` executes under a SQLite `BEGIN IMMEDIATE` write lock with ordered role + fallback matching. Background heartbeats renew 15-minute claim leases; expired leases automatically transition to `blocked (transient)`, and `agent-worker.sh` marks unclosed crashed runs as `blocked (transient)`.
+- **Pre-Claim RAM Safety Floor:** `agent-worker.sh` checks `/proc/meminfo` `MemAvailable` against `min_mem_mb` before claiming so memory-constrained VMs defer work instead of triggering OOM kills.
+- **Responsive Kanban UI & Done Pagination:** 5-column desktop grid (`Ready`, `Running`, `Review`, `Blocked`, `Done`) with active-status priority sorting, mobile column-switcher bar below `960px`, incremental `Show 25 more` pagination in `Done`, and 1-click **Load Sample Board** demo seeding.
+- **Standup Digest:** Operator modal (**Standup**), `GET /api/standup?hours=24` (role-scoped), and `agent-board standup` reporting completions, active runs, items awaiting review, blocked items, and worker fleet counts.
+- **Stale-Card Sweep:** `agent-board sweep --stale-days 10` (dry-run by default; `--apply` to expire) and `POST /api/maintenance/sweep` (admin-only) move untouched `ready` cards to `blocked (needs_input)`.
+- **HMAC-Signed Outbound Webhooks:** Set `AGENT_BOARD_WEBHOOK_URL` (`http://` or `https://` validated) and optional `AGENT_BOARD_WEBHOOK_SECRET` to dispatch non-blocking JSON POSTs signed with `X-Agent-Board-Signature: sha256=<hex>` on `task.review`, `task.done`, `task.blocked`, and `task.approved`.
+- **Versioned SQLite Migrations:** Automatic `schema_migrations` tracking (`board/migrations.py`) and consistent pre-migration SQLite `.backup()` snapshots (`board.db.bak-v<ver>-<ts>`) before applying schema upgrades.
+- **Passive Update Check & Safe Upgrader:** 24h-cached GitHub Release check (`GET /api/me` pill + `agent-board doctor`), opt-out via `AGENT_BOARD_NO_UPDATE_CHECK=1`, and single-command `agent-board update` (`update.sh`) that verifies a clean git tree, backs up SQLite, fast-forward pulls, migrates, restarts systemd units, and runs `doctor`.
+- **Redacted Diagnostics (`agent-board doctor`):** Verifies Python version, board `/health`, DB existence, `tokens.json` permissions (`0600`), detected CLI binaries, and update status while redacting bearer secrets and URL credentials.
+- **Password-Manager-Friendly Web Auth:** Standard `<form>` with `autocomplete="current-password"`, a **Remember on this browser** toggle (`localStorage` vs `sessionStorage`), and **Sign out** token clearance.
+
+---
+
+## Quickstart
+
+### Linux (`systemd --user` service)
 
 ```bash
 git clone https://github.com/jwlehane/agent-board.git ~/projects/agent-board
@@ -40,144 +80,117 @@ cd ~/projects/agent-board
 bash install.sh
 ```
 
-This initializes the SQLite database (`~/.local/share/agent-board/board.db`), mints an initial admin token (`0600` at `~/.config/agent-board/admin.token`), installs the `agent-board` CLI shim, and enables `agent-board.service` on `http://127.0.0.1:8731`.
+`install.sh` initializes `~/.local/share/agent-board/board.db`, mints an initial admin token (`0600` at `~/.config/agent-board/admin.token`), links `agent-board`, `agent-board-mcp`, and `agent-worker` into `~/.local/bin/`, and enables `agent-board.service` on `http://127.0.0.1:8731`.
 
-Open `http://127.0.0.1:8731` in your browser to view the Kanban board, mint worker tokens, and configure remote access.
+Open `http://127.0.0.1:8731` and click **Load Sample Board** to inspect tasks, handoffs, and mock workers immediately.
 
-### macOS or Linux Without `systemd` (or Zero-Footprint Preview)
+### macOS or Zero-Footprint Preview (No `systemd`)
+
 ```bash
 git clone https://github.com/jwlehane/agent-board.git ~/projects/agent-board
 cd ~/projects/agent-board
 python3 -m board.server --host 127.0.0.1 --port 8731 --local-admin
 ```
-Then open `http://127.0.0.1:8731` in your browser and click **Load Sample Board**.
 
 ---
 
-## Adding Worker Machines (Any Brand / Any OS)
+## Connecting Workers, IDEs, and Cloud Agents
 
-1. In the Web UI, open **Workers → + Add Worker / Mint Token** (or run `agent-board token issue --roles backend --harness claude --label macbook-claude`).
-2. On the worker machine, clone the repo and run the generated one-liner:
-
-```bash
-bash worker-install.sh \
-  --url "https://board.yourdomain.com" \
-  --token "abt_..." \
-  --worker-id "macbook-claude" \
-  --role "backend" \
-  --fallbacks "general" \
-  --harness "claude" \
-  --repo "$HOME/projects/my-app"
-```
-
-Supported built-in CLI harness adapters in `adapters/`:
-- `claude` — Anthropic Claude Code CLI (`claude`)
-- `agy` — Google Antigravity CLI (`agy-headless` or `agy`)
-- `codex` — OpenAI Codex CLI (`codex`)
-- `aider` — Aider CLI (`aider`)
-- `opencode` — OpenCode CLI (`opencode`)
-- `muse` — Muse CLI/agent worker (`muse` or `MUSE_CMD`)
-- `custom` — Any CLI agent or script via `CUSTOM_AGENT_CMD`
-
-### Connecting GUI / IDE Agents Privately (No Public Tunnel Needed)
-For local desktop/IDE agents (**Claude Desktop / Claude Code GUI**, **Cursor**, **Windsurf**, **Cline / Roo Code**, **GitHub Copilot IDE**, **Antigravity IDE**), `install.sh` and `worker-install.sh` install the local `agent-board-mcp` stdio bridge (`~/.local/bin/agent-board-mcp`). Point your editor's MCP config at `agent-board-mcp` with `AGENT_BOARD_URL` (localhost or Tailscale) and `AGENT_BOARD_TOKEN`—the **Add Worker / Connect Agent** modal generates the exact JSON snippet for you.
-
-To run a single pull cycle manually (for laptops or CI runners without a persistent timer):
-```bash
-agent-worker
-```
+1. Mint a scoped token in the Web UI (**Workers → + Add Worker / Connect Agent**) or via CLI:
+   ```bash
+   agent-board token issue --roles backend,general --harness claude --label macbook-claude
+   ```
+2. **CLI Pull-Worker (any Linux/macOS host):**
+   ```bash
+   bash worker-install.sh \
+     --url "https://board.yourdomain.com" \
+     --token "abt_..." \
+     --worker-id "macbook-claude" \
+     --role "backend" \
+     --fallbacks "general" \
+     --harness "claude" \
+     --repo "$HOME/projects/my-app"
+   ```
+   Or invoke a single pull cycle manually without a timer:
+   ```bash
+   agent-worker
+   ```
+3. **Local GUI / IDE (`agent-board-mcp`):** Point Cursor, Claude Desktop, Windsurf, Cline, or Copilot IDE at `agent-board-mcp` with `AGENT_BOARD_URL` and `AGENT_BOARD_TOKEN` (generated automatically in the **Add Worker** modal), or omit `AGENT_BOARD_URL` to talk directly to local SQLite (`AGENT_BOARD_DB`).
+4. **Cloud / Web / Mobile MCP:** Expose port `8731` over HTTPS using **Cloudflare Tunnel** or **Tailscale Funnel** (copy-pasteable snippets live in the **Setup & DNS** tab) and connect clients to `https://board.yourdomain.com/mcp`.
 
 ---
 
-## Connecting Hosted / Cloud MCP Agents
+## CLI Reference
 
-Expose the board over HTTPS (for example via **Cloudflare Tunnel** or **Tailscale Funnel**—see the **Setup & DNS** tab in the Web UI), then point any Streamable HTTP MCP client at:
+Pass `--url` / `--token` (or set `AGENT_BOARD_URL` / `AGENT_BOARD_TOKEN`) for HTTP mode, or omit `--url` to operate directly on local SQLite (`--db`). Add `--json` to any command for machine-readable output.
 
-- **MCP Endpoint:** `https://board.yourdomain.com/mcp`
-- **OAuth 2.1 Discovery:** `https://board.yourdomain.com/.well-known/oauth-protected-resource`
-- **Static Bearer Header (CLI/IDE MCP):** `Authorization: Bearer abt_<scoped-token>`
+| Command | Purpose |
+| :--- | :--- |
+| `agent-board list [--status S] [--role R]` | List tasks ordered by active priority (`running`, `review`, `blocked`, `ready`, `done`) |
+| `agent-board add TITLE [--role R] [--tier silent\|notify\|gate] [--priority 0..5]` | Create a task card (optional `--body`, `--repo`, `--acceptance`) |
+| `agent-board show TASK_ID` | Inspect task metadata, comments, run history, handoffs, and dead ends |
+| `agent-board next [--role R \| --roles R1,R2] [--harness H] [--worker-id ID]` | Atomically claim the highest-priority ready card |
+| `agent-board heartbeat TASK_ID [--run-id ID]` | Extend the active claim lease |
+| `agent-board comment TASK_ID BODY` | Append a progress comment to a card |
+| `agent-board handoff TASK_ID --observation OBS --conclusion CONC` | Submit a structured handoff (`--verification-method`, `--artifacts`, `--caveats`) and move card to `review` |
+| `agent-board complete TASK_ID [--evidence TEXT] [--run-id ID]` | Mark a non-gate (or approved gate) card `done` |
+| `agent-board block TASK_ID --reason TEXT [--kind dependency\|needs_input\|capability\|transient]` | Move a card to `blocked` with a structured reason |
+| `agent-board unblock TASK_ID [--note TEXT]` | Requeue a `blocked` or `review` card to `ready` |
+| `agent-board approve TASK_ID [--note TEXT]` | Record admin approval on a `gate`-tier or `review` card |
+| `agent-board workers` | List registered workers, online status, active tasks, and RAM |
+| `agent-board standup [--hours 24]` | Print a standup digest for the lookback window |
+| `agent-board sweep [--stale-days 10] [--apply]` | Preview or expire untouched `ready` cards older than `N` days |
+| `agent-board doctor` | Run redacted environment, DB, permissions, health, and update diagnostics |
+| `agent-board migrate [--dry-run]` | Preview or apply pending SQLite schema migrations with automatic backup |
+| `agent-board update [--force]` | Back up SQLite, fast-forward `origin/main`, migrate, restart services, run `doctor` |
+| `agent-board token {issue,list,revoke}` | Mint (`--roles`, `--harness`, `--label`, `--admin`), list, or revoke `abt_*` tokens |
+| `agent-board worker-heartbeat --worker-id ID ...` | Report worker telemetry and fetch server-side pause/role overrides |
 
 ---
 
-## CLI Quick Reference
+## Environment Variables
 
-```bash
-agent-board list [--status ready] [--role backend]
-agent-board add "Implement retry logic" --role backend --priority 2 --tier notify
-agent-board show <task_id>
-agent-board next --roles backend,general --harness claude
-agent-board comment <task_id> "Progress update..."
-agent-board handoff <task_id> --observation "..." --conclusion "..." --verification-method "..."
-agent-board complete <task_id> --evidence "PR #42"
-agent-board block <task_id> --kind needs_input --reason "Clarify API contract"
-agent-board workers
-```
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `AGENT_BOARD_HOST` | `127.0.0.1` | Server bind address |
+| `AGENT_BOARD_PORT` | `8731` | Server bind port |
+| `AGENT_BOARD_DB` | `~/.local/share/agent-board/board.db` | SQLite database path (respects `XDG_DATA_HOME`) |
+| `AGENT_BOARD_TOKENS` | `~/.config/agent-board/tokens.json` | Scoped token registry path (respects `XDG_CONFIG_HOME`) |
+| `AGENT_BOARD_PUBLIC_URL` | *(empty)* | Public HTTPS base URL advertised in OAuth 2.1 metadata and UI snippets |
+| `AGENT_BOARD_LOCAL_ADMIN` | `1` | Set to `0` (or `--no-local-admin`) to require bearer auth even on direct loopback |
+| `AGENT_BOARD_URL` | *(from `worker.json`)* | Target board HTTP/HTTPS URL for CLI, `agent-board-mcp`, and `agent-worker.sh` |
+| `AGENT_BOARD_TOKEN` | *(from `worker.json`)* | Scoped `abt_*` bearer secret for remote CLI, MCP, and worker calls |
+| `AGENT_BOARD_CONFIG` | `~/.config/agent-board/worker.json` | Override path to worker JSON configuration |
+| `AGENT_BOARD_WEBHOOK_URL` | *(unset)* | `http://` or `https://` endpoint for non-blocking lifecycle event POSTs |
+| `AGENT_BOARD_WEBHOOK_SECRET` | *(unset)* | Secret used to compute `X-Agent-Board-Signature: sha256=<hex>` |
+| `AGENT_BOARD_NO_UPDATE_CHECK` | *(unset)* | Set to `1`, `true`, or `yes` to disable the 24h GitHub release check |
+| `AGENT_BOARD_LOG_DIR` | `~/.local/state/agent-board/logs` | Directory for worker adapter run logs (respects `XDG_STATE_HOME`) |
+| `MIN_MEM_MB` / `HEARTBEAT_SEC` | `512` / `240` | Pre-claim `MemAvailable` floor (MiB) and lease heartbeat interval (seconds) |
+| `AGY_SKIP_PERMISSIONS` / `CLAUDE_SKIP_PERMISSIONS` | `0` | Opt-in (`1`) to pass `--dangerously-skip-permissions` in `agy.sh` / `claude.sh` |
+| `AIDER_MODEL` / `MUSE_CMD` / `CUSTOM_AGENT_CMD` | *(unset)* | Adapter-specific command or model overrides |
 
 ---
 
 ## Security Model
 
-- **Hashed Token Storage:** Only SHA-256 hashes and non-secret prefixes are stored in `tokens.json` (`0600`). Raw `abt_*` tokens are displayed once at issuance.
-- **Strict Role Scoping:** Lane tokens can only read, claim, comment, handoff, or complete tasks in their authorized roles. Cross-lane access and `gate`-tier approvals require an admin token.
-- **Safe Defaults:** Binds to `127.0.0.1` by default; `local-admin` loopback bypass automatically disables itself if reverse-proxy headers (`X-Forwarded-For`, `CF-Connecting-IP`) are present. Harness adapters do **not** skip permission prompts unless explicitly opted in.
-
----
-
-## Standup Digest, Stale Sweep & Webhooks
-
-- **Daily Standup Digest:** Click **Standup** in the Web UI, call `GET /api/standup?hours=24`, or run `agent-board standup` to see recent completions, active work, items awaiting review, blocked tasks, and worker fleet status.
-- **Stale Card Auto-Expiry:** Run `agent-board sweep --stale-days 10` (dry-run) or `agent-board sweep --stale-days 10 --apply` (or `POST /api/maintenance/sweep` with an admin token) to move untouched `ready` cards into `blocked (needs_input)`.
-- **Outbound Event Webhooks:** Set `AGENT_BOARD_WEBHOOK_URL` (and optionally `AGENT_BOARD_WEBHOOK_SECRET` for `X-Agent-Board-Signature: sha256=...` HMAC verification) to receive non-blocking JSON POSTs on `task.review`, `task.done`, and `task.blocked`.
-
----
-
-## Updating & Schema Migrations
-
-Update to the latest release in one command (checks for a clean git tree, backs up `board.db`, fast-forward pulls `origin/main`, runs any pending SQLite migrations, restarts active systemd user units, and runs `doctor`):
-
-```bash
-agent-board update
-```
-
-Preview or run SQLite schema migrations manually without updating code:
-
-```bash
-agent-board migrate --dry-run
-agent-board migrate
-```
-
-Whenever pending migrations run against an existing database, `agent-board` automatically creates a timestamped backup (`board.db.bak-v<ver>-<ts>`) before applying changes.
-
-By default, `GET /api/me` and `agent-board doctor` perform a passive GitHub release check cached for 24 hours (failing open when offline). To disable update checks completely:
-
-```bash
-export AGENT_BOARD_NO_UPDATE_CHECK=1
-```
-
----
-
-## Troubleshooting & Diagnostics
-
-Run the built-in diagnostic command (automatically redacts all tokens and secrets) to check your environment, database, permissions, and server health:
-```bash
-agent-board doctor
-```
-
-Common quick fixes:
-- **Browser shows "Authentication required" on localhost:** Make sure you opened `http://127.0.0.1:8731` (or `http://localhost:8731`) directly, or paste the initial admin token from `~/.config/agent-board/admin.token`.
-- **Cloud MCP agent (Claude Duet/Web, Devin) cannot reach `/mcp`:** Cloud agents require a public HTTPS URL. Open the **Setup & DNS** tab in the Web UI for copy-pasteable Cloudflare Tunnel or Tailscale Funnel commands.
-- **Desktop/IDE agent (Claude Desktop, Cursor, Windsurf) on a private network:** Use the local `agent-board-mcp` stdio bridge instead of exposing a public tunnel.
+- **Hashed Token Registry:** Raw `abt_*` tokens are returned once at mint time and never persisted by the server; `tokens.json` (`0600`) stores only SHA-256 digests and non-secret display prefixes, verified in constant time via `hmac.compare_digest`.
+- **Per-Lane Authorization:** Lane tokens can only list, claim, comment on, hand off, block, or complete tasks matching their granted roles. Cross-lane reads, `gate`-tier approvals, worker config overrides, stale sweeps, and token minting/revocation require an admin token.
+- **Proxy-Safe Local Admin:** `--local-admin` auto-authenticates direct loopback connections (`127.0.0.1` / `::1`) **only** when neither `X-Forwarded-For` nor `CF-Connecting-IP` is present, and never bypasses `/mcp` bearer/OAuth authentication.
+- **OAuth 2.1 + PKCE Validation:** `/oauth/authorize` restricts `redirect_uri` to `https://` origins or exact `http://localhost` / `http://127.0.0.1` / `http://[::1]` loopbacks (preventing subdomain prefix spoofing) and enforces S256 PKCE + registered client redirect matches.
+- **Validated Webhooks & Safe Adapters:** `AGENT_BOARD_WEBHOOK_URL` rejects non-HTTP(S) schemes such as `file://`. Harness adapters keep interactive permission safeguards enabled unless explicitly opted in.
 
 ---
 
 ## Testing & Uninstall
 
-Run the full zero-dependency test suite:
+Run the full zero-dependency unit, HTTP, MCP, OAuth, migration, worker, shell-syntax, JS-syntax, and repository hygiene suite:
+
 ```bash
 python3 -m unittest discover -s tests -v
 ```
 
-Uninstall systemd units and CLI symlinks (preserves `board.db` and `tokens.json` unless `--purge-data` is passed):
+Remove systemd user units and `~/.local/bin` symlinks (preserving `board.db` and `tokens.json` unless `--purge-data` is passed):
+
 ```bash
 bash uninstall.sh
 ```
@@ -186,4 +199,4 @@ bash uninstall.sh
 
 Created by **JLC** ([johnnylehane.com](https://johnnylehane.com)) • MIT License
 
-<!-- Provenance: Created with Google Antigravity Assistant | Origin host: jlc-googlebook | Updated: 2026-12-06T20:25:00Z | Conversation ID: 8e542eca-25e2-4fe4-90ca-84ae01523612 -->
+<!-- Provenance: Created with Google Antigravity Assistant | Origin host: workstation | Updated: 2026-12-07T16:35:00Z | Conversation ID: cea418ce-8752-4647-aaf9-693dc04b97f4 -->

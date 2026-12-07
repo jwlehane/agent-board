@@ -7,7 +7,7 @@
 # Provenance:
 # - Assistant Involvement: Created with Google Antigravity Assistant
 # - Timestamp: 2026-12-06T19:30:00Z
-# - Origin Host: jlc-googlebook
+# - Origin Host: workstation
 # - Conversation ID: cd041b02-28d5-4ef1-8984-958155fb0fb4
 set -euo pipefail
 
@@ -31,7 +31,7 @@ if [[ "$FORCE" -ne 1 ]] && [[ -n "$(git status --porcelain)" ]]; then
   exit 1
 fi
 
-DB_PATH="${AGENT_BOARD_DB:-$HOME/.local/share/agent-board/board.db}"
+DB_PATH="${AGENT_BOARD_DB:-${XDG_DATA_HOME:-$HOME/.local/share}/agent-board/board.db}"
 if [[ -f "$DB_PATH" ]]; then
   TS="$(date -u +%Y%m%dT%H%M%SZ)"
   BACKUP_PATH="${DB_PATH}.bak-pre-update-${TS}"

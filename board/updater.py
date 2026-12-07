@@ -8,7 +8,7 @@ AGENT_BOARD_NO_UPDATE_CHECK=1, and always fails open when offline or rate-limite
 Provenance:
 - Assistant Involvement: Created with Google Antigravity Assistant
 - Timestamp: 2026-12-06T19:30:00Z
-- Origin Host: jlc-googlebook
+- Origin Host: workstation
 - Conversation ID: cd041b02-28d5-4ef1-8984-958155fb0fb4
 """
 
@@ -21,6 +21,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 CACHE_TTL_SEC = 86400  # 24 hours
@@ -61,6 +62,16 @@ def _fetch_json(url: str, timeout: int = HTTP_TIMEOUT_SEC) -> Any:
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _safe_http_url(url: str) -> str:
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    parsed = urlparse(raw)
+    if parsed.scheme.lower() in ("http", "https") and parsed.netloc:
+        return raw
+    return ""
+
+
 def _fetch_latest_from_github(repo: str) -> Optional[Tuple[str, str]]:
     """Return (latest_version, html_url) from GitHub releases or tags, or None on error."""
     releases_url = f"https://api.github.com/repos/{repo}/releases/latest"
@@ -69,7 +80,8 @@ def _fetch_latest_from_github(repo: str) -> Optional[Tuple[str, str]]:
         if isinstance(data, dict) and data.get("tag_name"):
             tag = str(data["tag_name"]).strip()
             latest = tag.lstrip("vV")
-            url = str(data.get("html_url") or f"https://github.com/{repo}/releases/tag/{tag}")
+            fallback = f"https://github.com/{repo}/releases/tag/{tag}"
+            url = _safe_http_url(str(data.get("html_url") or "")) or fallback
             return latest, url
     except HTTPError as exc:
         if exc.code != 404:
@@ -114,7 +126,7 @@ def check_for_update(
             ):
                 latest = cached.get("latest")
                 checked = bool(cached.get("checked", False))
-                url = str(cached.get("url") or "")
+                url = _safe_http_url(str(cached.get("url") or ""))
                 update_avail = bool(checked and latest and parse_semver(str(latest)) > parse_semver(current_version))
                 return {
                     "checked": checked,

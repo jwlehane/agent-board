@@ -16,6 +16,7 @@ from pathlib import Path
 REPO_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_DIR))
 
+from board import __version__  # noqa: E402
 from board.server import AgentBoardServer  # noqa: E402
 from board.store import BoardStore  # noqa: E402
 from board.tokens import issue_token  # noqa: E402
@@ -26,6 +27,7 @@ class TestWorkerAndScripts(unittest.TestCase):
         scripts = [
             REPO_DIR / "install.sh",
             REPO_DIR / "worker-install.sh",
+            REPO_DIR / "update.sh",
             REPO_DIR / "uninstall.sh",
             REPO_DIR / "scripts/agent-board",
             REPO_DIR / "scripts/agent-board-mcp",
@@ -179,6 +181,44 @@ class TestWorkerAndScripts(unittest.TestCase):
             self.assertEqual(resps[0]["result"]["serverInfo"]["name"], "agent-board")
             self.assertFalse(resps[2]["result"]["isError"])
             self.assertIn("From stdio MCP", resps[2]["result"]["content"][0]["text"])
+
+    def test_repo_hygiene_and_release_metadata(self) -> None:
+        self.assertEqual(__version__, "0.2.0")
+        readme = (REPO_DIR / "README.md").read_text(encoding="utf-8")
+        changelog = (REPO_DIR / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertIn("Created by **JLC**", readme)
+        self.assertIn("v0.2.0", changelog)
+        self.assertIn("v0.1.0", changelog)
+
+        # Build forbidden leakage markers dynamically so this test file contains zero literal matches
+        forbidden_tokens = [
+            "".join(["jlc", "-", "board"]),
+            "".join(["jlc", "_", "role"]),
+            "".join(["gb", "-", "agy"]),
+            "".join(["al", "den"]),
+            "".join(["len", "ny"]),
+            "".join(["blt", "_"]),
+            "".join(["X-", "GB", "-Token"]),
+            "".join(["jlc", "-", "google", "book"]),
+            "".join(["google", "book"]),
+        ]
+        files_to_scan = [
+            p
+            for p in REPO_DIR.rglob("*")
+            if p.is_file()
+            and ".git" not in p.parts
+            and "__pycache__" not in p.parts
+            and p.suffix in {".py", ".sh", ".sql", ".html", ".md", ".yml", ".yaml", ""}
+        ]
+        self.assertGreater(len(files_to_scan), 15)
+        for path in files_to_scan:
+            text = path.read_text(encoding="utf-8", errors="replace").lower()
+            for needle in forbidden_tokens:
+                self.assertNotIn(
+                    needle.lower(),
+                    text,
+                    f"Personal/host leakage marker '{needle}' found in {path.relative_to(REPO_DIR)}",
+                )
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ Serves:
 Provenance:
 - Assistant Involvement: Created with Google Antigravity Assistant
 - Timestamp: 2026-12-05T18:50:00Z
-- Origin Host: jlc-googlebook
+- Origin Host: workstation
 - Conversation ID: 8e542eca-25e2-4fe4-90ca-84ae01523612
 """
 
@@ -28,7 +28,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Optional
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from board import __version__
 from board.mcp import (
@@ -46,6 +46,36 @@ from board.tokens import authorized_for_role, default_tokens_path, issue_token, 
 from board.updater import check_for_update
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
+
+
+def _parse_int(val: Any, name: str, minimum: Optional[int] = None, maximum: Optional[int] = None) -> int:
+    """Strictly parse an integer parameter, raising HTTP 400 BoardError on invalid input."""
+    if isinstance(val, (bool, float)) or val is None or val == "":
+        raise BoardError(f"Invalid integer for '{name}'.", 400)
+    try:
+        parsed = int(val)
+    except (TypeError, ValueError):
+        raise BoardError(f"Invalid integer for '{name}'.", 400)
+    if minimum is not None and parsed < minimum:
+        raise BoardError(f"'{name}' must be >= {minimum}.", 400)
+    if maximum is not None and parsed > maximum:
+        raise BoardError(f"'{name}' must be <= {maximum}.", 400)
+    return parsed
+
+
+def _parse_bool(val: Any, name: str) -> bool:
+    """Strictly parse a boolean parameter, raising HTTP 400 BoardError on invalid input."""
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int) and val in (0, 1):
+        return bool(val)
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "1", "yes"):
+            return True
+        if low in ("false", "0", "no"):
+            return False
+    raise BoardError(f"Invalid boolean for '{name}'.", 400)
 
 
 class AgentBoardServer(ThreadingHTTPServer):
@@ -100,7 +130,10 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
         self._send_bytes(status, "application/json; charset=utf-8", json.dumps(payload).encode("utf-8"), extra_headers)
 
     def _read_body(self, max_bytes: int = 1_048_576) -> bytes:
-        length = min(max_bytes, int(self.headers.get("Content-Length", "0") or "0"))
+        raw_len = self.headers.get("Content-Length")
+        if not raw_len:
+            return b""
+        length = min(max_bytes, _parse_int(raw_len, "Content-Length", minimum=0))
         return self.rfile.read(length) if length > 0 else b""
 
     def _read_json(self) -> Dict[str, Any]:
@@ -160,7 +193,12 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                         "service": "agent-board",
                         "version": __version__,
                         "uptime_sec": int(time.time()) - self.server.started_at,
-                        "local_admin": self.server.local_admin and self._is_loopback() and not self.headers.get("CF-Connecting-IP"),
+                        "local_admin": (
+                            self.server.local_admin
+                            and self._is_loopback()
+                            and not self.headers.get("X-Forwarded-For")
+                            and not self.headers.get("CF-Connecting-IP")
+                        ),
                     },
                 )
                 return
@@ -201,7 +239,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 ident = self._require_auth(allow_local_ui=True)
                 if not ident:
                     return
-                hours = int(qs.get("hours", "24"))
+                hours = _parse_int(qs["hours"], "hours", minimum=1) if "hours" in qs else 24
                 allowed = None if ident.get("admin") else list(ident.get("roles") or [])
                 self._send_json(HTTPStatus.OK, self.server.store.standup_summary(hours=hours, allowed_roles=allowed))
                 return
@@ -214,25 +252,28 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 if req_role and not authorized_for_role(ident, req_role):
                     raise BoardError(f"Token not authorized for role '{req_role}'.", 403)
                 allowed = None if ident.get("admin") else list(ident.get("roles") or [])
+                limit = _parse_int(qs["limit"], "limit", minimum=1) if "limit" in qs else 200
                 tasks = self.server.store.list_tasks(
                     status=qs.get("status"),
                     role=req_role,
                     allowed_roles=allowed,
-                    limit=int(qs.get("limit", "200")),
+                    limit=limit,
                 )
                 self._send_json(HTTPStatus.OK, {"tasks": tasks})
                 return
 
             if path.startswith("/api/tasks/"):
-                ident = self._require_auth(allow_local_ui=True)
-                if not ident:
+                parts = path.strip("/").split("/")
+                if len(parts) == 3:
+                    ident = self._require_auth(allow_local_ui=True)
+                    if not ident:
+                        return
+                    task_id = unquote(parts[2])
+                    detail = self.server.store.get_task_detail(task_id)
+                    if not authorized_for_role(ident, detail["task"]["role"]):
+                        raise BoardError("Token not authorized for this task's role.", 403)
+                    self._send_json(HTTPStatus.OK, detail)
                     return
-                task_id = path.split("/")[3]
-                detail = self.server.store.get_task_detail(task_id)
-                if not authorized_for_role(ident, detail["task"]["role"]):
-                    raise BoardError("Token not authorized for this task's role.", 403)
-                self._send_json(HTTPStatus.OK, detail)
-                return
 
             if path == "/api/workers":
                 ident = self._require_auth(allow_local_ui=True)
@@ -304,12 +345,13 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 role = str(body.get("role") or ident.get("role") or "general")
                 if not authorized_for_role(ident, role):
                     raise BoardError(f"Token not authorized to create tasks in role '{role}'.", 403)
+                priority = _parse_int(body["priority"], "priority") if "priority" in body else 1
                 task = self.server.store.create_task(
                     title=str(body.get("title") or ""),
                     body=str(body.get("body") or ""),
                     role=role,
                     tier=str(body.get("tier") or "notify"),
-                    priority=int(body.get("priority", 1)),
+                    priority=priority,
                     repo=str(body.get("repo") or ""),
                     acceptance=str(body.get("acceptance") or ""),
                     created_by=str(body.get("created_by") or author),
@@ -328,11 +370,12 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 for r in roles:
                     if r != "*" and not authorized_for_role(ident, r):
                         raise BoardError(f"Token not authorized to claim role '{r}'.", 403)
+                lease_sec = _parse_int(body["lease_sec"], "lease_sec", minimum=1) if "lease_sec" in body else 900
                 card = self.server.store.claim_next(
                     roles=roles,
                     harness=harness,
                     worker_id=str(body.get("worker_id") or author),
-                    lease_sec=int(body.get("lease_sec", 900)),
+                    lease_sec=lease_sec,
                     allow_gate=is_admin,
                 )
                 self._send_json(HTTPStatus.OK, {"task": card})
@@ -341,14 +384,15 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
             if path.startswith("/api/tasks/"):
                 parts = path.strip("/").split("/")
                 if len(parts) == 4:
-                    task_id, verb = parts[2], parts[3]
+                    task_id, verb = unquote(parts[2]), parts[3]
                     detail = self.server.store.get_task_detail(task_id)
                     if not authorized_for_role(ident, detail["task"]["role"]):
                         raise BoardError("Token not authorized for this task's role.", 403)
-                    run_id = int(body["run_id"]) if body.get("run_id") not in (None, "") else None
+                    run_id = _parse_int(body["run_id"], "run_id", minimum=1) if body.get("run_id") not in (None, "") else None
 
                     if verb == "heartbeat":
-                        res = self.server.store.heartbeat_task(task_id, run_id=run_id, lease_sec=int(body.get("lease_sec", 900)))
+                        lease_sec = _parse_int(body["lease_sec"], "lease_sec", minimum=1) if "lease_sec" in body else 900
+                        res = self.server.store.heartbeat_task(task_id, run_id=run_id, lease_sec=lease_sec)
                     elif verb == "comment":
                         res = self.server.store.add_comment(task_id, author=author, body=str(body.get("body") or ""))
                     elif verb == "handoff":
@@ -385,10 +429,11 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     elif verb == "approve":
                         if not self._require_admin(ident):
                             return
+                        complete_if_review = _parse_bool(body["complete_if_review"], "complete_if_review") if "complete_if_review" in body else True
                         res = self.server.store.approve_task(
                             task_id,
                             approver=author,
-                            complete_if_review=bool(body.get("complete_if_review", True)),
+                            complete_if_review=complete_if_review,
                             note=str(body.get("note") or ""),
                         )
                     else:
@@ -407,7 +452,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     status=str(body.get("status") or "idle"),
                     current_task_id=body.get("current_task_id"),
                     last_action=str(body.get("last_action") or ""),
-                    mem_avail_mb=int(body["mem_avail_mb"]) if body.get("mem_avail_mb") is not None else None,
+                    mem_avail_mb=_parse_int(body["mem_avail_mb"], "mem_avail_mb", minimum=0) if body.get("mem_avail_mb") not in (None, "") else None,
                     version=str(body.get("version") or ""),
                     agent_type=str(body.get("agent_type") or "cli"),
                 )
@@ -415,25 +460,30 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 return
 
             if path.startswith("/api/workers/") and path.endswith("/config"):
-                if not self._require_admin(ident):
+                parts = path.strip("/").split("/")
+                if len(parts) == 4:
+                    if not self._require_admin(ident):
+                        return
+                    worker_id = unquote(parts[2])
+                    paused_val = _parse_bool(body["paused"], "paused") if "paused" in body else None
+                    worker = self.server.store.update_worker_config(
+                        worker_id=worker_id,
+                        paused=paused_val,
+                        roles=body.get("roles") if isinstance(body.get("roles"), list) else None,
+                        fallbacks=body.get("fallbacks") if isinstance(body.get("fallbacks"), list) else None,
+                    )
+                    self._send_json(HTTPStatus.OK, {"worker": worker})
                     return
-                worker_id = path.strip("/").split("/")[2]
-                worker = self.server.store.update_worker_config(
-                    worker_id=worker_id,
-                    paused=body.get("paused") if "paused" in body else None,
-                    roles=body.get("roles") if isinstance(body.get("roles"), list) else None,
-                    fallbacks=body.get("fallbacks") if isinstance(body.get("fallbacks"), list) else None,
-                )
-                self._send_json(HTTPStatus.OK, {"worker": worker})
-                return
 
             if path == "/api/maintenance/sweep":
-                if not ident["admin"]:
-                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Admin token required."})
+                if not self._require_admin(ident):
                     return
+                stale_raw = body["stale_days"] if "stale_days" in body else 10
+                stale_days = _parse_int(stale_raw, "stale_days", minimum=1, maximum=3650)
+                apply_flag = _parse_bool(body["apply"], "apply") if "apply" in body else False
                 res = self.server.store.sweep_stale_tasks(
-                    stale_days=int(body.get("stale_days", 10)),
-                    apply=bool(body.get("apply", False)),
+                    stale_days=stale_days,
+                    apply=apply_flag,
                     author=author,
                 )
                 self._send_json(HTTPStatus.OK, res)
@@ -535,11 +585,12 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
             if path == "/api/tokens":
                 if not self._require_admin(ident):
                     return
+                is_tok_admin = _parse_bool(body["admin"], "admin") if "admin" in body else False
                 res = issue_token(
                     roles=body.get("roles") or "general",
                     harness=str(body.get("harness") or "generic"),
                     label=str(body.get("label") or ""),
-                    admin=bool(body.get("admin", False)),
+                    admin=is_tok_admin,
                     path=self.server.tokens_path,
                 )
                 self._send_json(HTTPStatus.CREATED, res)
@@ -558,19 +609,22 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
             ident = self._require_auth(allow_local_ui=True)
             if not ident or not self._require_admin(ident):
                 return
-            if path.startswith("/api/tokens/"):
-                prefix = path.split("/")[3]
+            parts = path.strip("/").split("/")
+            if path.startswith("/api/tokens/") and len(parts) == 3:
+                prefix = unquote(parts[2])
                 n = revoke_token(prefix, self.server.tokens_path)
                 self._send_json(HTTPStatus.OK, {"ok": True, "revoked": n})
                 return
-            if path.startswith("/api/workers/"):
-                worker_id = path.split("/")[3]
+            if path.startswith("/api/workers/") and len(parts) == 3:
+                worker_id = unquote(parts[2])
                 res = self.server.store.delete_worker(worker_id)
                 self._send_json(HTTPStatus.OK, res)
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})
         except BoardError as exc:
             self._send_json(exc.status_code, {"error": str(exc)})
+        except Exception as exc:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
 
 
 def main(argv: Optional[list[str]] = None) -> int:

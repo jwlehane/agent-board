@@ -229,6 +229,61 @@ class TestServerAndMCP(unittest.TestCase):
         self.assertTrue(doc["health_ok"])
         self.assertTrue(doc["token_configured"])
 
+    def test_oauth_redirect_validation_and_proxy_header_isolation(self) -> None:
+        # Reject localhost subdomain spoofing in OAuth authorize
+        st_reg, raw_reg = self._req(
+            "POST",
+            "/oauth/register",
+            {"client_name": "Strict Client", "redirect_uris": ["http://127.0.0.1:9999/cb"]},
+        )
+        self.assertEqual(st_reg, 201)
+        cid = json.loads(raw_reg)["client_id"]
+
+        st_spoof, _ = self._req(
+            "POST",
+            "/oauth/authorize",
+            {
+                "client_id": cid,
+                "redirect_uri": "http://localhost.evil.example/cb",
+                "board_token": self.lane_tok,
+            },
+            ctype="application/x-www-form-urlencoded",
+        )
+        self.assertEqual(st_spoof, 400)
+
+        # Reject unregistered redirect_uri for registered client
+        st_unreg, _ = self._req(
+            "POST",
+            "/oauth/authorize",
+            {
+                "client_id": cid,
+                "redirect_uri": "https://other.example/cb",
+                "board_token": self.lane_tok,
+            },
+            ctype="application/x-www-form-urlencoded",
+        )
+        self.assertEqual(st_unreg, 400)
+
+        # Verify local_admin server disables local_admin when X-Forwarded-For is present
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            local_srv = AgentBoardServer(("127.0.0.1", 0), BoardStore(root / "b.db"), root / "t.json", local_admin=True)
+            lport = local_srv.server_address[1]
+            lthread = threading.Thread(target=local_srv.serve_forever, daemon=True)
+            lthread.start()
+            try:
+                req = Request(f"http://127.0.0.1:{lport}/health", headers={"X-Forwarded-For": "203.0.113.5"})
+                with urlopen(req, timeout=5) as resp:
+                    self.assertFalse(json.loads(resp.read().decode("utf-8"))["local_admin"])
+                try:
+                    urlopen(Request(f"http://127.0.0.1:{lport}/api/tasks", headers={"X-Forwarded-For": "203.0.113.5"}), timeout=5)
+                    self.fail("Expected 401 when X-Forwarded-For is set")
+                except HTTPError as exc:
+                    self.assertEqual(exc.code, 401)
+            finally:
+                local_srv.shutdown()
+                local_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

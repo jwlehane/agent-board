@@ -9,7 +9,7 @@ Works anywhere Python 3 is installed (zero external dependencies):
 Provenance:
 - Assistant Involvement: Created with Google Antigravity Assistant
 - Timestamp: 2026-12-05T18:52:00Z
-- Origin Host: jlc-googlebook
+- Origin Host: workstation
 - Conversation ID: 8e542eca-25e2-4fe4-90ca-84ae01523612
 """
 
@@ -27,7 +27,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode, urlparse, urlunparse
 from urllib.request import Request, urlopen
 
 from board import __version__
@@ -82,6 +82,18 @@ class HTTPClient:
             raise BoardError(f"HTTP {exc.code}: {err}", exc.code)
         except URLError as exc:
             raise BoardError(f"Connection failed ({self.base_url}): {exc.reason}", 503)
+
+
+def _redact_url(raw_url: str) -> str:
+    if not raw_url:
+        return ""
+    parsed = urlparse(raw_url)
+    if parsed.username or parsed.password:
+        netloc = parsed.hostname or ""
+        if parsed.port:
+            netloc = f"{netloc}:{parsed.port}"
+        return urlunparse(parsed._replace(netloc=netloc))
+    return raw_url
 
 
 def _print_standup(out: Dict[str, Any], as_json: bool) -> None:
@@ -314,11 +326,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             db_p = Path(args.db) if args.db else default_db_path()
             tok_p = default_tokens_path()
             tok_mode = oct(stat.S_IMODE(tok_p.stat().st_mode)) if tok_p.is_file() else None
-            probe_url = (args.url or "http://127.0.0.1:8731").rstrip("/")
+            safe_url = _redact_url(args.url) if args.url else ""
+            probe_url = (safe_url or "http://127.0.0.1:8731").rstrip("/")
             health_ok = False
             health_detail = ""
             try:
-                with urlopen(Request(probe_url + "/health", method="GET"), timeout=3) as resp:
+                raw_probe = (args.url or "http://127.0.0.1:8731").rstrip("/")
+                with urlopen(Request(raw_probe + "/health", method="GET"), timeout=3) as resp:
                     health_detail = resp.read().decode("utf-8", errors="replace").strip()
                     health_ok = resp.status == 200
             except Exception as exc:
@@ -333,7 +347,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "version": __version__,
                 "python": platform.python_version(),
                 "platform": platform.platform(),
-                "board_url": args.url or "(local sqlite mode)",
+                "board_url": safe_url or "(local sqlite mode)",
                 "token_configured": bool(args.token),
                 "db_path": str(db_p),
                 "db_exists": db_p.is_file(),
@@ -391,7 +405,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 )
                 _print_out(res.get("task"), args.as_json)
             elif args.cmd == "show":
-                _print_out(client._req("GET", f"/api/tasks/{args.task_id}"), args.as_json)
+                _print_out(client._req("GET", f"/api/tasks/{quote(args.task_id, safe='')}"), args.as_json)
             elif args.cmd == "next":
                 role_list = [r.strip() for r in args.roles.split(",") if r.strip()] if args.roles else ([args.role] if args.role else None)
                 payload: Dict[str, Any] = {"harness": args.harness, "worker_id": args.worker_id}
@@ -400,14 +414,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 res = client._req("POST", "/api/tasks/next", payload)
                 _print_out(res.get("task") or {}, args.as_json)
             elif args.cmd == "heartbeat":
-                _print_out(client._req("POST", f"/api/tasks/{args.task_id}/heartbeat", {"run_id": args.run_id}), args.as_json)
+                _print_out(client._req("POST", f"/api/tasks/{quote(args.task_id, safe='')}/heartbeat", {"run_id": args.run_id}), args.as_json)
             elif args.cmd == "comment":
-                _print_out(client._req("POST", f"/api/tasks/{args.task_id}/comment", {"body": args.body}), args.as_json)
+                _print_out(client._req("POST", f"/api/tasks/{quote(args.task_id, safe='')}/comment", {"body": args.body}), args.as_json)
             elif args.cmd == "handoff":
                 _print_out(
                     client._req(
                         "POST",
-                        f"/api/tasks/{args.task_id}/handoff",
+                        f"/api/tasks/{quote(args.task_id, safe='')}/handoff",
                         {
                             "observation": args.observation,
                             "conclusion": args.conclusion,
@@ -422,27 +436,27 @@ def main(argv: Optional[List[str]] = None) -> int:
                 )
             elif args.cmd == "complete":
                 _print_out(
-                    client._req("POST", f"/api/tasks/{args.task_id}/complete", {"evidence": args.evidence, "run_id": args.run_id}),
+                    client._req("POST", f"/api/tasks/{quote(args.task_id, safe='')}/complete", {"evidence": args.evidence, "run_id": args.run_id}),
                     args.as_json,
                 )
             elif args.cmd == "block":
                 _print_out(
                     client._req(
                         "POST",
-                        f"/api/tasks/{args.task_id}/block",
+                        f"/api/tasks/{quote(args.task_id, safe='')}/block",
                         {"kind": args.kind, "reason": args.reason, "run_id": args.run_id},
                     ),
                     args.as_json,
                 )
             elif args.cmd == "unblock":
-                _print_out(client._req("POST", f"/api/tasks/{args.task_id}/unblock", {"note": args.note}), args.as_json)
+                _print_out(client._req("POST", f"/api/tasks/{quote(args.task_id, safe='')}/unblock", {"note": args.note}), args.as_json)
             elif args.cmd == "approve":
-                _print_out(client._req("POST", f"/api/tasks/{args.task_id}/approve", {"note": args.note}), args.as_json)
+                _print_out(client._req("POST", f"/api/tasks/{quote(args.task_id, safe='')}/approve", {"note": args.note}), args.as_json)
             elif args.cmd == "workers":
                 res = client._req("GET", "/api/workers")
                 _print_out(res.get("workers", []), args.as_json)
             elif args.cmd == "standup":
-                res = client._req("GET", f"/api/standup?hours={args.hours}")
+                res = client._req("GET", "/api/standup", query={"hours": str(args.hours)})
                 _print_standup(res, args.as_json)
             elif args.cmd == "sweep":
                 res = client._req("POST", "/api/maintenance/sweep", {"stale_days": args.stale_days, "apply": bool(args.apply)})
@@ -479,7 +493,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     res = client._req("GET", "/api/tokens")
                     _print_out(res.get("tokens", []), args.as_json)
                 elif args.tok_cmd == "revoke":
-                    _print_out(client._req("DELETE", f"/api/tokens/{args.prefix}"), args.as_json)
+                    _print_out(client._req("DELETE", f"/api/tokens/{quote(args.prefix, safe='')}"), args.as_json)
         else:
             store = BoardStore(args.db)
             if args.cmd == "list":

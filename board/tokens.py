@@ -8,7 +8,7 @@ are returned exactly once at issuance time.
 Provenance:
 - Assistant Involvement: Created with Google Antigravity Assistant
 - Timestamp: 2026-12-05T18:43:00Z
-- Origin Host: jlc-googlebook
+- Origin Host: workstation
 - Conversation ID: 8e542eca-25e2-4fe4-90ca-84ae01523612
 """
 
@@ -154,7 +154,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     ai = sub.add_parser("issue", help="Mint a scoped lane or admin token")
     ai.add_argument("--roles", default="general", help="Comma-separated roles/lanes (default: general)")
-    ai.add_argument("--harness", default="generic", help="Worker harness name (agy, claude, codex, gemini, custom)")
+    ai.add_argument("--harness", default="generic", help="Worker harness name (agy, claude, codex, aider, opencode, muse, custom)")
     ai.add_argument("--label", default="", help="Human-friendly label (e.g. 'macbook-claude')")
     ai.add_argument("--admin", action="store_true", help="Grant cross-lane admin privileges")
     ai.add_argument("--path", default=None, help="Path to tokens.json")

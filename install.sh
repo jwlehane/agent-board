@@ -19,11 +19,14 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+PYTHON_BIN="$(command -v python3 || echo /usr/bin/python3)"
+
 chmod +x "$REPO_DIR/scripts/agent-board" \
          "$REPO_DIR/scripts/agent-board-mcp" \
          "$REPO_DIR/scripts/agent-worker.sh" \
          "$REPO_DIR/adapters/"*.sh \
          "$REPO_DIR/worker-install.sh" \
+         "$REPO_DIR/update.sh" \
          "$REPO_DIR/uninstall.sh"
 
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/agent-board"
@@ -38,7 +41,7 @@ ln -sf "$REPO_DIR/scripts/agent-worker.sh" "$HOME/.local/bin/agent-worker"
 TOKENS_FILE="$CFG_DIR/tokens.json"
 ADMIN_TOKEN_FILE="$CFG_DIR/admin.token"
 if [[ ! -f "$TOKENS_FILE" ]]; then
-  ADMIN_TOK="$(PYTHONPATH="$REPO_DIR" /usr/bin/python3 -m board.tokens issue --roles admin --harness cli --label initial-admin --admin --path "$TOKENS_FILE")"
+  ADMIN_TOK="$(PYTHONPATH="$REPO_DIR" "$PYTHON_BIN" -m board.tokens issue --roles admin --harness cli --label initial-admin --admin --path "$TOKENS_FILE")"
   printf '%s\n' "$ADMIN_TOK" > "$ADMIN_TOKEN_FILE"
   chmod 600 "$ADMIN_TOKEN_FILE"
   echo "✓ Minted initial admin token (saved 0600 to $ADMIN_TOKEN_FILE)"
@@ -60,7 +63,7 @@ Environment="AGENT_BOARD_DB=${DATA_DIR}/board.db"
 Environment="AGENT_BOARD_TOKENS=${TOKENS_FILE}"
 Environment="AGENT_BOARD_PUBLIC_URL=${PUBLIC_URL}"
 Environment="AGENT_BOARD_LOCAL_ADMIN=1"
-ExecStart=/usr/bin/python3 -m board.server
+ExecStart=${PYTHON_BIN} -m board.server
 Restart=on-failure
 RestartSec=3s
 StandardOutput=journal

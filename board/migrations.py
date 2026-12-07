@@ -8,7 +8,7 @@ each pending migration atomically in its own transaction.
 Provenance:
 - Assistant Involvement: Created with Google Antigravity Assistant
 - Timestamp: 2026-12-06T19:30:00Z
-- Origin Host: jlc-googlebook
+- Origin Host: workstation
 - Conversation ID: cd041b02-28d5-4ef1-8984-958155fb0fb4
 """
 
@@ -16,12 +16,13 @@ from __future__ import annotations
 
 import shutil
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 DEFAULT_SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
-_ACTIVE_SCHEMA_PATH: Path = DEFAULT_SCHEMA_PATH
+_MIGRATION_LOCK = threading.Lock()
 
 
 def _iter_sql_statements(sql: str) -> List[str]:
@@ -43,21 +44,21 @@ def _iter_sql_statements(sql: str) -> List[str]:
     return stmts
 
 
-def _m1_baseline(conn: sqlite3.Connection) -> None:
+def _m1_baseline(conn: sqlite3.Connection, schema_path: Path = DEFAULT_SCHEMA_PATH) -> None:
     """Idempotently ensure all baseline tables and indexes from schema.sql exist."""
-    schema_sql = _ACTIVE_SCHEMA_PATH.read_text(encoding="utf-8")
+    schema_sql = schema_path.read_text(encoding="utf-8")
     for stmt in _iter_sql_statements(schema_sql):
         conn.execute(stmt)
 
 
-def _m2_workers_agent_type(conn: sqlite3.Connection) -> None:
+def _m2_workers_agent_type(conn: sqlite3.Connection, _schema_path: Path = DEFAULT_SCHEMA_PATH) -> None:
     """Add workers.agent_type column if missing on legacy databases."""
     cols = {row[1] for row in conn.execute("PRAGMA table_info(workers)").fetchall()}
     if "agent_type" not in cols:
         conn.execute("ALTER TABLE workers ADD COLUMN agent_type TEXT NOT NULL DEFAULT 'cli'")
 
 
-MIGRATIONS: List[Tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
+MIGRATIONS: List[Tuple[int, str, Callable[..., None]]] = [
     (1, "baseline_schema", _m1_baseline),
     (2, "workers_agent_type_column", _m2_workers_agent_type),
 ]
@@ -83,6 +84,21 @@ def _read_applied_versions(db_path: Path, read_only: bool = False) -> set[int]:
         conn.close()
 
 
+def _backup_sqlite(db_path: Path, backup_path: Path) -> None:
+    """Create a consistent backup including any committed WAL frames."""
+    src = sqlite3.connect(str(db_path), timeout=15.0)
+    dst = sqlite3.connect(str(backup_path))
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    try:
+        shutil.copymode(db_path, backup_path)
+    except OSError:
+        pass
+
+
 def run_migrations(
     db_path: Path,
     schema_path: Path = DEFAULT_SCHEMA_PATH,
@@ -91,70 +107,67 @@ def run_migrations(
     """Check and apply pending SQLite migrations.
 
     When `dry_run` is False and pending migrations exist on an existing non-empty
-    database, copies a timestamped backup `<db_path>.bak-v<current>-<ts>` before
+    database, creates a consistent backup `<db_path>.bak-v<current>-<ts>` before
     applying any changes.
     """
-    global _ACTIVE_SCHEMA_PATH
     db_path = Path(db_path)
     schema_path = Path(schema_path)
 
-    applied_versions = _read_applied_versions(db_path, read_only=dry_run)
-    current_ver = max(applied_versions) if applied_versions else 0
-    pending = [(v, name, fn) for (v, name, fn) in MIGRATIONS if v not in applied_versions]
+    with _MIGRATION_LOCK:
+        applied_versions = _read_applied_versions(db_path, read_only=dry_run)
+        current_ver = max(applied_versions) if applied_versions else 0
+        pending = [(v, name, fn) for (v, name, fn) in MIGRATIONS if v not in applied_versions]
 
-    if dry_run or not pending:
+        if dry_run or not pending:
+            return {
+                "current_version": current_ver,
+                "pending": [{"version": v, "name": name} for v, name, _ in pending],
+                "applied": [],
+                "backup_path": None,
+            }
+
+        backup_path: Optional[Path] = None
+        if db_path.is_file() and db_path.stat().st_size > 0:
+            ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+            backup_path = Path(f"{db_path}.bak-v{current_ver}-{ts}")
+            _backup_sqlite(db_path, backup_path)
+
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        applied_now: List[Dict[str, Any]] = []
+
+        conn = sqlite3.connect(str(db_path), timeout=15.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("PRAGMA busy_timeout=10000")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS schema_migrations ("
+                "version INTEGER PRIMARY KEY, "
+                "name TEXT NOT NULL, "
+                "applied_at INTEGER NOT NULL"
+                ")"
+            )
+            for ver, name, fn in pending:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    fn(conn, schema_path)
+                    conn.execute(
+                        "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
+                        (ver, name, int(time.time())),
+                    )
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
+                applied_now.append({"version": ver, "name": name})
+                current_ver = max(current_ver, ver)
+        finally:
+            conn.close()
+
         return {
             "current_version": current_ver,
-            "pending": [{"version": v, "name": name} for v, name, _ in pending],
-            "applied": [],
-            "backup_path": None,
+            "pending": [],
+            "applied": applied_now,
+            "backup_path": str(backup_path) if backup_path else None,
         }
-
-    backup_path: Optional[Path] = None
-    if db_path.is_file() and db_path.stat().st_size > 0:
-        ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-        backup_path = Path(f"{db_path}.bak-v{current_ver}-{ts}")
-        shutil.copy2(db_path, backup_path)
-
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    prev_schema_path = _ACTIVE_SCHEMA_PATH
-    _ACTIVE_SCHEMA_PATH = schema_path
-    applied_now: List[Dict[str, Any]] = []
-
-    conn = sqlite3.connect(str(db_path), timeout=15.0, isolation_level=None)
-    conn.row_factory = sqlite3.Row
-    try:
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("PRAGMA busy_timeout=10000")
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS schema_migrations ("
-            "version INTEGER PRIMARY KEY, "
-            "name TEXT NOT NULL, "
-            "applied_at INTEGER NOT NULL"
-            ")"
-        )
-        for ver, name, fn in pending:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                fn(conn)
-                conn.execute(
-                    "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
-                    (ver, name, int(time.time())),
-                )
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            applied_now.append({"version": ver, "name": name})
-            current_ver = max(current_ver, ver)
-    finally:
-        _ACTIVE_SCHEMA_PATH = prev_schema_path
-        conn.close()
-
-    return {
-        "current_version": current_ver,
-        "pending": [],
-        "applied": applied_now,
-        "backup_path": str(backup_path) if backup_path else None,
-    }

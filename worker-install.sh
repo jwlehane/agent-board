@@ -8,7 +8,7 @@
 #     --worker-id "macbook-claude" \
 #     --role "backend" \
 #     [--fallbacks "general"] \
-#     [--harness "agy|claude|codex|gemini|custom"] \
+#     [--harness "agy|claude|codex|aider|opencode|muse|custom"] \
 #     [--repo "/path/to/repo"] \
 #     [--interval "60s"] \
 #     [--no-timer]
@@ -53,8 +53,9 @@ ln -sf "$REPO_DIR/scripts/agent-board" "$HOME/.local/bin/agent-board"
 ln -sf "$REPO_DIR/scripts/agent-board-mcp" "$HOME/.local/bin/agent-board-mcp"
 ln -sf "$REPO_DIR/scripts/agent-worker.sh" "$HOME/.local/bin/agent-worker"
 
+PYTHON_BIN="$(command -v python3 || echo /usr/bin/python3)"
 CFG_FILE="$CFG_DIR/worker.json"
-/usr/bin/python3 - "$CFG_FILE" "$BOARD_URL" "$TOKEN" "$WORKER_ID" "$ROLES" "$FALLBACKS" "$HARNESS" "$TARGET_REPO" << 'PYEOF'
+"$PYTHON_BIN" - "$CFG_FILE" "$BOARD_URL" "$TOKEN" "$WORKER_ID" "$ROLES" "$FALLBACKS" "$HARNESS" "$TARGET_REPO" << 'PYEOF'
 import json, os, sys
 path, url, tok, wid, roles, fb, harness, repo = sys.argv[1:9]
 data = {

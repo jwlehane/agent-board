@@ -3,7 +3,7 @@
   Provenance:
   - Assistant Involvement: Created with Google Antigravity Assistant
   - Timestamp: 2026-12-05T18:55:00Z
-  - Origin Host: jlc-googlebook
+  - Origin Host: workstation
   - Conversation ID: 8e542eca-25e2-4fe4-90ca-84ae01523612
 -->
 <html lang="en">
@@ -862,7 +862,7 @@ Authorization: Bearer abt_<your-scoped-token>`;
             <div class="task-meta">
               <span class="pill">${esc(t.role)}</span>
               <span class="pill" data-tone="${tierTone}">${esc(t.tier)}</span>
-              <span>p${t.priority}</span>
+              <span>p${esc(t.priority)}</span>
               ${t.harness ? `<span>@${esc(t.harness)}</span>` : ''}
             </div>
           </button>`;
@@ -899,7 +899,7 @@ Authorization: Bearer abt_<your-scoped-token>`;
         const atype = w.agent_type || 'cli';
         const rolesTxt = (w.roles || []).join(', ');
         const fbTxt = (w.fallbacks || []).length ? ` -> ${(w.fallbacks || []).join(', ')}` : '';
-        const memTxt = w.mem_avail_mb != null ? `${w.mem_avail_mb} MiB` : '—';
+        const memTxt = w.mem_avail_mb != null ? `${esc(w.mem_avail_mb)} MiB` : '—';
         const toggleLabel = w.paused ? 'Resume' : 'Pause';
         const controls = isAdmin
           ? `<div style="display:flex;gap:0.3rem;flex-wrap:wrap">
@@ -1010,7 +1010,7 @@ Authorization: Bearer abt_<your-scoped-token>`;
           <span class="pill">${esc(t.status)}</span>
           <span class="pill">${esc(t.role)}</span>
           <span class="pill">${esc(t.tier)}</span>
-          <span>priority ${t.priority}</span>
+          <span>priority ${esc(t.priority)}</span>
           ${t.worker_id ? `<span>worker: ${esc(t.worker_id)}</span>` : ''}
         </div>
         ${t.body ? `<pre class="codebox">${esc(t.body)}</pre>` : ''}
@@ -1038,24 +1038,36 @@ Authorization: Bearer abt_<your-scoped-token>`;
       document.getElementById('td-add-comment').onclick = async () => {
         const val = document.getElementById('td-comment-input').value.trim();
         if (!val) return;
-        await api('POST', `/api/tasks/${encodeURIComponent(taskId)}/comment`, { body: val });
-        await openTaskDetail(taskId);
+        try {
+          await api('POST', `/api/tasks/${encodeURIComponent(taskId)}/comment`, { body: val });
+          await openTaskDetail(taskId);
+        } catch (err) {
+          showToast(err.message);
+        }
       };
       document.getElementById('td-approve')?.addEventListener('click', async () => {
-        await api('POST', `/api/tasks/${encodeURIComponent(taskId)}/approve`, { note: 'Approved from Web UI' });
-        document.getElementById('task-detail-dialog').close();
-        await refreshAll();
+        try {
+          await api('POST', `/api/tasks/${encodeURIComponent(taskId)}/approve`, { note: 'Approved from Web UI' });
+          document.getElementById('task-detail-dialog').close();
+          await refreshAll();
+        } catch (err) {
+          showToast(err.message);
+        }
       });
       document.getElementById('td-unblock')?.addEventListener('click', async () => {
-        await api('POST', `/api/tasks/${encodeURIComponent(taskId)}/unblock`, { note: 'Requeued from Web UI' });
-        document.getElementById('task-detail-dialog').close();
-        await refreshAll();
+        try {
+          await api('POST', `/api/tasks/${encodeURIComponent(taskId)}/unblock`, { note: 'Requeued from Web UI' });
+          document.getElementById('task-detail-dialog').close();
+          await refreshAll();
+        } catch (err) {
+          showToast(err.message);
+        }
       });
 
       document.getElementById('task-detail-dialog').showModal();
     }
 
-    async function refreshAll() {
+    async function refreshAll(surfaceError = false) {
       try {
         const me = await api('GET', '/api/me');
         isAdmin = Boolean(me.identity?.admin);
@@ -1065,7 +1077,7 @@ Authorization: Bearer abt_<your-scoped-token>`;
         const updatePill = document.getElementById('update-pill');
         if (me.update && me.update.update_available) {
           updatePill.textContent = `Update ${me.update.latest} available`;
-          updatePill.href = me.update.url || '#';
+          updatePill.href = /^https?:\/\//i.test(me.update.url || '') ? me.update.url : '#';
           updatePill.hidden = false;
         } else {
           updatePill.hidden = true;
@@ -1079,7 +1091,11 @@ Authorization: Bearer abt_<your-scoped-token>`;
           const tokRes = await api('GET', '/api/tokens');
           renderTokens(tokRes.tokens || []);
         }
-      } catch (_) {}
+        return true;
+      } catch (err) {
+        if (surfaceError) showToast(err.message === 'Unauthorized' ? 'Invalid or expired token' : err.message);
+        return false;
+      }
     }
 
     // Tab switching
@@ -1109,9 +1125,13 @@ Authorization: Bearer abt_<your-scoped-token>`;
     });
 
     document.getElementById('btn-seed-demo').addEventListener('click', async () => {
-      await api('POST', '/api/demo/seed', {});
-      showToast('Loaded sample tasks and mock workers');
-      await refreshAll();
+      try {
+        await api('POST', '/api/demo/seed', {});
+        showToast('Loaded sample tasks and mock workers');
+        await refreshAll();
+      } catch (err) {
+        showToast(err.message);
+      }
     });
 
     document.getElementById('btn-welcome-worker').addEventListener('click', () => {
@@ -1127,7 +1147,7 @@ Authorization: Bearer abt_<your-scoped-token>`;
     document.getElementById('filter-role').addEventListener('input', renderBoard);
     document.getElementById('dns-domain').addEventListener('input', updateSetupSnippets);
 
-    document.getElementById('auth-form').addEventListener('submit', (e) => {
+    document.getElementById('auth-form').addEventListener('submit', async (e) => {
       e.preventDefault();
       authToken = document.getElementById('token-input').value.trim();
       const remember = document.getElementById('auth-remember').checked;
@@ -1138,7 +1158,7 @@ Authorization: Bearer abt_<your-scoped-token>`;
         else sessionStorage.setItem('agent_board_token', authToken);
       }
       syncSignoutBtn();
-      refreshAll();
+      await refreshAll(true);
     });
 
     document.getElementById('btn-standup').addEventListener('click', async () => {
@@ -1227,33 +1247,37 @@ Authorization: Bearer abt_<your-scoped-token>`;
     });
 
     document.getElementById('workers-tbody').addEventListener('click', async (e) => {
-      const toggleBtn = e.target.closest('[data-toggle-worker]');
-      if (toggleBtn) {
-        const wid = toggleBtn.dataset.toggleWorker;
-        const paused = toggleBtn.dataset.paused !== '1';
-        await api('POST', `/api/workers/${encodeURIComponent(wid)}/config`, { paused });
-        showToast(paused ? `Paused ${wid}` : `Resumed ${wid}`);
-        await refreshAll();
-        return;
-      }
-      const editBtn = e.target.closest('[data-edit-worker]');
-      if (editBtn) {
-        const w = currentWorkers.find((x) => x.id === editBtn.dataset.editWorker);
-        if (!w) return;
-        document.getElementById('ew-id').value = w.id;
-        document.getElementById('ew-title').textContent = `Edit Routing: ${w.id}`;
-        document.getElementById('ew-roles').value = (w.roles || []).join(', ');
-        document.getElementById('ew-fallbacks').value = (w.fallbacks || []).join(', ');
-        document.getElementById('ew-status').textContent = '';
-        document.getElementById('edit-worker-dialog').showModal();
-        return;
-      }
-      const delBtn = e.target.closest('[data-delete-worker]');
-      if (delBtn) {
-        const wid = delBtn.dataset.deleteWorker;
-        await api('DELETE', `/api/workers/${encodeURIComponent(wid)}`);
-        showToast(`Removed worker ${wid}`);
-        await refreshAll();
+      try {
+        const toggleBtn = e.target.closest('[data-toggle-worker]');
+        if (toggleBtn) {
+          const wid = toggleBtn.dataset.toggleWorker;
+          const paused = toggleBtn.dataset.paused !== '1';
+          await api('POST', `/api/workers/${encodeURIComponent(wid)}/config`, { paused });
+          showToast(paused ? `Paused ${wid}` : `Resumed ${wid}`);
+          await refreshAll();
+          return;
+        }
+        const editBtn = e.target.closest('[data-edit-worker]');
+        if (editBtn) {
+          const w = currentWorkers.find((x) => x.id === editBtn.dataset.editWorker);
+          if (!w) return;
+          document.getElementById('ew-id').value = w.id;
+          document.getElementById('ew-title').textContent = `Edit Routing: ${w.id}`;
+          document.getElementById('ew-roles').value = (w.roles || []).join(', ');
+          document.getElementById('ew-fallbacks').value = (w.fallbacks || []).join(', ');
+          document.getElementById('ew-status').textContent = '';
+          document.getElementById('edit-worker-dialog').showModal();
+          return;
+        }
+        const delBtn = e.target.closest('[data-delete-worker]');
+        if (delBtn) {
+          const wid = delBtn.dataset.deleteWorker;
+          await api('DELETE', `/api/workers/${encodeURIComponent(wid)}`);
+          showToast(`Removed worker ${wid}`);
+          await refreshAll();
+        }
+      } catch (err) {
+        showToast(err.message);
       }
     });
 
@@ -1297,8 +1321,13 @@ Authorization: Bearer abt_<your-scoped-token>`;
     document.getElementById('tokens-tbody').addEventListener('click', async (e) => {
       const btn = e.target.closest('[data-revoke-prefix]');
       if (!btn) return;
-      await api('DELETE', `/api/tokens/${encodeURIComponent(btn.dataset.revokePrefix)}`);
-      await refreshAll();
+      try {
+        await api('DELETE', `/api/tokens/${encodeURIComponent(btn.dataset.revokePrefix)}`);
+        showToast('Token revoked');
+        await refreshAll();
+      } catch (err) {
+        showToast(err.message);
+      }
     });
 
     document.getElementById('worker-type-filter').addEventListener('click', (e) => {

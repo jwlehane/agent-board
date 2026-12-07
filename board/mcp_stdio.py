@@ -14,7 +14,7 @@ Configuration (env or ~/.config/agent-board/worker.json):
 Provenance:
 - Assistant Involvement: Created with Google Antigravity Assistant
 - Timestamp: 2026-12-06T04:08:00Z
-- Origin Host: jlc-googlebook
+- Origin Host: workstation
 - Conversation ID: 8e542eca-25e2-4fe4-90ca-84ae01523612
 """
 
@@ -25,6 +25,7 @@ import os
 import sys
 from typing import Any, Dict, Optional
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 from board.cli import load_worker_config
@@ -33,6 +34,13 @@ from board.store import BoardStore
 
 
 def _forward_http(url: str, token: str, req_obj: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return {
+            "jsonrpc": "2.0",
+            "id": req_obj.get("id"),
+            "error": {"code": -32001, "message": "Invalid AGENT_BOARD_URL: must start with http:// or https://"},
+        }
     endpoint = url.rstrip("/") + "/mcp"
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if token:

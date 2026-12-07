@@ -7,7 +7,7 @@ structured handoffs, gate-tier approval enforcement, and live worker fleet telem
 Provenance:
 - Assistant Involvement: Created with Google Antigravity Assistant
 - Timestamp: 2026-12-05T18:45:00Z
-- Origin Host: jlc-googlebook
+- Origin Host: workstation
 - Conversation ID: 8e542eca-25e2-4fe4-90ca-84ae01523612
 """
 
@@ -319,7 +319,7 @@ class BoardStore:
                     (now, lease_exp, task_id),
                 )
                 if run_id is not None:
-                    conn.execute("UPDATE runs SET heartbeat_at=? WHERE id=?", (now, int(run_id)))
+                    conn.execute("UPDATE runs SET heartbeat_at=? WHERE id=? AND task_id=?", (now, int(run_id), task_id))
                 conn.execute("COMMIT")
                 return {"ok": True, "task_id": task_id, "heartbeat_at": now, "lease_expires_at": lease_exp}
             except Exception:
@@ -398,8 +398,8 @@ class BoardStore:
                 )
                 if run_id is not None:
                     conn.execute(
-                        "UPDATE runs SET ended_at=?, outcome='review', notes=? WHERE id=?",
-                        (now, conclusion.strip()[:300], int(run_id)),
+                        "UPDATE runs SET ended_at=?, outcome='review', notes=? WHERE id=? AND task_id=?",
+                        (now, conclusion.strip()[:300], int(run_id), task_id),
                     )
                 self._log_event(conn, task_id, "handoff", {"author": author, "harness": harness}, run_id)
                 conn.execute("COMMIT")
@@ -443,8 +443,8 @@ class BoardStore:
                     )
                 if run_id is not None:
                     conn.execute(
-                        "UPDATE runs SET ended_at=?, outcome='completed', notes=? WHERE id=?",
-                        (now, evidence[:300], int(run_id)),
+                        "UPDATE runs SET ended_at=?, outcome='completed', notes=? WHERE id=? AND task_id=?",
+                        (now, evidence[:300], int(run_id), task_id),
                     )
                 self._log_event(conn, task_id, "completed", {"author": author, "evidence": evidence[:200]}, run_id)
                 conn.execute("COMMIT")
@@ -473,7 +473,8 @@ class BoardStore:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
-                if not conn.execute("SELECT 1 FROM tasks WHERE id=?", (task_id,)).fetchone():
+                row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+                if not row:
                     raise BoardError(f"Task '{task_id}' not found.", 404)
                 conn.execute(
                     "UPDATE tasks SET status='blocked', block_kind=?, block_reason=?, lease_expires_at=NULL WHERE id=?",
@@ -485,11 +486,22 @@ class BoardStore:
                 )
                 if run_id is not None:
                     conn.execute(
-                        "UPDATE runs SET ended_at=?, outcome='blocked', notes=? WHERE id=?",
-                        (now, f"{kind}: {reason}"[:300], int(run_id)),
+                        "UPDATE runs SET ended_at=?, outcome='blocked', notes=? WHERE id=? AND task_id=?",
+                        (now, f"{kind}: {reason}"[:300], int(run_id), task_id),
                     )
                 self._log_event(conn, task_id, "blocked", {"kind": kind, "reason": reason[:200], "author": author}, run_id)
                 conn.execute("COMMIT")
+                emit_event(
+                    "task.blocked",
+                    {
+                        "task_id": task_id,
+                        "title": row["title"],
+                        "role": row["role"],
+                        "author": author,
+                        "kind": kind,
+                        "reason": reason,
+                    },
+                )
                 return {"ok": True, "task_id": task_id, "status": "blocked", "block_kind": kind}
             except Exception:
                 conn.execute("ROLLBACK")
@@ -549,6 +561,16 @@ class BoardStore:
                 )
                 self._log_event(conn, task_id, "approved", {"approver": approver, "status": new_status})
                 conn.execute("COMMIT")
+                emit_event(
+                    "task.approved",
+                    {
+                        "task_id": task_id,
+                        "title": row["title"],
+                        "role": row["role"],
+                        "approver": approver,
+                        "status": new_status,
+                    },
+                )
                 return {"ok": True, "task_id": task_id, "status": new_status, "approved_by": approver}
             except Exception:
                 conn.execute("ROLLBACK")
