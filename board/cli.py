@@ -32,7 +32,7 @@ from urllib.request import Request, urlopen
 
 from board import __version__
 from board.migrations import run_migrations
-from board.store import SCHEMA_PATH, BoardError, BoardStore, default_db_path
+from board.store import SCHEMA_PATH, BoardError, BoardStore, default_archive_days, default_db_path
 from board.tokens import default_tokens_path, issue_token, list_tokens, revoke_token
 from board.updater import check_for_update
 
@@ -103,7 +103,10 @@ def _print_standup(out: Dict[str, Any], as_json: bool) -> None:
     c = out["counts"]
     w = out["workers"]
     print(f"=== Agent Board Standup (last {out['window_hours']}h) ===")
-    print(f"Counts:  ready={c['ready']}  running={c['running']}  review={c['review']}  blocked={c['blocked']}  done={c['done']}")
+    print(
+        f"Counts:  ready={c['ready']}  running={c['running']}  review={c['review']}  "
+        f"blocked={c['blocked']}  done={c['done']}  archived={c.get('archived', 0)}"
+    )
     print(f"Workers: {w['online']}/{w['total']} online ({w['paused']} paused)")
     if out.get("completed_recent"):
         print(f"\nCompleted in last {out['window_hours']}h ({len(out['completed_recent'])}):")
@@ -126,6 +129,19 @@ def _print_sweep(out: Dict[str, Any], as_json: bool) -> None:
         return
     mode = "DRY-RUN" if out.get("dry_run") else "APPLIED"
     print(f"Stale sweep ({mode}, >{out['stale_days']}d): {out['count']} card(s) matched, {out['expired_count']} expired.")
+    for t in out.get("tasks", [])[:20]:
+        print(f"  - [{t['id']}] ({t['role']}) {t['title']}")
+
+
+def _print_archive(out: Dict[str, Any], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(out, indent=2))
+        return
+    if out.get("disabled"):
+        print("Auto-archive is disabled (archive_days=0).")
+        return
+    mode = "DRY-RUN" if out.get("dry_run") else "APPLIED"
+    print(f"Archive sweep ({mode}, >{out['archive_days']}d): {out['count']} card(s) matched, {out['archived_count']} archived.")
     for t in out.get("tasks", [])[:20]:
         print(f"  - [{t['id']}] ({t['role']}) {t['title']}")
 
@@ -191,6 +207,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_list = sub.add_parser("list", help="List tasks")
     sp_list.add_argument("--status", default=None)
     sp_list.add_argument("--role", default=None)
+    sp_list.add_argument("--include-archived", action="store_true", help="Include archived tasks when listing all statuses")
 
     sp_add = sub.add_parser("add", help="Create a new task")
     sp_add.add_argument("title")
@@ -253,6 +270,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_sw = sub.add_parser("sweep", help="Find or expire untouched stale ready tasks")
     sp_sw.add_argument("--stale-days", type=int, default=10, help="Age threshold in days (default 10)")
     sp_sw.add_argument("--apply", action="store_true", help="Expire stale cards to blocked (default: dry-run)")
+    sp_arch = sub.add_parser("archive", help="Archive a task or sweep old done tasks to archived")
+    sp_arch.add_argument("task_id", nargs="?", default=None, help="Optional single task ID to archive immediately")
+    sp_arch.add_argument("--reason", default="", help="Archive reason (for single-task archive)")
+    sp_arch.add_argument("--older-than", type=int, default=None, help="Bulk-archive done tasks older than N days (default: AGENT_BOARD_ARCHIVE_DAYS / 7)")
+    sp_arch.add_argument("--apply", action="store_true", help="Apply bulk archive (default: dry-run)")
+    sp_unarch = sub.add_parser("unarchive", help="Restore an archived task to done or ready")
+    sp_unarch.add_argument("task_id")
+    sp_unarch.add_argument("--to", choices=["done", "ready"], default="done", help="Target status (default: done)")
+    sp_unarch.add_argument("--note", default="")
     sub.add_parser("doctor", help="Run environment, config, and connectivity diagnostics (redacts secrets)")
 
     sp_mig = sub.add_parser("migrate", help="Apply pending SQLite schema migrations")
@@ -343,6 +369,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if shutil.which(b)
             ]
             upd = check_for_update(__version__)
+            arch_days = default_archive_days()
             report = {
                 "version": __version__,
                 "python": platform.python_version(),
@@ -355,6 +382,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "tokens_exists": tok_p.is_file(),
                 "tokens_mode": tok_mode,
                 "tokens_count": len(list_tokens(tok_p)) if tok_p.is_file() else 0,
+                "archive_days": arch_days,
                 "health_url": probe_url + "/health",
                 "health_ok": health_ok,
                 "health_detail": health_detail[:200],
@@ -373,6 +401,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     print(f"                 {report['health_detail']}")
                 print(f"  SQLite DB:     {report['db_path']} ({'exists' if report['db_exists'] else 'not created yet'})")
                 print(f"  Tokens File:   {report['tokens_path']} ({report['tokens_count']} issued, mode={tok_mode or 'n/a'})")
+                print(f"  Auto-Archive:  {f'{arch_days}d' if arch_days > 0 else 'disabled (0)'} (AGENT_BOARD_ARCHIVE_DAYS)")
                 print(f"  Detected CLIs: {', '.join(found_bins) if found_bins else '(none on PATH)'}")
                 if upd.get("disabled"):
                     print("  Updates:       disabled (AGENT_BOARD_NO_UPDATE_CHECK)")
@@ -387,7 +416,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.url:
             client = HTTPClient(args.url, args.token)
             if args.cmd == "list":
-                res = client._req("GET", "/api/tasks", query={"status": args.status, "role": args.role})
+                q = {"status": args.status, "role": args.role}
+                if args.include_archived:
+                    q["include_archived"] = "1"
+                res = client._req("GET", "/api/tasks", query=q)
                 _print_out(res.get("tasks", []), args.as_json)
             elif args.cmd == "add":
                 res = client._req(
@@ -461,6 +493,19 @@ def main(argv: Optional[List[str]] = None) -> int:
             elif args.cmd == "sweep":
                 res = client._req("POST", "/api/maintenance/sweep", {"stale_days": args.stale_days, "apply": bool(args.apply)})
                 _print_sweep(res, args.as_json)
+            elif args.cmd == "archive":
+                if args.task_id:
+                    res = client._req("POST", f"/api/tasks/{quote(args.task_id, safe='')}/archive", {"reason": args.reason})
+                    _print_out(res, args.as_json)
+                else:
+                    payload_arch: Dict[str, Any] = {"apply": bool(args.apply)}
+                    if args.older_than is not None:
+                        payload_arch["archive_days"] = args.older_than
+                    res = client._req("POST", "/api/maintenance/archive", payload_arch)
+                    _print_archive(res, args.as_json)
+            elif args.cmd == "unarchive":
+                res = client._req("POST", f"/api/tasks/{quote(args.task_id, safe='')}/unarchive", {"status": args.to, "note": args.note})
+                _print_out(res, args.as_json)
             elif args.cmd == "worker-heartbeat":
                 res = client._req(
                     "POST",
@@ -497,7 +542,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         else:
             store = BoardStore(args.db)
             if args.cmd == "list":
-                _print_out(store.list_tasks(status=args.status, role=args.role), args.as_json)
+                _print_out(
+                    store.list_tasks(status=args.status, role=args.role, include_archived=bool(args.include_archived)),
+                    args.as_json,
+                )
             elif args.cmd == "add":
                 _print_out(
                     store.create_task(args.title, args.body, args.role, args.tier, args.priority, args.repo, args.acceptance),
@@ -542,6 +590,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                 _print_standup(store.standup_summary(hours=args.hours), args.as_json)
             elif args.cmd == "sweep":
                 _print_sweep(store.sweep_stale_tasks(stale_days=args.stale_days, apply=bool(args.apply)), args.as_json)
+            elif args.cmd == "archive":
+                if args.task_id:
+                    _print_out(store.archive_task(args.task_id, "local-cli", args.reason, is_admin=True), args.as_json)
+                else:
+                    _print_archive(
+                        store.archive_done_tasks(archive_days=args.older_than, apply=bool(args.apply)),
+                        args.as_json,
+                    )
+            elif args.cmd == "unarchive":
+                _print_out(store.unarchive_task(args.task_id, "local-cli", args.to, args.note), args.as_json)
             elif args.cmd == "worker-heartbeat":
                 _print_out(
                     store.worker_heartbeat(

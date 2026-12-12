@@ -212,9 +212,10 @@ MCP_TOOLS: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "status": {"type": "string", "enum": ["ready", "running", "review", "blocked", "done"]},
+                "status": {"type": "string", "enum": ["ready", "running", "review", "blocked", "done", "archived"]},
                 "role": {"type": "string"},
                 "limit": {"type": "integer", "default": 50},
+                "include_archived": {"type": "boolean", "default": False},
             },
         },
     },
@@ -309,6 +310,31 @@ MCP_TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "board_archive",
+        "description": "Archive a task card (hides it from default Kanban view while preserving history).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "reason": {"type": "string"},
+            },
+            "required": ["task_id"],
+        },
+    },
+    {
+        "name": "board_unarchive",
+        "description": "Restore an archived task card back to 'done' or reopen it to 'ready'.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "status": {"type": "string", "enum": ["done", "ready"], "default": "done"},
+                "note": {"type": "string"},
+            },
+            "required": ["task_id"],
+        },
+    },
+    {
         "name": "board_workers",
         "description": "List connected worker nodes, their harness/brand, status, uptime, and last action.",
         "inputSchema": {"type": "object", "properties": {}},
@@ -342,6 +368,7 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
             role=req_role,
             allowed_roles=allowed_roles,
             limit=_mcp_int(args.get("limit"), 50, "limit"),
+            include_archived=bool(args.get("include_archived", False)),
         )
 
     if name == "board_show":
@@ -415,6 +442,28 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
             author=author,
             kind=str(args.get("kind") or "needs_input"),
             reason=str(args["reason"]),
+        )
+
+    if name == "board_archive":
+        detail = store.get_task_detail(str(args["task_id"]))
+        if not authorized_for_role(identity, detail["task"]["role"]):
+            raise BoardError("Token not authorized for this task's role.", 403)
+        return store.archive_task(
+            task_id=str(args["task_id"]),
+            author=author,
+            reason=str(args.get("reason") or ""),
+            is_admin=is_admin,
+        )
+
+    if name == "board_unarchive":
+        detail = store.get_task_detail(str(args["task_id"]))
+        if not authorized_for_role(identity, detail["task"]["role"]):
+            raise BoardError("Token not authorized for this task's role.", 403)
+        return store.unarchive_task(
+            task_id=str(args["task_id"]),
+            author=author,
+            target_status=str(args.get("status") or "done"),
+            note=str(args.get("note") or ""),
         )
 
     if name == "board_workers":

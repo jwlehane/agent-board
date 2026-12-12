@@ -58,9 +58,17 @@ def _m2_workers_agent_type(conn: sqlite3.Connection, _schema_path: Path = DEFAUL
         conn.execute("ALTER TABLE workers ADD COLUMN agent_type TEXT NOT NULL DEFAULT 'cli'")
 
 
+def _m3_tasks_archived_at(conn: sqlite3.Connection, _schema_path: Path = DEFAULT_SCHEMA_PATH) -> None:
+    """Add tasks.archived_at column if missing on existing v1/v2 databases."""
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+    if "archived_at" not in cols:
+        conn.execute("ALTER TABLE tasks ADD COLUMN archived_at INTEGER")
+
+
 MIGRATIONS: List[Tuple[int, str, Callable[..., None]]] = [
     (1, "baseline_schema", _m1_baseline),
     (2, "workers_agent_type_column", _m2_workers_agent_type),
+    (3, "tasks_archived_at_column", _m3_tasks_archived_at),
 ]
 
 

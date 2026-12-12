@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     id               TEXT PRIMARY KEY,
     title            TEXT NOT NULL,
     body             TEXT NOT NULL DEFAULT '',
-    status           TEXT NOT NULL DEFAULT 'ready',   -- ready | running | review | blocked | done
+    status           TEXT NOT NULL DEFAULT 'ready',   -- ready | running | review | blocked | done | archived
     role             TEXT NOT NULL DEFAULT 'general', -- target lane / specialist role
     harness          TEXT,                            -- worker harness that claimed it
     worker_id        TEXT,                            -- worker instance that claimed it
@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     created_at       INTEGER NOT NULL,
     started_at       INTEGER,
     completed_at     INTEGER,
+    archived_at      INTEGER,
     heartbeat_at     INTEGER,
     lease_expires_at INTEGER
 );

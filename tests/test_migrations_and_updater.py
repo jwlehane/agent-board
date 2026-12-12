@@ -56,11 +56,12 @@ class TestMigrationsAndUpdater(unittest.TestCase):
             conn.commit()
             conn.close()
 
+            expected_versions = [m[0] for m in MIGRATIONS]
             # Dry-run must leave DB completely untouched
             before_bytes = db_path.read_bytes()
             dry = run_migrations(db_path, SCHEMA_PATH, dry_run=True)
             self.assertEqual(dry["current_version"], 0)
-            self.assertEqual([m["version"] for m in dry["pending"]], [1, 2])
+            self.assertEqual([m["version"] for m in dry["pending"]], expected_versions)
             self.assertEqual(dry["applied"], [])
             self.assertIsNone(dry["backup_path"])
             self.assertEqual(db_path.read_bytes(), before_bytes)
@@ -70,7 +71,7 @@ class TestMigrationsAndUpdater(unittest.TestCase):
             res = run_migrations(db_path, SCHEMA_PATH, dry_run=False)
             self.assertEqual(res["current_version"], MIGRATIONS[-1][0])
             self.assertEqual(res["pending"], [])
-            self.assertEqual([m["version"] for m in res["applied"]], [1, 2])
+            self.assertEqual([m["version"] for m in res["applied"]], expected_versions)
             self.assertIsNotNone(res["backup_path"])
             backup = Path(res["backup_path"])
             self.assertTrue(backup.is_file())
@@ -83,7 +84,7 @@ class TestMigrationsAndUpdater(unittest.TestCase):
             row = conn.execute("SELECT id, agent_type FROM workers WHERE id='legacy-worker'").fetchone()
             self.assertEqual(row, ("legacy-worker", "cli"))
             mig_rows = conn.execute("SELECT version, name FROM schema_migrations ORDER BY version").fetchall()
-            self.assertEqual(mig_rows, [(1, "baseline_schema"), (2, "workers_agent_type_column")])
+            self.assertEqual(mig_rows, [(m[0], m[1]) for m in MIGRATIONS])
             conn.close()
 
             # Second run is idempotent and creates NO extra backup

@@ -2,6 +2,17 @@
 
 All notable changes to `agent-board` are documented in this file.
 
+## v0.3.0 — 2026-12-12
+
+### Added
+- **Configurable `done` → `archived` Auto-Archive (`AGENT_BOARD_ARCHIVE_DAYS`, default `7`):** Added `tasks.archived_at` (migration `v3`), `AGENT_BOARD_ARCHIVE_DAYS` / `--archive-days` (`0` disables), and automatic background archival of `done` cards older than N days while preserving full history.
+- **Archive & Unarchive Lifecycle Across All Surfaces:**
+  - **Store & Migrations:** Added `BoardStore.archive_task()`, `BoardStore.unarchive_task()`, `BoardStore.archive_done_tasks()`, `include_archived` filtering on `list_tasks()`, and `archived` counts in `standup_summary()`.
+  - **REST API:** Added `POST /api/tasks/<id>/archive`, `POST /api/tasks/<id>/unarchive`, admin-only `POST /api/maintenance/archive` (dry-run by default), `GET /api/tasks?include_archived=1`, and `archive_days` in `GET /api/me`.
+  - **MCP Tools:** Added `board_archive`, `board_unarchive`, and `include_archived` / `status="archived"` support in `board_list`.
+  - **CLI:** Added `agent-board list --include-archived`, `agent-board archive [<id> | --older-than N --apply]`, and `agent-board unarchive <id> [--to done|ready]`.
+  - **Web UI:** Added **Show Archived** board toggle (6-column layout + mobile switcher + `Show 25 more` pagination), auto-archive policy badge, **Archive** / **Restore to Done** / **Reopen to Ready** buttons in card detail, and `Archived` count pill in Standup.
+
 ## v0.2.1 — 2026-12-12
 
 ### Fixed

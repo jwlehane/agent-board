@@ -129,6 +129,7 @@
       align-items: start;
       min-inline-size: 0;
     }
+    .kanban[data-cols="6"] { grid-template-columns: repeat(6, minmax(0, 1fr)); }
     .col {
       background: var(--surface); border: 1px solid var(--border);
       border-radius: var(--radius); padding: 0.75rem; display: grid; gap: 0.6rem;
@@ -169,7 +170,7 @@
 
     @media (max-width: 959px) {
       .mobile-col-bar { display: flex; }
-      .kanban { grid-template-columns: minmax(0, 1fr); }
+      .kanban, .kanban[data-cols="6"] { grid-template-columns: minmax(0, 1fr); }
       .kanban .col[data-mobile-hidden="true"] { display: none; }
       .col-cards { max-block-size: none; overflow-y: visible; padding-inline-end: 0; }
     }
@@ -304,8 +305,10 @@
       <div class="toolbar">
         <button type="button" class="btn btn-primary" id="btn-new-task">+ New Task</button>
         <button type="button" class="btn" id="btn-standup">Standup</button>
+        <button type="button" class="chip" id="btn-toggle-archived" aria-pressed="false">Show Archived</button>
         <input type="search" id="filter-role" placeholder="Filter by role (e.g. backend, review)">
         <span class="pill" id="board-summary">Loading...</span>
+        <span class="pill" id="archive-policy-pill" title="Configured via AGENT_BOARD_ARCHIVE_DAYS">Auto-archive: 7d</span>
         <span class="desc" style="margin-inline-start:auto">Click any card to view handoffs, comments, or approve gate-tier tasks.</span>
       </div>
       <div class="welcome-box" id="welcome-box" hidden>
@@ -762,6 +765,9 @@
     let activeMobileCol = null;
     let userPickedMobileCol = false;
     let doneLimit = 15;
+    let archiveLimit = 15;
+    let showArchived = false;
+    let archiveDays = 7;
 
     function showToast(msg) {
       const el = document.getElementById('toast');
@@ -832,29 +838,35 @@ Authorization: Bearer abt_<your-scoped-token>`;
     function renderBoard() {
       const filter = (document.getElementById('filter-role').value || '').trim().toLowerCase();
       const filtered = filter ? currentTasks.filter((t) => (t.role || '').toLowerCase().includes(filter)) : currentTasks;
+      const activeColumns = showArchived ? [...COLUMNS, ['archived', 'Archived']] : COLUMNS;
 
-      const byStatus = Object.fromEntries(COLUMNS.map(([status]) => [status, []]));
+      const byStatus = Object.fromEntries(activeColumns.map(([status]) => [status, []]));
       for (const t of filtered) {
         if (byStatus[t.status]) byStatus[t.status].push(t);
       }
 
+      if (!showArchived && activeMobileCol === 'archived') {
+        activeMobileCol = null;
+      }
       if (!userPickedMobileCol && activeMobileCol === null && filtered.length > 0) {
-        const preferredOrder = ['running', 'review', 'blocked', 'ready', 'done'];
-        activeMobileCol = preferredOrder.find((s) => byStatus[s].length > 0) || 'ready';
+        const preferredOrder = ['running', 'review', 'blocked', 'ready', 'done', 'archived'];
+        activeMobileCol = preferredOrder.find((s) => (byStatus[s] || []).length > 0) || 'ready';
       }
       const selectedCol = activeMobileCol || 'ready';
 
       const mobileBar = document.getElementById('mobile-col-bar');
-      mobileBar.innerHTML = COLUMNS.map(([status, label]) => {
+      mobileBar.innerHTML = activeColumns.map(([status, label]) => {
         const count = byStatus[status].length;
         const pressed = status === selectedCol ? 'true' : 'false';
         return `<button type="button" class="mobile-col-btn" data-mobile-col="${status}" aria-pressed="${pressed}">${label} (${count})</button>`;
       }).join('');
 
       const grid = document.getElementById('kanban-grid');
-      grid.innerHTML = COLUMNS.map(([status, label]) => {
+      grid.dataset.cols = String(activeColumns.length);
+      grid.innerHTML = activeColumns.map(([status, label]) => {
         const items = byStatus[status];
-        const visibleItems = status === 'done' ? items.slice(0, doneLimit) : items;
+        const colLimit = status === 'done' ? doneLimit : (status === 'archived' ? archiveLimit : items.length);
+        const visibleItems = items.slice(0, colLimit);
         const cards = visibleItems.map((t) => {
           const tierTone = t.tier === 'gate' ? 'warn' : 'ok';
           return `<button type="button" class="task-card" data-task-id="${esc(t.id)}">
@@ -867,8 +879,9 @@ Authorization: Bearer abt_<your-scoped-token>`;
             </div>
           </button>`;
         }).join('') || `<div style="font-size:0.78rem;color:var(--muted);padding:0.4rem">Empty</div>`;
-        const showMore = status === 'done' && items.length > doneLimit
-          ? `<button type="button" class="btn btn-show-more" data-done-more="1">Show 25 more (${items.length - doneLimit} remaining)</button>`
+        const moreAttr = status === 'done' ? 'data-done-more="1"' : 'data-archived-more="1"';
+        const showMore = (status === 'done' || status === 'archived') && items.length > colLimit
+          ? `<button type="button" class="btn btn-show-more" ${moreAttr}>Show 25 more (${items.length - colLimit} remaining)</button>`
           : '';
         const mobileHidden = status !== selectedCol ? 'true' : 'false';
         return `<section class="col" data-col-status="${status}" data-mobile-hidden="${mobileHidden}">
@@ -1012,6 +1025,7 @@ Authorization: Bearer abt_<your-scoped-token>`;
           <span class="pill">${esc(t.tier)}</span>
           <span>priority ${esc(t.priority)}</span>
           ${t.worker_id ? `<span>worker: ${esc(t.worker_id)}</span>` : ''}
+          ${t.archived_at ? `<span>archived: ${esc(new Date(Number(t.archived_at) * 1000).toLocaleDateString())}</span>` : ''}
         </div>
         ${t.body ? `<pre class="codebox">${esc(t.body)}</pre>` : ''}
         ${t.acceptance ? `<p style="margin:0;font-size:0.82rem"><strong>Acceptance:</strong> ${esc(t.acceptance)}</p>` : ''}
@@ -1033,7 +1047,13 @@ Authorization: Bearer abt_<your-scoped-token>`;
       if (t.status === 'blocked' || t.status === 'review') {
         actions.push(`<button type="button" class="btn" id="td-unblock">Requeue to Ready</button>`);
       }
-      document.getElementById('td-foot').innerHTML = `<span class="mono" style="font-size:0.74rem;color:var(--muted)">Created by ${esc(t.created_by)}</span><div style="display:flex;gap:0.5rem">${actions.join('')}</div>`;
+      if (t.status === 'archived') {
+        actions.push(`<button type="button" class="btn" id="td-unarchive-done">Restore to Done</button>`);
+        actions.push(`<button type="button" class="btn" id="td-unarchive-ready">Reopen to Ready</button>`);
+      } else if (t.tier !== 'gate' || isAdmin || t.approved_by) {
+        actions.push(`<button type="button" class="btn" id="td-archive">Archive</button>`);
+      }
+      document.getElementById('td-foot').innerHTML = `<span class="mono" style="font-size:0.74rem;color:var(--muted)">Created by ${esc(t.created_by)}</span><div style="display:flex;gap:0.5rem;flex-wrap:wrap">${actions.join('')}</div>`;
 
       document.getElementById('td-add-comment').onclick = async () => {
         const val = document.getElementById('td-comment-input').value.trim();
@@ -1063,6 +1083,36 @@ Authorization: Bearer abt_<your-scoped-token>`;
           showToast(err.message);
         }
       });
+      document.getElementById('td-archive')?.addEventListener('click', async () => {
+        try {
+          await api('POST', `/api/tasks/${encodeURIComponent(taskId)}/archive`, { reason: 'Archived from Web UI' });
+          document.getElementById('task-detail-dialog').close();
+          showToast('Task archived');
+          await refreshAll();
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+      document.getElementById('td-unarchive-done')?.addEventListener('click', async () => {
+        try {
+          await api('POST', `/api/tasks/${encodeURIComponent(taskId)}/unarchive`, { status: 'done', note: 'Restored from Web UI' });
+          document.getElementById('task-detail-dialog').close();
+          showToast('Restored to Done');
+          await refreshAll();
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+      document.getElementById('td-unarchive-ready')?.addEventListener('click', async () => {
+        try {
+          await api('POST', `/api/tasks/${encodeURIComponent(taskId)}/unarchive`, { status: 'ready', note: 'Reopened from Web UI' });
+          document.getElementById('task-detail-dialog').close();
+          showToast('Reopened to Ready');
+          await refreshAll();
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
 
       document.getElementById('task-detail-dialog').showModal();
     }
@@ -1072,6 +1122,11 @@ Authorization: Bearer abt_<your-scoped-token>`;
         const me = await api('GET', '/api/me');
         isAdmin = Boolean(me.identity?.admin);
         publicUrl = me.public_url || window.location.origin;
+        archiveDays = me.archive_days ?? 7;
+        const policyPill = document.getElementById('archive-policy-pill');
+        if (policyPill) {
+          policyPill.textContent = archiveDays > 0 ? `Auto-archive: ${archiveDays}d` : 'Auto-archive: Off';
+        }
         document.getElementById('tokens-card').hidden = !isAdmin;
         document.getElementById('btn-add-worker').hidden = !isAdmin;
         const updatePill = document.getElementById('update-pill');
@@ -1083,7 +1138,8 @@ Authorization: Bearer abt_<your-scoped-token>`;
           updatePill.hidden = true;
         }
 
-        const [tRes, wRes] = await Promise.all([api('GET', '/api/tasks'), api('GET', '/api/workers')]);
+        const tasksUrl = showArchived ? '/api/tasks?include_archived=1&limit=500' : '/api/tasks';
+        const [tRes, wRes] = await Promise.all([api('GET', tasksUrl), api('GET', '/api/workers')]);
         currentTasks = tRes.tasks || [];
         renderBoard();
         renderWorkers(wRes.workers || []);
@@ -1180,6 +1236,7 @@ Authorization: Bearer abt_<your-scoped-token>`;
             <span class="pill" data-tone="${c.review ? 'warn' : ''}">Review ${c.review}</span>
             <span class="pill" data-tone="${c.blocked ? 'danger' : ''}">Blocked ${c.blocked}</span>
             <span class="pill">Done ${c.done}</span>
+            <span class="pill">Archived ${c.archived ?? 0}</span>
             <span class="pill" style="margin-inline-start:auto">Workers ${w.online}/${w.total} online</span>
           </div>
           <div><strong>Completed (last ${s.window_hours}h): ${s.completed_recent.length}</strong>${listHtml(s.completed_recent, 'No tasks completed in this window.')}</div>
@@ -1235,10 +1292,22 @@ Authorization: Bearer abt_<your-scoped-token>`;
       renderBoard();
     });
 
+    document.getElementById('btn-toggle-archived').addEventListener('click', async (e) => {
+      showArchived = !showArchived;
+      e.currentTarget.setAttribute('aria-pressed', String(showArchived));
+      await refreshAll();
+    });
+
     document.getElementById('kanban-grid').addEventListener('click', (e) => {
-      const moreBtn = e.target.closest('[data-done-more]');
-      if (moreBtn) {
+      const moreDone = e.target.closest('[data-done-more]');
+      if (moreDone) {
         doneLimit += 25;
+        renderBoard();
+        return;
+      }
+      const moreArch = e.target.closest('[data-archived-more]');
+      if (moreArch) {
+        archiveLimit += 25;
         renderBoard();
         return;
       }

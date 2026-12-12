@@ -41,7 +41,7 @@ from board.mcp import (
     render_consent_html,
     resolve_mcp_identity,
 )
-from board.store import BoardError, BoardStore, default_db_path
+from board.store import BoardError, BoardStore, default_archive_days, default_db_path
 from board.tokens import authorized_for_role, default_tokens_path, issue_token, list_tokens, revoke_token
 from board.updater import check_for_update
 
@@ -230,6 +230,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                         "identity": ident,
                         "public_url": self._base_url(),
                         "version": __version__,
+                        "archive_days": self.server.store.archive_days,
                         "update": check_for_update(__version__),
                     },
                 )
@@ -253,11 +254,13 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     raise BoardError(f"Token not authorized for role '{req_role}'.", 403)
                 allowed = None if ident.get("admin") else list(ident.get("roles") or [])
                 limit = _parse_int(qs["limit"], "limit", minimum=1) if "limit" in qs else 200
+                include_archived = _parse_bool(qs["include_archived"], "include_archived") if "include_archived" in qs else False
                 tasks = self.server.store.list_tasks(
                     status=qs.get("status"),
                     role=req_role,
                     allowed_roles=allowed,
                     limit=limit,
+                    include_archived=include_archived,
                 )
                 self._send_json(HTTPStatus.OK, {"tasks": tasks})
                 return
@@ -436,6 +439,20 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                             complete_if_review=complete_if_review,
                             note=str(body.get("note") or ""),
                         )
+                    elif verb == "archive":
+                        res = self.server.store.archive_task(
+                            task_id,
+                            author=author,
+                            reason=str(body.get("reason") or ""),
+                            is_admin=is_admin,
+                        )
+                    elif verb == "unarchive":
+                        res = self.server.store.unarchive_task(
+                            task_id,
+                            author=author,
+                            target_status=str(body.get("status") or "done"),
+                            note=str(body.get("note") or ""),
+                        )
                     else:
                         self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown task verb: {verb}"})
                         return
@@ -483,6 +500,20 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 apply_flag = _parse_bool(body["apply"], "apply") if "apply" in body else False
                 res = self.server.store.sweep_stale_tasks(
                     stale_days=stale_days,
+                    apply=apply_flag,
+                    author=author,
+                )
+                self._send_json(HTTPStatus.OK, res)
+                return
+
+            if path == "/api/maintenance/archive":
+                if not self._require_admin(ident):
+                    return
+                arch_raw = body["archive_days"] if body.get("archive_days") is not None else self.server.store.archive_days
+                archive_days = _parse_int(arch_raw, "archive_days", minimum=0, maximum=3650)
+                apply_flag = _parse_bool(body["apply"], "apply") if "apply" in body else False
+                res = self.server.store.archive_done_tasks(
+                    archive_days=archive_days,
                     apply=apply_flag,
                     author=author,
                 )
@@ -635,6 +666,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     p.add_argument("--tokens", default=str(default_tokens_path()))
     p.add_argument("--public-url", default=os.environ.get("AGENT_BOARD_PUBLIC_URL", ""))
     p.add_argument(
+        "--archive-days",
+        type=int,
+        default=default_archive_days(),
+        help="Auto-archive done tasks older than N days (default 7; 0 disables)",
+    )
+    p.add_argument(
         "--local-admin",
         action="store_true",
         default=os.environ.get("AGENT_BOARD_LOCAL_ADMIN", "1") == "1",
@@ -643,7 +680,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p.add_argument("--no-local-admin", action="store_false", dest="local_admin")
     args = p.parse_args(argv)
 
-    store = BoardStore(args.db)
+    store = BoardStore(args.db, archive_days=max(0, args.archive_days))
     srv = AgentBoardServer(
         (args.host, args.port),
         store=store,

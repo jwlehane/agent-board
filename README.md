@@ -55,14 +55,14 @@ flowchart LR
     DB -->|"task.review / done / blocked / approved"| HOOKS
 ```
 
-### Reliability & Operational Features (v0.2.0)
+### Reliability & Operational Features (v0.3.0)
 
 - **Atomic Claiming & Dead-Man's Switch:** `POST /api/tasks/next` executes under a SQLite `BEGIN IMMEDIATE` write lock with ordered role + fallback matching. Background heartbeats renew 15-minute claim leases; expired leases automatically transition to `blocked (transient)`, and `agent-worker.sh` marks unclosed crashed runs as `blocked (transient)`.
 - **Pre-Claim RAM Safety Floor:** `agent-worker.sh` checks `/proc/meminfo` `MemAvailable` against `min_mem_mb` before claiming so memory-constrained VMs defer work instead of triggering OOM kills.
-- **Responsive Kanban UI & Done Pagination:** 5-column desktop grid (`Ready`, `Running`, `Review`, `Blocked`, `Done`) with active-status priority sorting, mobile column-switcher bar below `960px`, incremental `Show 25 more` pagination in `Done`, and 1-click **Load Sample Board** demo seeding.
-- **Standup Digest:** Operator modal (**Standup**), `GET /api/standup?hours=24` (role-scoped), and `agent-board standup` reporting completions, active runs, items awaiting review, blocked items, and worker fleet counts.
+- **Responsive Kanban UI, Auto-Archive & Pagination:** 5-column desktop grid (`Ready`, `Running`, `Review`, `Blocked`, `Done`) with active-status priority sorting, mobile column-switcher bar below `960px`, incremental `Show 25 more` pagination in `Done`/`Archived`, toggleable **Show Archived** 6th column, configurable `AGENT_BOARD_ARCHIVE_DAYS` (default `7` days; `0` disables) auto-archiving `done` cards while preserving history, and 1-click **Load Sample Board** demo seeding.
+- **Standup Digest:** Operator modal (**Standup**), `GET /api/standup?hours=24` (role-scoped), and `agent-board standup` reporting completions, active runs, items awaiting review, blocked items, archived counts, and worker fleet counts.
 - **Stale-Card Sweep:** `agent-board sweep --stale-days 10` (dry-run by default; `--apply` to expire) and `POST /api/maintenance/sweep` (admin-only) move untouched `ready` cards to `blocked (needs_input)`.
-- **HMAC-Signed Outbound Webhooks:** Set `AGENT_BOARD_WEBHOOK_URL` (`http://` or `https://` validated) and optional `AGENT_BOARD_WEBHOOK_SECRET` to dispatch non-blocking JSON POSTs signed with `X-Agent-Board-Signature: sha256=<hex>` on `task.review`, `task.done`, `task.blocked`, and `task.approved`.
+- **HMAC-Signed Outbound Webhooks:** Set `AGENT_BOARD_WEBHOOK_URL` (`http://` or `https://` validated) and optional `AGENT_BOARD_WEBHOOK_SECRET` to dispatch non-blocking JSON POSTs signed with `X-Agent-Board-Signature: sha256=<hex>` on `task.review`, `task.done`, `task.blocked`, `task.approved`, and `task.archived`.
 - **Versioned SQLite Migrations:** Automatic `schema_migrations` tracking (`board/migrations.py`) and consistent pre-migration SQLite `.backup()` snapshots (`board.db.bak-v<ver>-<ts>`) before applying schema upgrades.
 - **Passive Update Check & Safe Upgrader:** 24h-cached GitHub Release check (`GET /api/me` pill + `agent-board doctor`), opt-out via `AGENT_BOARD_NO_UPDATE_CHECK=1`, and single-command `agent-board update` (`update.sh`) that verifies a clean git tree, backs up SQLite, fast-forward pulls, migrates, restarts systemd units, and runs `doctor`.
 - **Redacted Diagnostics (`agent-board doctor`):** Verifies Python version, board `/health`, DB existence, `tokens.json` permissions (`0600`), detected CLI binaries, and update status while redacting bearer secrets and URL credentials.
@@ -126,7 +126,7 @@ Pass `--url` / `--token` (or set `AGENT_BOARD_URL` / `AGENT_BOARD_TOKEN`) for HT
 
 | Command | Purpose |
 | :--- | :--- |
-| `agent-board list [--status S] [--role R]` | List tasks ordered by active priority (`running`, `review`, `blocked`, `ready`, `done`) |
+| `agent-board list [--status S] [--role R] [--include-archived]` | List tasks ordered by active priority (`running`, `review`, `blocked`, `ready`, `done`) |
 | `agent-board add TITLE [--role R] [--tier silent\|notify\|gate] [--priority 0..5]` | Create a task card (optional `--body`, `--repo`, `--acceptance`) |
 | `agent-board show TASK_ID` | Inspect task metadata, comments, run history, handoffs, and dead ends |
 | `agent-board next [--role R \| --roles R1,R2] [--harness H] [--worker-id ID]` | Atomically claim the highest-priority ready card |
@@ -140,6 +140,8 @@ Pass `--url` / `--token` (or set `AGENT_BOARD_URL` / `AGENT_BOARD_TOKEN`) for HT
 | `agent-board workers` | List registered workers, online status, active tasks, and RAM |
 | `agent-board standup [--hours 24]` | Print a standup digest for the lookback window |
 | `agent-board sweep [--stale-days 10] [--apply]` | Preview or expire untouched `ready` cards older than `N` days |
+| `agent-board archive [TASK_ID \| --older-than N --apply]` | Archive a single task (`--reason TEXT`) or sweep `done` cards older than `N` days (dry-run by default) |
+| `agent-board unarchive TASK_ID [--to done\|ready]` | Restore an `archived` card back to `done` or reopen to `ready` |
 | `agent-board doctor` | Run redacted environment, DB, permissions, health, and update diagnostics |
 | `agent-board migrate [--dry-run]` | Preview or apply pending SQLite schema migrations with automatic backup |
 | `agent-board update [--force]` | Back up SQLite, fast-forward `origin/main`, migrate, restart services, run `doctor` |
@@ -157,6 +159,7 @@ Pass `--url` / `--token` (or set `AGENT_BOARD_URL` / `AGENT_BOARD_TOKEN`) for HT
 | `AGENT_BOARD_DB` | `~/.local/share/agent-board/board.db` | SQLite database path (respects `XDG_DATA_HOME`) |
 | `AGENT_BOARD_TOKENS` | `~/.config/agent-board/tokens.json` | Scoped token registry path (respects `XDG_CONFIG_HOME`) |
 | `AGENT_BOARD_PUBLIC_URL` | *(empty)* | Public HTTPS base URL advertised in OAuth 2.1 metadata and UI snippets |
+| `AGENT_BOARD_ARCHIVE_DAYS` | `7` | Auto-archive `done` tasks older than N days (`0` disables) |
 | `AGENT_BOARD_LOCAL_ADMIN` | `1` | Set to `0` (or `--no-local-admin`) to require bearer auth even on direct loopback |
 | `AGENT_BOARD_URL` | *(from `worker.json`)* | Target board HTTP/HTTPS URL for CLI, `agent-board-mcp`, and `agent-worker.sh` |
 | `AGENT_BOARD_TOKEN` | *(from `worker.json`)* | Scoped `abt_*` bearer secret for remote CLI, MCP, and worker calls |

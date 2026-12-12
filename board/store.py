@@ -26,11 +26,23 @@ from board.migrations import run_migrations
 from board.webhooks import emit_event
 
 SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
-VALID_STATUSES = frozenset({"ready", "running", "review", "blocked", "done"})
+VALID_STATUSES = frozenset({"ready", "running", "review", "blocked", "done", "archived"})
 VALID_TIERS = frozenset({"gate", "notify", "silent"})
 VALID_BLOCK_KINDS = frozenset({"dependency", "needs_input", "capability", "transient"})
 DEFAULT_LEASE_SEC = 900  # 15 minutes; extended by worker heartbeats
 WORKER_OFFLINE_SEC = 180  # worker marked offline if no heartbeat in 3 minutes
+DEFAULT_ARCHIVE_DAYS = 7
+
+
+def default_archive_days() -> int:
+    raw = os.environ.get("AGENT_BOARD_ARCHIVE_DAYS")
+    if raw is None or raw.strip() == "":
+        return DEFAULT_ARCHIVE_DAYS
+    try:
+        parsed = int(raw.strip())
+    except ValueError:
+        return DEFAULT_ARCHIVE_DAYS
+    return parsed if parsed >= 0 else DEFAULT_ARCHIVE_DAYS
 
 
 def default_db_path() -> Path:
@@ -48,9 +60,10 @@ class BoardError(Exception):
 
 
 class BoardStore:
-    def __init__(self, db_path: Path | str | None = None):
+    def __init__(self, db_path: Path | str | None = None, archive_days: Optional[int] = None):
         self.db_path = Path(db_path) if db_path else default_db_path()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.archive_days = default_archive_days() if archive_days is None else max(0, int(archive_days))
         self._lock = threading.RLock()
         self._init_db()
 
@@ -105,6 +118,24 @@ class BoardStore:
             )
         return len(rows)
 
+    def _sweep_auto_archive(self, conn: sqlite3.Connection) -> int:
+        if self.archive_days <= 0:
+            return 0
+        now = int(time.time())
+        cutoff = now - self.archive_days * 86400
+        rows = conn.execute(
+            "SELECT id FROM tasks WHERE status='done' AND COALESCE(completed_at, created_at) < ?",
+            (cutoff,),
+        ).fetchall()
+        for r in rows:
+            tid = r["id"]
+            conn.execute(
+                "UPDATE tasks SET status='archived', archived_at=? WHERE id=?",
+                (now, tid),
+            )
+            self._log_event(conn, tid, "auto_archived", {"archive_days": self.archive_days})
+        return len(rows)
+
     # ------------------------------------------------------------------
     # Tasks CRUD & State Machine
     # ------------------------------------------------------------------
@@ -155,12 +186,14 @@ class BoardStore:
         role: Optional[str] = None,
         allowed_roles: Optional[List[str]] = None,
         limit: int = 100,
+        include_archived: bool = False,
     ) -> List[Dict[str, Any]]:
         with self._lock:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 self._sweep_expired_leases(conn)
+                self._sweep_auto_archive(conn)
                 conn.execute("COMMIT")
 
                 clauses = []
@@ -168,6 +201,8 @@ class BoardStore:
                 if status:
                     clauses.append("status = ?")
                     params.append(status)
+                elif not include_archived:
+                    clauses.append("status != 'archived'")
                 if role:
                     clauses.append("role = ?")
                     params.append(role)
@@ -187,8 +222,9 @@ class BoardStore:
                     "WHEN 'review' THEN 1 "
                     "WHEN 'blocked' THEN 2 "
                     "WHEN 'ready' THEN 3 "
-                    "ELSE 4 END ASC, "
-                    "CASE WHEN status = 'done' THEN COALESCE(completed_at, created_at) ELSE 0 END DESC, "
+                    "WHEN 'done' THEN 4 "
+                    "ELSE 5 END ASC, "
+                    "CASE WHEN status IN ('done', 'archived') THEN COALESCE(archived_at, completed_at, created_at) ELSE 0 END DESC, "
                     "priority DESC, created_at ASC LIMIT ?"
                 )
                 params.append(max(1, min(500, int(limit))))
@@ -765,6 +801,7 @@ class BoardStore:
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 self._sweep_expired_leases(conn)
+                self._sweep_auto_archive(conn)
                 conn.execute("COMMIT")
 
                 role_clause = ""
@@ -774,7 +811,7 @@ class BoardStore:
                         return {
                             "generated_at": now,
                             "window_hours": window_h,
-                            "counts": {"ready": 0, "running": 0, "review": 0, "blocked": 0, "done": 0},
+                            "counts": {"ready": 0, "running": 0, "review": 0, "blocked": 0, "done": 0, "archived": 0},
                             "completed_recent": [],
                             "running": [],
                             "in_review": [],
@@ -785,7 +822,7 @@ class BoardStore:
                     role_clause = f" AND role IN ({placeholders})"
                     role_params = list(allowed_roles)
 
-                counts = {"ready": 0, "running": 0, "review": 0, "blocked": 0, "done": 0}
+                counts = {"ready": 0, "running": 0, "review": 0, "blocked": 0, "done": 0, "archived": 0}
                 for r in conn.execute(
                     f"SELECT status, count(*) AS cnt FROM tasks WHERE 1=1{role_clause} GROUP BY status",
                     role_params,
@@ -811,7 +848,7 @@ class BoardStore:
 
                 completed_recent = _short(
                     conn.execute(
-                        f"SELECT * FROM tasks WHERE status='done' AND COALESCE(completed_at, created_at) >= ?{role_clause} "
+                        f"SELECT * FROM tasks WHERE status IN ('done', 'archived') AND COALESCE(completed_at, created_at) >= ?{role_clause} "
                         "ORDER BY COALESCE(completed_at, created_at) DESC LIMIT 25",
                         [cutoff, *role_params],
                     ).fetchall()
@@ -899,6 +936,147 @@ class BoardStore:
                 for t in targets:
                     emit_event("task.blocked", {"task_id": t["id"], "title": t["title"], "role": t["role"], "reason": reason})
                 return {"dry_run": False, "stale_days": days, "count": len(targets), "expired_count": len(targets), "tasks": targets}
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def archive_task(
+        self,
+        task_id: str,
+        author: str,
+        reason: str = "",
+        is_admin: bool = False,
+    ) -> Dict[str, Any]:
+        """Archive a task card (hides from default board view while preserving full history)."""
+        now = int(time.time())
+        clean_reason = (reason or "").strip()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+                if not row:
+                    raise BoardError(f"Task '{task_id}' not found.", 404)
+                if row["status"] == "archived":
+                    conn.execute("COMMIT")
+                    return {"ok": True, "task_id": task_id, "status": "archived", "archived_at": row["archived_at"]}
+                if row["tier"] == "gate" and not is_admin and not row["approved_by"]:
+                    raise BoardError("Gate-tier task requires admin approval before archiving.", 403)
+                conn.execute(
+                    "UPDATE tasks SET status='archived', archived_at=?, completed_at=COALESCE(completed_at, ?), "
+                    "lease_expires_at=NULL WHERE id=?",
+                    (now, now, task_id),
+                )
+                conn.execute(
+                    "UPDATE runs SET ended_at=?, outcome=COALESCE(outcome, 'archived') WHERE task_id=? AND ended_at IS NULL",
+                    (now, task_id),
+                )
+                comment_body = f"[Archived] {clean_reason}" if clean_reason else "[Archived]"
+                conn.execute(
+                    "INSERT INTO comments(task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
+                    (task_id, author or "human", comment_body, now),
+                )
+                self._log_event(conn, task_id, "archived", {"author": author, "reason": clean_reason[:200]})
+                conn.execute("COMMIT")
+                emit_event(
+                    "task.archived",
+                    {"task_id": task_id, "title": row["title"], "role": row["role"], "author": author, "reason": clean_reason},
+                )
+                return {"ok": True, "task_id": task_id, "status": "archived", "archived_at": now}
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def unarchive_task(
+        self,
+        task_id: str,
+        author: str,
+        target_status: str = "done",
+        note: str = "",
+    ) -> Dict[str, Any]:
+        """Restore an archived card back to 'done' or reopen it to 'ready'."""
+        target = (target_status or "done").strip().lower()
+        if target not in ("done", "ready"):
+            raise BoardError("Unarchive target status must be 'done' or 'ready'.", 400)
+        now = int(time.time())
+        clean_note = (note or "").strip()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+                if not row:
+                    raise BoardError(f"Task '{task_id}' not found.", 404)
+                if row["status"] != "archived":
+                    raise BoardError(f"Task '{task_id}' is '{row['status']}', not 'archived'.", 409)
+                if target == "done":
+                    conn.execute("UPDATE tasks SET status='done', archived_at=NULL WHERE id=?", (task_id,))
+                else:
+                    conn.execute(
+                        "UPDATE tasks SET status='ready', archived_at=NULL, completed_at=NULL, "
+                        "block_kind=NULL, block_reason=NULL, lease_expires_at=NULL WHERE id=?",
+                        (task_id,),
+                    )
+                comment_body = f"[Unarchived -> {target}] {clean_note}" if clean_note else f"[Unarchived -> {target}]"
+                conn.execute(
+                    "INSERT INTO comments(task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
+                    (task_id, author or "human", comment_body, now),
+                )
+                self._log_event(conn, task_id, "unarchived", {"author": author, "status": target, "note": clean_note[:200]})
+                conn.execute("COMMIT")
+                return {"ok": True, "task_id": task_id, "status": target}
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def archive_done_tasks(
+        self,
+        archive_days: Optional[int] = None,
+        apply: bool = False,
+        author: str = "maintenance",
+    ) -> Dict[str, Any]:
+        """Identify (or archive) done tasks older than archive_days (0 disables)."""
+        days = self.archive_days if archive_days is None else int(archive_days)
+        if days <= 0:
+            return {"dry_run": not apply, "archive_days": 0, "disabled": True, "count": 0, "archived_count": 0, "tasks": []}
+        now = int(time.time())
+        cutoff = now - days * 86400
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                rows = conn.execute(
+                    "SELECT * FROM tasks WHERE status='done' AND COALESCE(completed_at, created_at) < ? "
+                    "ORDER BY COALESCE(completed_at, created_at) ASC",
+                    (cutoff,),
+                ).fetchall()
+                targets = [
+                    {
+                        "id": r["id"],
+                        "title": r["title"],
+                        "role": r["role"],
+                        "completed_at": r["completed_at"] or r["created_at"],
+                    }
+                    for r in rows
+                ]
+                if not apply:
+                    conn.execute("ROLLBACK")
+                    return {"dry_run": True, "archive_days": days, "count": len(targets), "archived_count": 0, "tasks": targets}
+
+                for t in targets:
+                    conn.execute(
+                        "UPDATE tasks SET status='archived', archived_at=? WHERE id=?",
+                        (now, t["id"]),
+                    )
+                    self._log_event(conn, t["id"], "auto_archived", {"archive_days": days, "author": author})
+                conn.execute("COMMIT")
+                return {"dry_run": False, "archive_days": days, "count": len(targets), "archived_count": len(targets), "tasks": targets}
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
