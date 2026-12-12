@@ -625,7 +625,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 elif args.tok_cmd == "list":
                     _print_out(list_tokens(), args.as_json)
                 elif args.tok_cmd == "revoke":
-                    _print_out({"revoked": revoke_token(args.prefix)}, args.as_json)
+                    n_rev = revoke_token(args.prefix)
+                    if n_rev:
+                        store.revoke_oauth_by_parent_prefix(args.prefix)
+                    _print_out({"revoked": n_rev}, args.as_json)
         return 0
     except BoardError as exc:
         print(f"Error: {exc}", file=sys.stderr)

@@ -113,6 +113,26 @@ CREATE TABLE IF NOT EXISTS workers (
     config_updated_at INTEGER NOT NULL DEFAULT 0
 );
 
+-- Persistent OAuth 2.1 Dynamic Client Registrations & hashed access/refresh sessions
+CREATE TABLE IF NOT EXISTS oauth_clients (
+    client_id          TEXT PRIMARY KEY,
+    client_name        TEXT NOT NULL DEFAULT 'MCP Client',
+    redirect_uris_json TEXT NOT NULL DEFAULT '[]',
+    created_at         INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS oauth_tokens (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    access_hash        TEXT NOT NULL UNIQUE,
+    refresh_hash       TEXT NOT NULL UNIQUE,
+    client_id          TEXT NOT NULL DEFAULT '',
+    parent_prefix      TEXT NOT NULL DEFAULT '',
+    identity_json      TEXT NOT NULL,
+    access_expires_at  INTEGER NOT NULL,
+    refresh_expires_at INTEGER NOT NULL,
+    created_at         INTEGER NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_tasks_status   ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_tasks_role     ON tasks(role);
 CREATE INDEX IF NOT EXISTS idx_comments_task  ON comments(task_id);
@@ -120,3 +140,6 @@ CREATE INDEX IF NOT EXISTS idx_runs_task      ON runs(task_id);
 CREATE INDEX IF NOT EXISTS idx_handoffs_task  ON handoffs(task_id);
 CREATE INDEX IF NOT EXISTS idx_events_task    ON events(task_id);
 CREATE INDEX IF NOT EXISTS idx_workers_seen   ON workers(last_seen_at);
+CREATE INDEX IF NOT EXISTS idx_oauth_tokens_access  ON oauth_tokens(access_hash);
+CREATE INDEX IF NOT EXISTS idx_oauth_tokens_refresh ON oauth_tokens(refresh_hash);
+CREATE INDEX IF NOT EXISTS idx_oauth_tokens_parent  ON oauth_tokens(parent_prefix);

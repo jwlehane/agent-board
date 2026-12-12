@@ -2,6 +2,14 @@
 
 All notable changes to `agent-board` are documented in this file.
 
+## v0.3.1 — 2026-12-12
+
+### Added
+- **Persistent OAuth 2.1 + Refresh Token Rotation (`v4` migration):**
+  - Persisted Dynamic Client Registrations (`oauth_clients`) and SHA-256 hashed access (`abo_*`, 24h) + refresh (`abr_*`, 90d rolling) tokens (`oauth_tokens`) in SQLite WAL so cloud MCP clients (Claude Web/Mobile/Duet) stay connected across server restarts and 24-hour token windows.
+  - Added `grant_type=refresh_token` with single-use refresh rotation in `board/mcp.py` and advertised `refresh_token` in `/.well-known/oauth-authorization-server`.
+  - Linked OAuth sessions to the originating `abt_*` token prefix so revoking a scoped token immediately invalidates all derived OAuth access and refresh tokens.
+
 ## v0.3.0 — 2026-12-12
 
 ### Added

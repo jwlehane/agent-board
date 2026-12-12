@@ -139,6 +139,15 @@ def revoke_token(prefix: str, path: Path | str | None = None) -> int:
     return removed
 
 
+def token_prefix_active(prefix: str, path: Path | str | None = None) -> bool:
+    """Return True if an issued token with this exact prefix is still present in tokens.json."""
+    pref = (prefix or "").strip()
+    if not pref:
+        return False
+    reg = load_registry(path)
+    return any(str(r.get("prefix", "")) == pref for r in reg["tokens"])
+
+
 def authorized_for_role(identity: Dict[str, Any], role: Optional[str]) -> bool:
     if identity.get("admin"):
         return True

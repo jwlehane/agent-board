@@ -30,15 +30,20 @@ from urllib.parse import urlencode, urlparse
 
 from board import __version__
 from board.store import BoardError, BoardStore
-from board.tokens import authorized_for_role, resolve_token
+from board.tokens import authorized_for_role, resolve_token, token_prefix_active
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
 CODE_TTL_SEC = 300
 ACCESS_TTL_SEC = 86400
+REFRESH_TTL_SEC = 90 * 86400
 
 _PENDING_CODES: Dict[str, Dict[str, Any]] = {}
 _OAUTH_TOKENS: Dict[str, Dict[str, Any]] = {}
 _OAUTH_CLIENTS: Dict[str, Dict[str, Any]] = {}
+
+
+def _hash_oauth(tok: str) -> str:
+    return hashlib.sha256(tok.encode("utf-8")).hexdigest()
 
 
 def _pkce_s256(verifier: str) -> str:
@@ -46,7 +51,11 @@ def _pkce_s256(verifier: str) -> str:
     return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
 
-def resolve_mcp_identity(auth_header: Optional[str], tokens_path: Path | str | None) -> Optional[Dict[str, Any]]:
+def resolve_mcp_identity(
+    auth_header: Optional[str],
+    tokens_path: Path | str | None,
+    store: Optional[BoardStore] = None,
+) -> Optional[Dict[str, Any]]:
     """Resolve either a static `abt_*` token or an OAuth 2.1 access token."""
     if not auth_header:
         return None
@@ -56,8 +65,21 @@ def resolve_mcp_identity(auth_header: Optional[str], tokens_path: Path | str | N
     if not tok:
         return None
     if tok.startswith("abo_"):
-        rec = _OAUTH_TOKENS.get(tok)
-        if not rec or rec["expires_at"] < time.time():
+        rec: Optional[Dict[str, Any]] = None
+        if store is not None:
+            rec = store.lookup_oauth_access(_hash_oauth(tok))
+        if rec is None:
+            mem = _OAUTH_TOKENS.get(tok)
+            if mem and mem["expires_at"] >= time.time():
+                rec = {"identity": mem["identity"], "parent_prefix": mem["identity"].get("prefix", "")}
+            elif mem:
+                _OAUTH_TOKENS.pop(tok, None)
+        if not rec:
+            return None
+        parent_prefix = rec.get("parent_prefix") or rec["identity"].get("prefix", "")
+        if parent_prefix and tokens_path is not None and not token_prefix_active(parent_prefix, tokens_path):
+            if store is not None:
+                store.revoke_oauth_by_parent_prefix(parent_prefix)
             _OAUTH_TOKENS.pop(tok, None)
             return None
         return dict(rec["identity"])
@@ -81,21 +103,24 @@ def oauth_authorization_server(base_url: str) -> Dict[str, Any]:
         "token_endpoint": f"{base}/oauth/token",
         "registration_endpoint": f"{base}/oauth/register",
         "response_types_supported": ["code"],
-        "grant_types_supported": ["authorization_code"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["none"],
     }
 
 
-def register_oauth_client(body: Dict[str, Any]) -> Dict[str, Any]:
+def register_oauth_client(body: Dict[str, Any], store: Optional[BoardStore] = None) -> Dict[str, Any]:
     client_id = "ab_cli_" + secrets.token_hex(12)
-    redirects = body.get("redirect_uris") or []
+    client_name = str(body.get("client_name") or "MCP Client")[:120]
+    redirects = [str(u) for u in (body.get("redirect_uris") or []) if str(u).strip()]
+    if store is not None:
+        store.save_oauth_client(client_id, client_name, redirects)
     rec = {
         "client_id": client_id,
-        "client_name": str(body.get("client_name") or "MCP Client")[:120],
+        "client_name": client_name,
         "redirect_uris": redirects,
         "token_endpoint_auth_method": "none",
-        "grant_types": ["authorization_code"],
+        "grant_types": ["authorization_code", "refresh_token"],
         "response_types": ["code"],
     }
     _OAUTH_CLIENTS[client_id] = rec
@@ -130,7 +155,7 @@ button{{margin-top:1rem;width:100%;padding:.65rem;border:0;border-radius:8px;bac
 </form></div></body></html>"""
 
 
-def _is_valid_redirect_uri(redirect_uri: str, client_id: str = "") -> bool:
+def _is_valid_redirect_uri(redirect_uri: str, client_id: str = "", store: Optional[BoardStore] = None) -> bool:
     if not redirect_uri or any(ch.isspace() for ch in redirect_uri):
         return False
     parsed = urlparse(redirect_uri)
@@ -143,14 +168,22 @@ def _is_valid_redirect_uri(redirect_uri: str, client_id: str = "") -> bool:
         valid_origin = False
     if not valid_origin:
         return False
-    if client_id and client_id in _OAUTH_CLIENTS:
-        registered = _OAUTH_CLIENTS[client_id].get("redirect_uris") or []
-        if registered and redirect_uri not in registered:
-            return False
+    if client_id:
+        client_rec = store.get_oauth_client(client_id) if store is not None else None
+        if client_rec is None:
+            client_rec = _OAUTH_CLIENTS.get(client_id)
+        if client_rec is not None:
+            registered = client_rec.get("redirect_uris") or []
+            if registered and redirect_uri not in registered:
+                return False
     return True
 
 
-def handle_oauth_authorize_post(form: Dict[str, str], tokens_path: Path | str | None) -> Tuple[int, str, Optional[str]]:
+def handle_oauth_authorize_post(
+    form: Dict[str, str],
+    tokens_path: Path | str | None,
+    store: Optional[BoardStore] = None,
+) -> Tuple[int, str, Optional[str]]:
     """Returns (http_status, body_or_redirect_url, content_type_if_html)."""
     identity = resolve_token(form.get("board_token"), tokens_path)
     if not identity:
@@ -158,7 +191,7 @@ def handle_oauth_authorize_post(form: Dict[str, str], tokens_path: Path | str | 
 
     redirect_uri = form.get("redirect_uri", "")
     client_id = form.get("client_id", "")
-    if not _is_valid_redirect_uri(redirect_uri, client_id=client_id):
+    if not _is_valid_redirect_uri(redirect_uri, client_id=client_id, store=store):
         return 400, render_consent_html(form, "Invalid redirect_uri."), "text/html; charset=utf-8"
 
     code = "abc_" + secrets.token_hex(20)
@@ -176,10 +209,48 @@ def handle_oauth_authorize_post(form: Dict[str, str], tokens_path: Path | str | 
     return 302, f"{redirect_uri}{sep}{urlencode(qs)}", None
 
 
-def handle_oauth_token_post(form: Dict[str, str]) -> Tuple[int, Dict[str, Any]]:
-    grant_type = form.get("grant_type")
-    if grant_type and grant_type != "authorization_code":
-        return 400, {"error": "unsupported_grant_type", "error_description": "Only authorization_code is supported."}
+def handle_oauth_token_post(
+    form: Dict[str, str],
+    tokens_path: Path | str | None = None,
+    store: Optional[BoardStore] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    grant_type = form.get("grant_type") or "authorization_code"
+    now = int(time.time())
+    if grant_type == "refresh_token":
+        if store is None:
+            return 400, {"error": "invalid_grant", "error_description": "Refresh token store unavailable."}
+        raw_refresh = form.get("refresh_token", "")
+        if not raw_refresh.startswith("abr_"):
+            return 400, {"error": "invalid_grant", "error_description": "Invalid refresh token."}
+        old_hash = _hash_oauth(raw_refresh)
+        existing = store.lookup_oauth_refresh(old_hash)
+        if not existing:
+            return 400, {"error": "invalid_grant", "error_description": "Refresh token invalid or expired."}
+        parent_prefix = existing.get("parent_prefix") or existing["identity"].get("prefix", "")
+        if parent_prefix and tokens_path is not None and not token_prefix_active(parent_prefix, tokens_path):
+            store.revoke_oauth_by_parent_prefix(parent_prefix)
+            return 400, {"error": "invalid_grant", "error_description": "Parent token has been revoked."}
+        new_access = "abo_" + secrets.token_hex(24)
+        new_refresh = "abr_" + secrets.token_hex(24)
+        rotated = store.rotate_oauth_refresh(
+            old_refresh_hash=old_hash,
+            new_access_hash=_hash_oauth(new_access),
+            new_refresh_hash=_hash_oauth(new_refresh),
+            new_access_exp=now + ACCESS_TTL_SEC,
+            new_refresh_exp=now + REFRESH_TTL_SEC,
+            client_id=form.get("client_id", ""),
+        )
+        if not rotated:
+            return 400, {"error": "invalid_grant", "error_description": "Refresh token invalid, expired, or client_id mismatch."}
+        return 200, {
+            "access_token": new_access,
+            "refresh_token": new_refresh,
+            "token_type": "Bearer",
+            "expires_in": ACCESS_TTL_SEC,
+        }
+
+    if grant_type != "authorization_code":
+        return 400, {"error": "unsupported_grant_type", "error_description": "Supported grants: authorization_code, refresh_token."}
     code = form.get("code", "")
     rec = _PENDING_CODES.pop(code, None)
     if not rec or rec["expires_at"] < time.time():
@@ -194,12 +265,25 @@ def handle_oauth_token_post(form: Dict[str, str]) -> Tuple[int, Dict[str, Any]]:
             return 400, {"error": "invalid_grant", "error_description": "PKCE verification failed."}
 
     access_token = "abo_" + secrets.token_hex(24)
-    _OAUTH_TOKENS[access_token] = {
-        "identity": rec["identity"],
-        "expires_at": time.time() + ACCESS_TTL_SEC,
-    }
+    refresh_token = "abr_" + secrets.token_hex(24)
+    if store is not None:
+        store.save_oauth_session(
+            access_hash=_hash_oauth(access_token),
+            refresh_hash=_hash_oauth(refresh_token),
+            client_id=rec["client_id"],
+            parent_prefix=str(rec["identity"].get("prefix") or ""),
+            identity=rec["identity"],
+            access_expires_at=now + ACCESS_TTL_SEC,
+            refresh_expires_at=now + REFRESH_TTL_SEC,
+        )
+    else:
+        _OAUTH_TOKENS[access_token] = {
+            "identity": rec["identity"],
+            "expires_at": time.time() + ACCESS_TTL_SEC,
+        }
     return 200, {
         "access_token": access_token,
+        "refresh_token": refresh_token,
         "token_type": "Bearer",
         "expires_in": ACCESS_TTL_SEC,
     }

@@ -159,7 +159,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
         return {k: v[0] if v else "" for k, v in parsed.items()}
 
     def _require_auth(self, allow_local_ui: bool = False) -> Optional[Dict[str, Any]]:
-        ident = resolve_mcp_identity(self.headers.get("Authorization"), self.server.tokens_path)
+        ident = resolve_mcp_identity(self.headers.get("Authorization"), self.server.tokens_path, store=self.server.store)
         if ident:
             return ident
         if allow_local_ui and self.server.local_admin and self._is_loopback():
@@ -305,12 +305,12 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
         try:
             # OAuth 2.1 endpoints
             if path == "/oauth/register":
-                self._send_json(HTTPStatus.CREATED, register_oauth_client(self._read_json()))
+                self._send_json(HTTPStatus.CREATED, register_oauth_client(self._read_json(), store=self.server.store))
                 return
 
             if path == "/oauth/authorize":
                 form = self._read_form()
-                status, payload, ctype = handle_oauth_authorize_post(form, self.server.tokens_path)
+                status, payload, ctype = handle_oauth_authorize_post(form, self.server.tokens_path, store=self.server.store)
                 if status == 302:
                     self._send_bytes(302, "text/plain; charset=utf-8", b"Redirecting...", {"Location": payload})
                 else:
@@ -318,7 +318,11 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/oauth/token":
-                status, data = handle_oauth_token_post(self._read_form())
+                status, data = handle_oauth_token_post(
+                    self._read_form(),
+                    tokens_path=self.server.tokens_path,
+                    store=self.server.store,
+                )
                 self._send_json(status, data)
                 return
 
@@ -644,6 +648,8 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
             if path.startswith("/api/tokens/") and len(parts) == 3:
                 prefix = unquote(parts[2])
                 n = revoke_token(prefix, self.server.tokens_path)
+                if n:
+                    self.server.store.revoke_oauth_by_parent_prefix(prefix)
                 self._send_json(HTTPStatus.OK, {"ok": True, "revoked": n})
                 return
             if path.startswith("/api/workers/") and len(parts) == 3:

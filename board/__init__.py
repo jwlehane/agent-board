@@ -1,3 +1,3 @@
 """agent-board — Vendor-agnostic multi-agent Kanban board and worker coordinator."""
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
