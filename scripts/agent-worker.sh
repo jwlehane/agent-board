@@ -163,7 +163,7 @@ Protocol:
 ${ROLE_PROMPT}
 EOF
 
-# 5. Start background task lease heartbeat loop (closed fds so parent pipes never hang)
+# 5. Start background task lease heartbeat loop (closed fds + lock fd 200 so children never hold flock)
 (
   trap 'exit 0' TERM INT
   while true; do
@@ -176,10 +176,10 @@ EOF
       --roles "$WORKER_ROLES" --fallbacks "$WORKER_FALLBACKS" \
       --status running --task-id "$CARD_ID" --mem-avail-mb "$(get_mem_avail_mb)" >/dev/null 2>&1 || true
   done
-) </dev/null >/dev/null 2>&1 &
+) </dev/null >/dev/null 2>&1 200>&- &
 HB_PID=$!
 
-# 6. Execute harness adapter
+# 6. Execute harness adapter (close lock fd 200 so long-lived child processes never inherit flock)
 ADAPTER="$REPO_DIR/adapters/${WORKER_HARNESS}.sh"
 if [[ ! -x "$ADAPTER" ]]; then
   ADAPTER="$REPO_DIR/adapters/custom.sh"
@@ -187,7 +187,7 @@ fi
 
 export PROMPT_FILE CARD_ID RUN_ID CARD_ROLE CARD_PRIORITY CARD_TIER RUN_LOG BOARD_CLI
 set +e
-bash "$ADAPTER"
+bash "$ADAPTER" 200>&-
 ADAPTER_EXIT=$?
 set -e
 

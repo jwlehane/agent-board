@@ -167,6 +167,7 @@ Pass `--url` / `--token` (or set `AGENT_BOARD_URL` / `AGENT_BOARD_TOKEN`) for HT
 | `AGENT_BOARD_LOG_DIR` | `~/.local/state/agent-board/logs` | Directory for worker adapter run logs (respects `XDG_STATE_HOME`) |
 | `MIN_MEM_MB` / `HEARTBEAT_SEC` | `512` / `240` | Pre-claim `MemAvailable` floor (MiB) and lease heartbeat interval (seconds) |
 | `AGY_SKIP_PERMISSIONS` / `CLAUDE_SKIP_PERMISSIONS` | `0` | Opt-in (`1`) to pass `--dangerously-skip-permissions` in `agy.sh` / `claude.sh` |
+| `AGY_MODEL` / `AGY_EFFORT` | *(unset)* | Optional `--model` and `--effort` (`auto\|none\|low\|medium\|high\|...`) overrides for `agy.sh` |
 | `AIDER_MODEL` / `MUSE_CMD` / `CUSTOM_AGENT_CMD` | *(unset)* | Adapter-specific command or model overrides |
 
 ---

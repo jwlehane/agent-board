@@ -2,6 +2,13 @@
 
 All notable changes to `agent-board` are documented in this file.
 
+## v0.2.1 — 2026-12-12
+
+### Fixed
+- **Prevent `flock` deadlock across worker child processes (`scripts/agent-worker.sh`):** Close lock file descriptor `200>&-` when spawning the background lease-heartbeat loop and harness adapter so long-lived background subprocesses (e.g., MCP servers) cannot hold the worker lock after `agent-worker` exits.
+- **Opt-in `--effort` and model support (`adapters/agy.sh`):** Omit `--effort` unless `AGY_EFFORT` is configured (`auto` or explicit level) and support optional `AGY_MODEL`, avoiding `invalid model selection` errors when the active `agy` default model does not accept `--effort`.
+- **Hermetic CLI tests (`tests/test_migrations_and_updater.py`):** Isolate `AGENT_BOARD_CONFIG` and `XDG_CONFIG_HOME` in `test_cli_migrate_and_token_onboarding_output` so the test suite passes cleanly on hosts with an active `~/.config/agent-board/worker.json`.
+
 ## v0.2.0 — 2026-12-07
 
 ### Added

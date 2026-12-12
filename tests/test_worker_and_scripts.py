@@ -71,6 +71,8 @@ class TestWorkerAndScripts(unittest.TestCase):
 
                 env = os.environ.copy()
                 env["HOME"] = str(root / "home")
+                env["AGENT_BOARD_CONFIG"] = str(root / "nonexistent-worker.json")
+                env["XDG_CONFIG_HOME"] = str(root / "cfg")
                 env["XDG_RUNTIME_DIR"] = str(root)
                 env["AGENT_BOARD_URL"] = base
                 env["AGENT_BOARD_TOKEN"] = tok
@@ -182,11 +184,110 @@ class TestWorkerAndScripts(unittest.TestCase):
             self.assertFalse(resps[2]["result"]["isError"])
             self.assertIn("From stdio MCP", resps[2]["result"]["content"][0]["text"])
 
+    def test_worker_flock_released_when_child_lingers(self) -> None:
+        import signal
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = BoardStore(root / "board.db")
+            tokens_path = root / "tokens.json"
+            tok = issue_token(["general"], harness="custom", label="flock-worker", admin=False, path=tokens_path)["token"]
+            srv = AgentBoardServer(("127.0.0.1", 0), store, tokens_path, local_admin=False)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            pid_file = root / "lingering.pid"
+            child_pid = None
+            try:
+                store.create_task("Flock test", role="general", priority=2)
+                env = os.environ.copy()
+                env["HOME"] = str(root / "home")
+                env["AGENT_BOARD_CONFIG"] = str(root / "nonexistent-worker.json")
+                env["XDG_CONFIG_HOME"] = str(root / "cfg")
+                env["XDG_RUNTIME_DIR"] = str(root)
+                env["AGENT_BOARD_URL"] = f"http://127.0.0.1:{port}"
+                env["AGENT_BOARD_TOKEN"] = tok
+                env["WORKER_ID"] = "flock-worker"
+                env["WORKER_HARNESS"] = "custom"
+                env["WORKER_ROLES"] = "general"
+                env["MIN_MEM_MB"] = "1"
+                env["CUSTOM_AGENT_CMD"] = (
+                    f'sleep 10 </dev/null >/dev/null 2>&1 & echo $! > "{pid_file}"; '
+                    '"$BOARD_CLI" complete "$CARD_ID" --run-id "$RUN_ID" --evidence "ok"'
+                )
+
+                r = subprocess.run(["bash", str(REPO_DIR / "scripts/agent-worker.sh")], env=env, capture_output=True, text=True, check=False)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+
+                lock_file = root / "agent-board-worker-flock-worker.lock"
+                lock_probe = subprocess.run(
+                    ["bash", "-c", f'exec 200>"{lock_file}" && flock -n 200'],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(lock_probe.returncode, 0, "Lingering child inherited flock fd 200")
+            finally:
+                if child_pid is not None:
+                    try:
+                        os.kill(child_pid, signal.SIGTERM)
+                        time.sleep(0.05)
+                    except ProcessLookupError:
+                        pass
+                srv.shutdown()
+                srv.server_close()
+
+    def test_agy_adapter_effort_and_model_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            args_log = root / "agy_args.txt"
+            stub = fake_bin / "agy-headless"
+            stub.write_text(
+                f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "{args_log}"\n',
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            prompt_file = root / "prompt.txt"
+            prompt_file.write_text("hello", encoding="utf-8")
+            run_log = root / "run.log"
+
+            base_env = os.environ.copy()
+            base_env["PATH"] = f"{fake_bin}:/usr/bin:/bin"
+            base_env["PROMPT_FILE"] = str(prompt_file)
+            base_env["CARD_ID"] = "t_1"
+            base_env["CARD_PRIORITY"] = "4"
+            base_env["CARD_TIER"] = "notify"
+            base_env["RUN_LOG"] = str(run_log)
+            base_env.pop("AGY_EFFORT", None)
+            base_env.pop("AGY_MODEL", None)
+
+            r1 = subprocess.run(["bash", str(REPO_DIR / "adapters/agy.sh")], env=base_env, capture_output=True, text=True, check=False)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            argv1 = args_log.read_text(encoding="utf-8").splitlines()
+            self.assertNotIn("--effort", argv1)
+            self.assertNotIn("--model", argv1)
+
+            env2 = dict(base_env)
+            env2["AGY_EFFORT"] = "auto"
+            env2["AGY_MODEL"] = "gemini-test"
+            r2 = subprocess.run(["bash", str(REPO_DIR / "adapters/agy.sh")], env=env2, capture_output=True, text=True, check=False)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            argv2 = args_log.read_text(encoding="utf-8").splitlines()
+            self.assertIn("--model", argv2)
+            self.assertIn("gemini-test", argv2)
+            self.assertIn("--effort", argv2)
+            self.assertIn("high", argv2)
+
     def test_repo_hygiene_and_release_metadata(self) -> None:
-        self.assertEqual(__version__, "0.2.0")
+        self.assertEqual(__version__, "0.2.1")
         readme = (REPO_DIR / "README.md").read_text(encoding="utf-8")
         changelog = (REPO_DIR / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertIn("Created by **JLC**", readme)
+        self.assertIn("v0.2.1", changelog)
         self.assertIn("v0.2.0", changelog)
         self.assertIn("v0.1.0", changelog)
 

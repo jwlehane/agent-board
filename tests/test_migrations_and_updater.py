@@ -203,6 +203,8 @@ class TestMigrationsAndUpdater(unittest.TestCase):
             db_path = root / "board.db"
             tokens_path = root / "tokens.json"
             env = dict(os.environ)
+            env["AGENT_BOARD_CONFIG"] = str(root / "nonexistent-worker.json")
+            env["XDG_CONFIG_HOME"] = str(root / "cfg")
             env["AGENT_BOARD_TOKENS"] = str(tokens_path)
             env["AGENT_BOARD_NO_UPDATE_CHECK"] = "1"
             env.pop("AGENT_BOARD_URL", None)
