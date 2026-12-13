@@ -385,6 +385,7 @@
                 <th>Harness</th>
                 <th>Roles</th>
                 <th>Admin</th>
+                <th>Last Used</th>
                 <th>Action</th>
               </tr>
             </thead>
@@ -988,14 +989,29 @@ Authorization: Bearer abt_<your-scoped-token>`;
 
     function renderTokens(tokens) {
       const tbody = document.getElementById('tokens-tbody');
-      tbody.innerHTML = tokens.map((t) => `<tr>
+      const sorted = [...(tokens || [])].sort((a, b) => {
+        const aUsed = a.last_used_age_sec != null;
+        const bUsed = b.last_used_age_sec != null;
+        if (aUsed !== bUsed) return aUsed ? -1 : 1;
+        if (aUsed && bUsed && a.last_used_age_sec !== b.last_used_age_sec) {
+          return a.last_used_age_sec - b.last_used_age_sec;
+        }
+        return (b.created_at || 0) - (a.created_at || 0);
+      });
+      tbody.innerHTML = sorted.map((t) => {
+        const lastUsedHtml = t.last_used_age_sec != null
+          ? `${fmtDur(t.last_used_age_sec)} ago`
+          : '<span style="color:var(--muted)">Never</span>';
+        return `<tr>
         <td class="mono">${esc(t.prefix)}…</td>
         <td>${esc(t.label || '—')}</td>
         <td class="mono">${esc(t.harness)}</td>
         <td class="mono">${esc((t.roles || []).join(', '))}</td>
         <td>${t.admin ? '<span class="pill" data-tone="warn">admin</span>' : 'lane'}</td>
+        <td class="mono">${lastUsedHtml}</td>
         <td><button type="button" class="btn btn-sm btn-danger" data-revoke-prefix="${esc(t.prefix)}">Revoke</button></td>
-      </tr>`).join('') || `<tr><td colspan="6" style="color:var(--muted)">No tokens issued yet.</td></tr>`;
+      </tr>`;
+      }).join('') || `<tr><td colspan="7" style="color:var(--muted)">No tokens issued yet.</td></tr>`;
     }
 
     async function openTaskDetail(taskId) {

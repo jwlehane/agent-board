@@ -12,7 +12,15 @@ REPO_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_DIR))
 
 from board.store import BoardError, BoardStore  # noqa: E402
-from board.tokens import authorized_for_role, issue_token, list_tokens, resolve_token, revoke_token  # noqa: E402
+from board.tokens import (  # noqa: E402
+    authorized_for_role,
+    issue_token,
+    list_tokens,
+    load_registry,
+    resolve_token,
+    revoke_token,
+    touch_token_usage,
+)
 
 
 class TestStoreAndTokens(unittest.TestCase):
@@ -116,6 +124,42 @@ class TestStoreAndTokens(unittest.TestCase):
             self.assertEqual(listed[0]["status"], "review")
             self.assertEqual(listed[1]["status"], "blocked")
             self.assertEqual(listed[2]["status"], "ready")
+
+    def test_token_last_used_tracking_and_sorting(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tok_path = Path(tmp) / "tokens.json"
+            t_unused = issue_token(["general"], harness="cli", label="unused", path=tok_path)
+            t_older = issue_token(["backend"], harness="claude", label="older", path=tok_path)
+            t_recent = issue_token(["frontend"], harness="agy", label="recent", path=tok_path)
+
+            initial = list_tokens(tok_path)
+            self.assertEqual(len(initial), 3)
+            for rec in initial:
+                self.assertIsNone(rec["last_used_at"])
+                self.assertIsNone(rec["last_used_age_sec"])
+
+            older_pref = t_older["record"]["prefix"]
+            recent_pref = t_recent["record"]["prefix"]
+            unused_pref = t_unused["record"]["prefix"]
+
+            touch_token_usage(older_pref, tok_path, now=int(time.time()) - 120, min_interval_sec=0)
+            ident = resolve_token(t_recent["token"], tok_path)
+            self.assertIsNotNone(ident)
+
+            ordered = list_tokens(tok_path)
+            self.assertEqual([r["prefix"] for r in ordered], [recent_pref, older_pref, unused_pref])
+            self.assertIsNotNone(ordered[0]["last_used_at"])
+            self.assertGreaterEqual(ordered[0]["last_used_age_sec"], 0)
+            self.assertIsNotNone(ordered[1]["last_used_at"])
+            self.assertGreaterEqual(ordered[1]["last_used_age_sec"], 115)
+            self.assertIsNone(ordered[2]["last_used_at"])
+            self.assertIsNone(ordered[2]["last_used_age_sec"])
+
+            reg = load_registry(tok_path)
+            disk_by_pref = {r["prefix"]: r for r in reg["tokens"]}
+            self.assertIsNotNone(disk_by_pref[recent_pref]["last_used_at"])
+            self.assertIsNotNone(disk_by_pref[older_pref]["last_used_at"])
+            self.assertIsNone(disk_by_pref[unused_pref]["last_used_at"])
 
 
 if __name__ == "__main__":

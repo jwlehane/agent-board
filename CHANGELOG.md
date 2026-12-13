@@ -2,6 +2,17 @@
 
 All notable changes to `agent-board` are documented in this file.
 
+## v0.3.2 — 2026-12-12
+
+### Added
+- **Token Last-Used Tracking & UI Recency Sorting:**
+  - Added thread-safe `last_used_at` / `last_used_age_sec` tracking in `board/tokens.py` (immediate in-memory recency with 30s debounced persistence to `tokens.json`).
+  - Rolled up OAuth 2.1 `abo_*` access token activity to the originating `abt_*` token prefix in `board/mcp.py`.
+  - Added a **Last Used** column to the Web UI's **Issued Scoped Tokens** table (`board/web/index.html`) and sorted tokens by most recently used first (`Never` at the bottom).
+- **Documentation & Onboarding:**
+  - Added [docs/tokens-and-onboarding.md](docs/tokens-and-onboarding.md) covering token taxonomy, cross-device login methods, per-surface agent recipes, and UI/CLI onboarding roadmap.
+  - Rewrote [README.md](README.md) in plain, approachable language with generous whitespace for readability.
+
 ## v0.3.1 — 2026-12-12
 
 ### Added

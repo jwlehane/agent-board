@@ -283,10 +283,11 @@ class TestWorkerAndScripts(unittest.TestCase):
             self.assertIn("high", argv2)
 
     def test_repo_hygiene_and_release_metadata(self) -> None:
-        self.assertEqual(__version__, "0.3.1")
+        self.assertEqual(__version__, "0.3.2")
         readme = (REPO_DIR / "README.md").read_text(encoding="utf-8")
         changelog = (REPO_DIR / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertIn("Created by **JLC**", readme)
+        self.assertIn("v0.3.2", changelog)
         self.assertIn("v0.3.1", changelog)
         self.assertIn("v0.3.0", changelog)
         self.assertIn("v0.2.1", changelog)

@@ -20,9 +20,14 @@ import hmac
 import json
 import os
 import secrets
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+_REGISTRY_LOCK = threading.Lock()
+_LAST_USED_CACHE: Dict[tuple[str, str], int] = {}
+_LAST_USED_FLUSH_SEC = 30
 
 
 def default_tokens_path() -> Path:
@@ -31,6 +36,15 @@ def default_tokens_path() -> Path:
         return Path(env)
     xdg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
     return xdg / "agent-board/tokens.json"
+
+
+def _cache_key(path: Path | str | None, prefix: str) -> tuple[str, str]:
+    p = Path(path) if path else default_tokens_path()
+    try:
+        resolved = str(p.resolve())
+    except OSError:
+        resolved = str(p)
+    return (resolved, prefix)
 
 
 def _hash_token(token: str) -> str:
@@ -86,14 +100,51 @@ def issue_token(
         "admin": bool(admin),
         "label": label,
         "created_at": int(time.time()),
+        "last_used_at": None,
     }
-    reg = load_registry(path)
-    reg["tokens"].append(rec)
-    save_registry(reg, path)
+    with _REGISTRY_LOCK:
+        reg = load_registry(path)
+        reg["tokens"].append(rec)
+        save_registry(reg, path)
     return {"token": raw_token, "record": {k: v for k, v in rec.items() if k != "sha256"}}
 
 
-def resolve_token(token: Optional[str], path: Path | str | None = None) -> Optional[Dict[str, Any]]:
+def touch_token_usage(
+    prefix: str,
+    path: Path | str | None = None,
+    now: Optional[int] = None,
+    min_interval_sec: int = _LAST_USED_FLUSH_SEC,
+) -> None:
+    """Record token activity in memory immediately and flush to disk at most once per interval."""
+    pref = (prefix or "").strip()
+    if not pref:
+        return
+    ts = int(time.time()) if now is None else int(now)
+    key = _cache_key(path, pref)
+    with _REGISTRY_LOCK:
+        prev_cached = _LAST_USED_CACHE.get(key)
+        if prev_cached is None or ts > prev_cached:
+            _LAST_USED_CACHE[key] = ts
+        reg = load_registry(path)
+        for rec in reg["tokens"]:
+            if rec.get("prefix") == pref:
+                prev = rec.get("last_used_at")
+                should_flush = (
+                    prev is None
+                    or (min_interval_sec <= 0 and ts > int(prev))
+                    or (min_interval_sec > 0 and ts - int(prev) >= min_interval_sec)
+                )
+                if should_flush:
+                    rec["last_used_at"] = ts if prev is None else max(ts, int(prev))
+                    save_registry(reg, path)
+                break
+
+
+def resolve_token(
+    token: Optional[str],
+    path: Path | str | None = None,
+    record_usage: bool = True,
+) -> Optional[Dict[str, Any]]:
     """Resolve a bearer token to its identity dict, or None if invalid."""
     if not token:
         return None
@@ -107,8 +158,11 @@ def resolve_token(token: Optional[str], path: Path | str | None = None) -> Optio
     for rec in reg["tokens"]:
         stored = rec.get("sha256", "")
         if stored and hmac.compare_digest(stored, digest):
+            pref = rec.get("prefix", "")
+            if record_usage and pref:
+                touch_token_usage(pref, path)
             return {
-                "prefix": rec.get("prefix", ""),
+                "prefix": pref,
                 "roles": list(rec.get("roles") or []),
                 "role": (rec.get("roles") or ["general"])[0],
                 "harness": rec.get("harness", "generic"),
@@ -119,10 +173,32 @@ def resolve_token(token: Optional[str], path: Path | str | None = None) -> Optio
 
 
 def list_tokens(path: Path | str | None = None) -> List[Dict[str, Any]]:
-    reg = load_registry(path)
-    out = []
-    for rec in sorted(reg["tokens"], key=lambda r: r.get("created_at", 0)):
-        out.append({k: v for k, v in rec.items() if k != "sha256"})
+    now = int(time.time())
+    with _REGISTRY_LOCK:
+        reg = load_registry(path)
+        out: List[Dict[str, Any]] = []
+        for rec in reg["tokens"]:
+            item = {k: v for k, v in rec.items() if k != "sha256"}
+            disk_lu = item.get("last_used_at")
+            cached_lu = _LAST_USED_CACHE.get(_cache_key(path, str(item.get("prefix", ""))))
+            if disk_lu is not None and cached_lu is not None:
+                last_used: Optional[int] = max(int(disk_lu), int(cached_lu))
+            elif disk_lu is not None:
+                last_used = int(disk_lu)
+            elif cached_lu is not None:
+                last_used = int(cached_lu)
+            else:
+                last_used = None
+            item["last_used_at"] = last_used
+            item["last_used_age_sec"] = max(0, now - last_used) if last_used is not None else None
+            out.append(item)
+    out.sort(
+        key=lambda r: (
+            0 if r.get("last_used_at") is not None else 1,
+            -(int(r["last_used_at"]) if r.get("last_used_at") is not None else 0),
+            -int(r.get("created_at") or 0),
+        )
+    )
     return out
 
 
@@ -130,12 +206,23 @@ def revoke_token(prefix: str, path: Path | str | None = None) -> int:
     if not prefix or len(prefix.strip()) < 6:
         return 0
     pref = prefix.strip()
-    reg = load_registry(path)
-    before = len(reg["tokens"])
-    reg["tokens"] = [r for r in reg["tokens"] if not str(r.get("prefix", "")).startswith(pref)]
-    removed = before - len(reg["tokens"])
-    if removed:
-        save_registry(reg, path)
+    with _REGISTRY_LOCK:
+        reg = load_registry(path)
+        before = len(reg["tokens"])
+        kept = []
+        removed_prefixes = []
+        for r in reg["tokens"]:
+            rp = str(r.get("prefix", ""))
+            if rp.startswith(pref):
+                removed_prefixes.append(rp)
+            else:
+                kept.append(r)
+        removed = before - len(kept)
+        if removed:
+            reg["tokens"] = kept
+            save_registry(reg, path)
+            for rp in removed_prefixes:
+                _LAST_USED_CACHE.pop(_cache_key(path, rp), None)
     return removed
 
 
@@ -182,9 +269,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
     if args.cmd == "list":
         for rec in list_tokens(args.path):
+            lu = f"{rec['last_used_age_sec']}s_ago" if rec.get("last_used_age_sec") is not None else "never"
             print(
                 f"{rec['prefix']}… roles={','.join(rec['roles'])} harness={rec['harness']} "
-                f"admin={rec['admin']} label={rec.get('label', '')}"
+                f"admin={rec['admin']} last_used={lu} label={rec.get('label', '')}"
             )
         return 0
     if args.cmd == "revoke":

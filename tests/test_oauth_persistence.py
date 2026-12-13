@@ -104,6 +104,7 @@ class TestOAuthPersistence(unittest.TestCase):
             lane_issued = issue_token(["backend"], harness="claude-duet", label="duet", admin=False, path=tokens_path)
             lane_tok = lane_issued["token"]
             lane_prefix = lane_issued["record"]["prefix"]
+            unused_prefix = issue_token(["general"], harness="cli", label="unused", admin=False, path=tokens_path)["record"]["prefix"]
 
             store1 = BoardStore(db_path)
             srv1 = AgentBoardServer(("127.0.0.1", 0), store1, tokens_path, local_admin=False)
@@ -220,6 +221,17 @@ class TestOAuthPersistence(unittest.TestCase):
 
                 st_mcp2, _ = _http(f"{base2}/mcp", "POST", {"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {}}, token=access2)
                 self.assertEqual(st_mcp2, 200)
+
+                # Parent abt_* token reflects OAuth abo_* usage and sorts ahead of unused tokens
+                st_toks, toks_res = _http(f"{base2}/api/tokens", token=admin_tok)
+                self.assertEqual(st_toks, 200)
+                tok_list = toks_res["tokens"]
+                by_pref = {t["prefix"]: t for t in tok_list}
+                self.assertIsNotNone(by_pref[lane_prefix]["last_used_at"])
+                self.assertIsNotNone(by_pref[lane_prefix]["last_used_age_sec"])
+                self.assertIsNone(by_pref[unused_prefix]["last_used_at"])
+                prefixes = [t["prefix"] for t in tok_list]
+                self.assertLess(prefixes.index(lane_prefix), prefixes.index(unused_prefix))
 
                 # 4. Revoking parent abt_* token immediately invalidates both access2 and refresh2
                 st_rev, _ = _http(f"{base2}/api/tokens/{lane_prefix}", "DELETE", token=admin_tok)
