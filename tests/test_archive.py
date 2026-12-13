@@ -90,8 +90,8 @@ class TestArchiveLifecycle(unittest.TestCase):
             old_done = store.create_task("Old done task", role="backend")
             recent_done = store.create_task("Recent done task", role="backend")
             ready_task = store.create_task("Active ready task", role="backend")
-            store.complete_task(old_done["id"], "dev", is_admin=True)
-            store.complete_task(recent_done["id"], "dev", is_admin=True)
+            store.complete_task(old_done["id"], "dev")
+            store.complete_task(recent_done["id"], "dev")
 
             # Backdate old_done to 9 days ago, recent_done to 4 days ago
             conn = sqlite3.connect(str(db_path))
@@ -196,7 +196,7 @@ class TestArchiveLifecycle(unittest.TestCase):
 
                 t1 = store.create_task("Old via API", role="backend")
                 t2 = store.create_task("Manual via MCP", role="backend")
-                store.complete_task(t1["id"], "dev", is_admin=True)
+                store.complete_task(t1["id"], "dev")
                 conn = sqlite3.connect(str(db_path))
                 conn.execute("UPDATE tasks SET completed_at=? WHERE id=?", (int(time.time()) - 12 * 86400, t1["id"]))
                 conn.commit()

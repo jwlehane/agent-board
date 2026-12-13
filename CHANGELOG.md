@@ -2,6 +2,34 @@
 
 All notable changes to `agent-board` are documented in this file.
 
+## v0.4.0 — 2026-12-13
+
+### Security
+- **Only a human can approve.** Tokens gain a `human` capability, separate from `admin`. Approving a `gate` or `review` card now needs a human token (`agent-board token issue --human`); admin alone gets `403` with `needs_human: true`.
+- **No admin bypass of gate cards.** Admins can no longer claim or complete an unapproved `gate` card, and no one can archive one and restore it to `done` without approval.
+- **Agents cannot promote themselves.** MCP and OAuth identities are always non-human, even when authorized with a human token. Only a human caller can mint a human token or change the flag. Minting one locally needs an interactive terminal and the typed word `human`.
+- **Loopback is not human.** The `--local-admin` identity stays on by default but cannot approve. The new opt-in `--local-human` (`AGENT_BOARD_LOCAL_HUMAN=1`) is for machines with no agents on them.
+- **Bad tokens get 401.** On loopback, a request that sends a wrong or revoked token is refused instead of falling back to local admin.
+- **Local `agent-board approve`** needs a human token (`--token`, or typed at a hidden prompt) instead of working with no credentials.
+- `SECURITY.md` gains a threat model: an agent running as the same OS user can still edit the database file, so run the board as its own user for a hard boundary.
+
+### Added
+- **Cards for an agent type or one worker** (migration `v7`: `tasks.assigned_harness`, `tasks.assigned_worker`). Any available worker of the type may claim a type card; only the named worker may claim a pinned card. Matching is case-insensitive and sits on top of the lane filter. At equal priority, pinned cards beat type cards and type cards beat open cards.
+  - CLI: `add --agent-type/--worker`, `assign TASK --agent-type/--worker/--anyone`. REST: `assigned_harness`/`assigned_worker` on `POST /api/tasks`, `POST /api/tasks/<id>/assign`. MCP: `board_create` takes `agent_type`/`assigned_worker`; new `board_assign`.
+  - Creating or reassigning a card returns `warnings` when no worker of the type is online, the worker is offline or unregistered, or no online worker covers the lane. Unknown types are `400`; a worker of a different type is `409`.
+- **Defined lanes and agent types from every surface.** CLI `lane {list,add,update,remove}` and `agent-type {list,add,update,remove}`; MCP `board_lanes`, `board_define_lane` and `board_define_agent_type` (admin only). `AGENT_BOARD_STRICT_LANES=1` refuses cards in undefined lanes (default: warn). An agent type with open cards waiting cannot be removed.
+- **Availability at a glance.** Lanes report `ready_cards`, `online_workers` and `uncovered`; agent types report `online_workers`, `idle_workers` and `waiting_cards`.
+- **Web UI:** agent-type and worker pickers on new cards, an assignment chip on each card, reassign in the card detail, availability columns and warnings in the Lanes and Agent Types tables, a human pill on tokens, a **Human approver** checkbox in token edit (humans only), **+ Human Approver Token** for humans, and an **Approve** dialog that asks for a human approver token when the signed-in token is not human. **Restore to Done** is hidden for unapproved gate cards.
+- `install.sh` keeps the saved admin token non-human and offers, on a terminal, to mint your human approver token, shown once and never saved.
+
+### Changed
+- `BoardStore.claim_next()` drops `allow_gate`; `BoardStore.complete_task()` drops `is_admin`. Gate rules no longer depend on who is calling.
+- `POST /api/tasks` returns `{"task": ..., "warnings": [...]}`.
+- The demo seed defines its lanes and adds a card for the `claude` agent type.
+
+### Fixed
+- `install.sh` and `worker-install.sh` no longer fail under `set -u` when `$USER` is unset (`loginctl enable-linger`).
+
 ## v0.3.3 — 2026-12-12
 
 ### Added

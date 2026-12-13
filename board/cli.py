@@ -16,6 +16,7 @@ Provenance:
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import os
 import platform
@@ -33,7 +34,16 @@ from urllib.request import Request, urlopen
 from board import __version__
 from board.migrations import run_migrations
 from board.store import SCHEMA_PATH, BoardError, BoardStore, default_archive_days, default_db_path
-from board.tokens import default_tokens_path, issue_token, list_tokens, revoke_token, update_token
+from board.tokens import (
+    confirm_human_issuance,
+    default_tokens_path,
+    is_human,
+    issue_token,
+    list_tokens,
+    resolve_token,
+    revoke_token,
+    update_token,
+)
 from board.updater import check_for_update
 
 
@@ -146,6 +156,71 @@ def _print_archive(out: Dict[str, Any], as_json: bool) -> None:
         print(f"  - [{t['id']}] ({t['role']}) {t['title']}")
 
 
+def _assignment_label(item: Dict[str, Any]) -> str:
+    if item.get("assigned_worker"):
+        return f"  for=worker:{item['assigned_worker']}"
+    if item.get("assigned_harness"):
+        return f"  for=any:{item['assigned_harness']}"
+    return ""
+
+
+def _print_warnings(data: Any) -> None:
+    warnings = data.get("warnings") if isinstance(data, dict) else None
+    for w in warnings or []:
+        print(f"Warning: {w}", file=sys.stderr)
+
+
+def _local_human_approver(token: str) -> Dict[str, Any]:
+    """Resolve a human approver for local (direct SQLite) approvals.
+
+    Local mode skips the HTTP server, so this is where the human check happens.
+    Raw tokens are never stored on disk (only hashes), so an agent sharing this
+    machine cannot read one; it has to be typed or passed by the person.
+    """
+    tok_path = default_tokens_path()
+    ident = resolve_token(token, tok_path) if token else None
+    if ident is None and sys.stdin.isatty():
+        typed = getpass.getpass("Human approver token (abt_...): ").strip()
+        ident = resolve_token(typed, tok_path) if typed else None
+    if not is_human(ident):
+        raise BoardError(
+            "Approving needs a human approver token. Pass it with --token (or type it when prompted). "
+            "Mint one from a terminal with: agent-board token issue --human",
+            403,
+        )
+    return ident  # type: ignore[return-value]
+
+
+def _print_lanes(data: Dict[str, Any], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(data, indent=2))
+        return
+    lanes = data.get("lanes") or []
+    print("Lanes:")
+    if not lanes:
+        print("  (none defined)")
+    for ln in lanes:
+        aliases = f"  aliases={','.join(ln['aliases'])}" if ln.get("aliases") else ""
+        flag = "  NO WORKER ONLINE" if ln.get("uncovered") else ""
+        print(
+            f"  {ln['name']:<16} ready={ln.get('ready_cards', 0):<3} workers={ln.get('online_workers', 0):<3}"
+            f" tier={ln.get('default_tier', 'notify')}{aliases}{flag}"
+        )
+
+
+def _print_agent_types(data: Dict[str, Any], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(data, indent=2))
+        return
+    types = data.get("harnesses") or []
+    print("Agent types:")
+    for h in types:
+        print(
+            f"  {h['id']:<16} kind={h.get('agent_type', 'cli'):<5} online={h.get('online_workers', 0):<3}"
+            f" idle={h.get('idle_workers', 0):<3} waiting={h.get('waiting_cards', 0):<3} {h.get('name', '')}"
+        )
+
+
 def _print_out(data: Any, as_json: bool) -> None:
     if as_json:
         print(json.dumps(data, indent=2))
@@ -158,7 +233,7 @@ def _print_out(data: Any, as_json: bool) -> None:
             if "title" in item:
                 print(
                     f"{item['id']}  [{item['status']:<7}]  p{item.get('priority', 1)}  "
-                    f"role={item.get('role', '')}  tier={item.get('tier', '')}  {item['title']}"
+                    f"role={item.get('role', '')}  tier={item.get('tier', '')}{_assignment_label(item)}  {item['title']}"
                 )
             elif "hostname" in item:
                 print(
@@ -194,6 +269,30 @@ def _print_issued_token(token: str, board_url: str, roles: str, harness: str, la
     print(" ".join(cmd_parts))
 
 
+def _lane_payload(args: argparse.Namespace) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for attr in ("display_name", "description", "color", "default_tier"):
+        val = getattr(args, attr, None)
+        if val is not None:
+            out[attr] = val
+    if getattr(args, "aliases", None) is not None:
+        out["aliases"] = [a.strip() for a in args.aliases.split(",") if a.strip()]
+    return out
+
+
+def _agent_type_payload(args: argparse.Namespace) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    if getattr(args, "name", None) is not None:
+        out["name"] = args.name
+    if getattr(args, "kind", None) is not None:
+        out["agent_type"] = args.kind
+    for attr in ("adapter", "default_cmd", "description"):
+        val = getattr(args, attr, None)
+        if val is not None:
+            out[attr] = val
+    return out
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     cfg = load_worker_config()
     p = argparse.ArgumentParser(prog="agent-board", description="Vendor-agnostic multi-agent Kanban CLI")
@@ -217,6 +316,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_add.add_argument("--priority", type=int, default=1)
     sp_add.add_argument("--repo", default="")
     sp_add.add_argument("--acceptance", default="")
+    sp_add.add_argument(
+        "--agent-type",
+        default="",
+        help="Agent type (harness id, e.g. claude, agy, codex): any available worker of this type may claim it",
+    )
+    sp_add.add_argument("--worker", default="", help="Specific worker id: only this worker may claim it")
+
+    sp_asg = sub.add_parser("assign", help="Retarget a ready/blocked card to an agent type, a worker, or anyone")
+    sp_asg.add_argument("task_id")
+    sp_asg.add_argument("--agent-type", default="", help="Agent type (harness id)")
+    sp_asg.add_argument("--worker", default="", help="Specific worker id")
+    sp_asg.add_argument("--anyone", action="store_true", help="Clear the assignment (any agent in the lane)")
 
     sp_show = sub.add_parser("show", help="Show task details")
     sp_show.add_argument("task_id")
@@ -260,7 +371,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_unblk.add_argument("task_id")
     sp_unblk.add_argument("--note", default="")
 
-    sp_app = sub.add_parser("approve", help="Approve gate-tier or review task (admin)")
+    sp_app = sub.add_parser("approve", help="Approve a gate-tier or review task (needs a human approver token)")
     sp_app.add_argument("task_id")
     sp_app.add_argument("--note", default="")
 
@@ -299,6 +410,34 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_whb.add_argument("--mem-avail-mb", type=int, default=None)
     sp_whb.add_argument("--meta-json", default="", help="Optional JSON object of host guardrail telemetry")
 
+    sp_lane = sub.add_parser("lane", help="List or define lanes (lane add/update/remove need admin)")
+    lane_sub = sp_lane.add_subparsers(dest="lane_cmd", required=True)
+    lane_sub.add_parser("list")
+    for lane_verb in ("add", "update"):
+        lp = lane_sub.add_parser(lane_verb)
+        lp.add_argument("name")
+        lp.add_argument("--display-name", default=None)
+        lp.add_argument("--description", default=None)
+        lp.add_argument("--aliases", default=None, help="Comma-separated aliases")
+        lp.add_argument("--color", default=None, help="Hex colour, e.g. #38bdf8")
+        lp.add_argument("--default-tier", default=None, choices=["silent", "notify", "gate"])
+    l_rm = lane_sub.add_parser("remove")
+    l_rm.add_argument("name")
+
+    sp_at = sub.add_parser("agent-type", help="List or define agent types (harnesses); add/update/remove need admin")
+    at_sub = sp_at.add_subparsers(dest="at_cmd", required=True)
+    at_sub.add_parser("list")
+    for at_verb in ("add", "update"):
+        ap = at_sub.add_parser(at_verb)
+        ap.add_argument("id")
+        ap.add_argument("--name", default=None)
+        ap.add_argument("--kind", default=None, choices=["cli", "gui", "cloud"], help="How it runs (default cli)")
+        ap.add_argument("--adapter", default=None)
+        ap.add_argument("--cmd", dest="default_cmd", default=None, help="Default command for pull-workers")
+        ap.add_argument("--description", default=None)
+    at_rm = at_sub.add_parser("remove")
+    at_rm.add_argument("id")
+
     sp_tok = sub.add_parser("token", help="Manage scoped tokens (local or admin HTTP)")
     tok_sub = sp_tok.add_subparsers(dest="tok_cmd", required=True)
     t_iss = tok_sub.add_parser("issue")
@@ -306,6 +445,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     t_iss.add_argument("--harness", default="generic")
     t_iss.add_argument("--label", default="")
     t_iss.add_argument("--admin", action="store_true")
+    t_iss.add_argument(
+        "--human",
+        action="store_true",
+        help="Human approver token for a person (approves gate cards). Never give one to an agent.",
+    )
     tok_sub.add_parser("list")
     t_upd = tok_sub.add_parser("update")
     t_upd.add_argument("prefix")
@@ -315,6 +459,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     t_adm = t_upd.add_mutually_exclusive_group()
     t_adm.add_argument("--admin", dest="admin", action="store_true", default=None)
     t_adm.add_argument("--no-admin", dest="admin", action="store_false")
+    t_hum = t_upd.add_mutually_exclusive_group()
+    t_hum.add_argument("--human", dest="human", action="store_true", default=None)
+    t_hum.add_argument("--no-human", dest="human", action="store_false")
     t_rev = tok_sub.add_parser("revoke")
     t_rev.add_argument("prefix")
 
@@ -442,9 +589,50 @@ def main(argv: Optional[List[str]] = None) -> int:
                         "priority": args.priority,
                         "repo": args.repo,
                         "acceptance": args.acceptance,
+                        "assigned_harness": args.agent_type,
+                        "assigned_worker": args.worker,
                     },
                 )
+                _print_warnings(res)
                 _print_out(res.get("task"), args.as_json)
+            elif args.cmd == "assign":
+                res = client._req(
+                    "POST",
+                    f"/api/tasks/{quote(args.task_id, safe='')}/assign",
+                    {
+                        "assigned_harness": "" if args.anyone else args.agent_type,
+                        "assigned_worker": "" if args.anyone else args.worker,
+                    },
+                )
+                _print_warnings(res)
+                _print_out(res.get("task", res), args.as_json)
+            elif args.cmd == "lane":
+                if args.lane_cmd == "list":
+                    _print_lanes(client._req("GET", "/api/lanes"), args.as_json)
+                elif args.lane_cmd == "remove":
+                    _print_out(client._req("DELETE", f"/api/lanes/{quote(args.name, safe='')}"), args.as_json)
+                else:
+                    payload_lane = _lane_payload(args)
+                    if args.lane_cmd == "add":
+                        payload_lane["name"] = args.name
+                        res = client._req("POST", "/api/lanes", payload_lane)
+                    else:
+                        res = client._req("PATCH", f"/api/lanes/{quote(args.name, safe='')}", payload_lane)
+                    _print_out(res.get("lane", res), args.as_json)
+            elif args.cmd == "agent-type":
+                if args.at_cmd == "list":
+                    _print_agent_types(client._req("GET", "/api/harnesses"), args.as_json)
+                elif args.at_cmd == "remove":
+                    _print_out(client._req("DELETE", f"/api/harnesses/{quote(args.id, safe='')}"), args.as_json)
+                else:
+                    payload_at = _agent_type_payload(args)
+                    if args.at_cmd == "add":
+                        payload_at["id"] = args.id
+                        payload_at.setdefault("name", args.id)
+                        res = client._req("POST", "/api/harnesses", payload_at)
+                    else:
+                        res = client._req("PATCH", f"/api/harnesses/{quote(args.id, safe='')}", payload_at)
+                    _print_out(res.get("harness", res), args.as_json)
             elif args.cmd == "show":
                 _print_out(client._req("GET", f"/api/tasks/{quote(args.task_id, safe='')}"), args.as_json)
             elif args.cmd == "next":
@@ -541,7 +729,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                     res = client._req(
                         "POST",
                         "/api/tokens",
-                        {"roles": args.roles, "harness": args.harness, "label": args.label, "admin": args.admin},
+                        {
+                            "roles": args.roles,
+                            "harness": args.harness,
+                            "label": args.label,
+                            "admin": args.admin,
+                            "human": args.human,
+                        },
                     )
                     if args.as_json:
                         print(json.dumps(res, indent=2))
@@ -560,6 +754,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                         payload["label"] = args.label
                     if args.admin is not None:
                         payload["admin"] = args.admin
+                    if args.human is not None:
+                        payload["human"] = args.human
                     res = client._req("PATCH", f"/api/tokens/{quote(args.prefix, safe='')}", payload)
                     _print_out(res.get("token", res), args.as_json)
                 elif args.tok_cmd == "revoke":
@@ -572,15 +768,60 @@ def main(argv: Optional[List[str]] = None) -> int:
                     args.as_json,
                 )
             elif args.cmd == "add":
-                _print_out(
-                    store.create_task(args.title, args.body, args.role, args.tier, args.priority, args.repo, args.acceptance),
-                    args.as_json,
+                created = store.create_task(
+                    args.title,
+                    args.body,
+                    args.role,
+                    args.tier,
+                    args.priority,
+                    args.repo,
+                    args.acceptance,
+                    assigned_harness=args.agent_type,
+                    assigned_worker=args.worker,
                 )
+                _print_warnings(created)
+                _print_out(created, args.as_json)
+            elif args.cmd == "assign":
+                res = store.assign_task(
+                    args.task_id,
+                    "local-cli",
+                    assigned_harness="" if args.anyone else args.agent_type,
+                    assigned_worker="" if args.anyone else args.worker,
+                )
+                _print_warnings(res)
+                _print_out(res.get("task", res), args.as_json)
+            elif args.cmd == "lane":
+                if args.lane_cmd == "list":
+                    _print_lanes({"lanes": store.list_lanes()}, args.as_json)
+                elif args.lane_cmd == "remove":
+                    _print_out(store.delete_lane(args.name), args.as_json)
+                elif args.lane_cmd == "add":
+                    fields = _lane_payload(args)
+                    _print_out(store.create_lane(args.name, **fields), args.as_json)
+                else:
+                    _print_out(store.update_lane(args.name, **_lane_payload(args)), args.as_json)
+            elif args.cmd == "agent-type":
+                if args.at_cmd == "list":
+                    _print_agent_types({"harnesses": store.list_harnesses()}, args.as_json)
+                elif args.at_cmd == "remove":
+                    _print_out(store.delete_harness(args.id), args.as_json)
+                elif args.at_cmd == "add":
+                    fields_at = _agent_type_payload(args)
+                    _print_out(
+                        store.create_harness(
+                            args.id,
+                            fields_at.pop("name", "") or args.id,
+                            **fields_at,
+                        ),
+                        args.as_json,
+                    )
+                else:
+                    _print_out(store.update_harness(args.id, **_agent_type_payload(args)), args.as_json)
             elif args.cmd == "show":
                 _print_out(store.get_task_detail(args.task_id), args.as_json)
             elif args.cmd == "next":
                 roles = [r.strip() for r in args.roles.split(",") if r.strip()] if args.roles else ([args.role] if args.role else ["*"])
-                _print_out(store.claim_next(roles, args.harness, args.worker_id, allow_gate=True) or {}, args.as_json)
+                _print_out(store.claim_next(roles, args.harness, args.worker_id) or {}, args.as_json)
             elif args.cmd == "heartbeat":
                 _print_out(store.heartbeat_task(args.task_id, run_id=args.run_id), args.as_json)
             elif args.cmd == "comment":
@@ -602,13 +843,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                     args.as_json,
                 )
             elif args.cmd == "complete":
-                _print_out(store.complete_task(args.task_id, "local-cli", args.evidence, args.run_id, is_admin=True), args.as_json)
+                _print_out(store.complete_task(args.task_id, "local-cli", args.evidence, args.run_id), args.as_json)
             elif args.cmd == "block":
                 _print_out(store.block_task(args.task_id, "local-cli", args.kind, args.reason, args.run_id), args.as_json)
             elif args.cmd == "unblock":
                 _print_out(store.unblock_or_requeue(args.task_id, "local-cli", args.note), args.as_json)
             elif args.cmd == "approve":
-                _print_out(store.approve_task(args.task_id, "local-cli", note=args.note), args.as_json)
+                approver = _local_human_approver(args.token)
+                _print_out(
+                    store.approve_task(args.task_id, approver.get("label") or "local-human", note=args.note),
+                    args.as_json,
+                )
             elif args.cmd == "workers":
                 _print_out(store.list_workers(), args.as_json)
             elif args.cmd == "standup":
@@ -651,7 +896,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 )
             elif args.cmd == "token":
                 if args.tok_cmd == "issue":
-                    res = issue_token(args.roles, args.harness, args.label, args.admin)
+                    if args.human and not confirm_human_issuance():
+                        raise BoardError("Human approver token not minted.", 403)
+                    res = issue_token(args.roles, args.harness, args.label, args.admin, human=args.human)
                     if args.as_json:
                         print(json.dumps(res, indent=2))
                     else:
@@ -666,6 +913,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                             admin=args.admin,
                             label=args.label,
                             harness=args.harness,
+                            human=args.human,
                         )
                     except ValueError as exc:
                         raise BoardError(str(exc), 400) from exc

@@ -58,7 +58,7 @@ class TestStandupSweepAndWebhooks(unittest.TestCase):
 
     def test_standup_endpoint_and_role_scoping(self) -> None:
         t1 = self.srv.store.create_task("Backend finished", role="backend")
-        self.srv.store.complete_task(t1["id"], author="be-worker", is_admin=True)
+        self.srv.store.complete_task(t1["id"], author="be-worker")
         t2 = self.srv.store.create_task("Ops blocked", role="ops")
         self.srv.store.block_task(t2["id"], author="ops-worker", kind="needs_input", reason="need key")
 
@@ -141,7 +141,7 @@ class TestStandupSweepAndWebhooks(unittest.TestCase):
             os.environ["AGENT_BOARD_WEBHOOK_URL"] = f"http://127.0.0.1:{hook_port}/hook"
             os.environ["AGENT_BOARD_WEBHOOK_SECRET"] = "topsecret-hmac-key"
             t = self.srv.store.create_task("Webhook test card", role="general")
-            self.srv.store.complete_task(t["id"], author="tester", is_admin=True)
+            self.srv.store.complete_task(t["id"], author="tester")
             self.assertTrue(evt_done.wait(timeout=3.0), "Webhook was not received within 3s")
         finally:
             if prev_url is None:

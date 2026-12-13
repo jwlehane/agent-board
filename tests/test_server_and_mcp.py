@@ -190,7 +190,7 @@ class TestServerAndMCP(unittest.TestCase):
         # Admin seeds sample board + workers
         st_seed, raw_seed = self._req("POST", "/api/demo/seed", {}, token=self.admin_tok)
         self.assertEqual(st_seed, 201)
-        self.assertEqual(json.loads(raw_seed)["seeded_tasks"], 4)
+        self.assertEqual(json.loads(raw_seed)["seeded_tasks"], 5)
 
         # Admin deletes one seeded worker
         st_del, raw_del = self._req("DELETE", "/api/workers/devbox-agy", token=self.admin_tok)

@@ -11,6 +11,11 @@ Serves:
   - `/.well-known/*`    OAuth 2.1 discovery metadata for remote MCP clients
   - `/oauth/*`          OAuth 2.1 Dynamic Client Registration, consent, and token exchange
 
+Approval is a human act. ``POST /api/tasks/<id>/approve`` needs a token carrying
+the ``human`` capability (or, with ``--local-human``, a direct loopback request).
+Admin alone is not enough, MCP and OAuth identities are never human, and only a
+human may mint or edit a human token.
+
 Provenance:
 - Assistant Involvement: Created with Google Antigravity Assistant
 - Timestamp: 2026-12-05T18:50:00Z
@@ -42,7 +47,15 @@ from board.mcp import (
     resolve_mcp_identity,
 )
 from board.store import BoardError, BoardStore, default_archive_days, default_db_path
-from board.tokens import authorized_for_role, default_tokens_path, issue_token, list_tokens, revoke_token, update_token
+from board.tokens import (
+    authorized_for_role,
+    default_tokens_path,
+    is_human,
+    issue_token,
+    list_tokens,
+    revoke_token,
+    update_token,
+)
 from board.updater import check_for_update
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
@@ -88,12 +101,16 @@ class AgentBoardServer(ThreadingHTTPServer):
         tokens_path: Path,
         public_url: str = "",
         local_admin: bool = False,
+        local_human: bool = False,
     ):
         super().__init__(server_address, BoardHTTPHandler)
         self.store = store
         self.tokens_path = tokens_path
         self.public_url = public_url.rstrip("/")
         self.local_admin = local_admin
+        # Treat direct loopback requests as a human approver. Off by default: any
+        # process on this machine (including a local agent) could then approve.
+        self.local_human = local_human
         self.started_at = int(time.time())
 
 
@@ -162,10 +179,21 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
         ident = resolve_mcp_identity(self.headers.get("Authorization"), self.server.tokens_path, store=self.server.store)
         if ident:
             return ident
-        if allow_local_ui and self.server.local_admin and self._is_loopback():
+        # A credential that was presented and failed never falls back to the
+        # loopback identity: a stale or wrong token gets a clear 401.
+        presented = bool((self.headers.get("Authorization") or "").strip())
+        if allow_local_ui and not presented and self.server.local_admin and self._is_loopback():
             # Only trust loopback local_admin when not forwarded through a reverse proxy
             if not self.headers.get("X-Forwarded-For") and not self.headers.get("CF-Connecting-IP"):
-                return {"prefix": "local-admin", "roles": ["*"], "role": "admin", "harness": "web-ui", "admin": True, "label": "local-admin"}
+                return {
+                    "prefix": "local-admin",
+                    "roles": ["*"],
+                    "role": "admin",
+                    "harness": "web-ui",
+                    "admin": True,
+                    "human": bool(self.server.local_human),
+                    "label": "local-admin",
+                }
         self._send_json(
             HTTPStatus.UNAUTHORIZED,
             {"error": "Unauthorized. Provide Authorization: Bearer abt_..."},
@@ -176,6 +204,21 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
     def _require_admin(self, ident: Dict[str, Any]) -> bool:
         if not ident.get("admin"):
             self._send_json(HTTPStatus.FORBIDDEN, {"error": "Admin token required."})
+            return False
+        return True
+
+    def _require_human(self, ident: Dict[str, Any], action: str) -> bool:
+        if not is_human(ident):
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "error": (
+                        f"{action} requires a human approver token. Admin tokens, MCP and OAuth connections "
+                        "cannot approve. Mint one from a terminal with: agent-board token issue --human"
+                    ),
+                    "needs_human": True,
+                },
+            )
             return False
         return True
 
@@ -379,8 +422,10 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     repo=str(body.get("repo") or ""),
                     acceptance=str(body.get("acceptance") or ""),
                     created_by=str(body.get("created_by") or author),
+                    assigned_harness=str(body.get("assigned_harness") or ""),
+                    assigned_worker=str(body.get("assigned_worker") or ""),
                 )
-                self._send_json(HTTPStatus.CREATED, {"task": task})
+                self._send_json(HTTPStatus.CREATED, {"task": task, "warnings": task.get("warnings", [])})
                 return
 
             if path == "/api/tasks/next":
@@ -402,7 +447,6 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     harness=harness,
                     worker_id=str(body.get("worker_id") or author),
                     lease_sec=lease_sec,
-                    allow_gate=is_admin,
                 )
                 self._send_json(HTTPStatus.OK, {"task": card})
                 return
@@ -440,7 +484,13 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                             author=author,
                             evidence=str(body.get("evidence") or ""),
                             run_id=run_id,
-                            is_admin=is_admin,
+                        )
+                    elif verb == "assign":
+                        res = self.server.store.assign_task(
+                            task_id,
+                            author=author,
+                            assigned_harness=str(body.get("assigned_harness") or ""),
+                            assigned_worker=str(body.get("assigned_worker") or ""),
                         )
                     elif verb == "block":
                         res = self.server.store.block_task(
@@ -453,7 +503,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     elif verb == "unblock":
                         res = self.server.store.unblock_or_requeue(task_id, author=author, note=str(body.get("note") or ""))
                     elif verb == "approve":
-                        if not self._require_admin(ident):
+                        if not self._require_human(ident, "Approving a card"):
                             return
                         complete_if_review = _parse_bool(body["complete_if_review"], "complete_if_review") if "complete_if_review" in body else True
                         res = self.server.store.approve_task(
@@ -561,6 +611,13 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
             if path == "/api/demo/seed":
                 if not self._require_admin(ident):
                     return
+                for lane_name, lane_label, lane_desc in (
+                    ("backend", "Backend", "Server, API and data work."),
+                    ("review", "Review", "Plans and changes waiting on a human decision."),
+                    ("ops", "Ops", "Infrastructure, certificates and deploys."),
+                ):
+                    if self.server.store.get_lane(lane_name) is None:
+                        self.server.store.create_lane(lane_name, display_name=lane_label, description=lane_desc)
                 t1 = self.server.store.create_task(
                     title="Add retry backoff to webhook client",
                     body="Implement exponential backoff with jitter for 429/5xx responses and add unit tests.",
@@ -576,7 +633,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     role="review",
                     tier="gate",
                     priority=4,
-                    acceptance="Human/admin approval recorded on board.",
+                    acceptance="Human approval recorded on board.",
                     created_by="demo-seed",
                 )
                 self.server.store.handoff_task(
@@ -613,7 +670,15 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     t4["id"],
                     author="devbox-agy",
                     evidence="GitHub Actions workflow green.",
-                    is_admin=True,
+                )
+                self.server.store.create_task(
+                    title="Write release notes for the webhook retry change",
+                    body="Any available Claude agent can pick this up; it is not tied to one machine.",
+                    role="general",
+                    tier="notify",
+                    priority=2,
+                    created_by="demo-seed",
+                    assigned_harness="claude",
                 )
                 self.server.store.worker_heartbeat(
                     "laptop-claude",
@@ -648,7 +713,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     mem_avail_mb=None,
                     agent_type="cloud",
                 )
-                self._send_json(HTTPStatus.CREATED, {"ok": True, "seeded_tasks": 4, "seeded_workers": 3})
+                self._send_json(HTTPStatus.CREATED, {"ok": True, "seeded_tasks": 5, "seeded_workers": 3})
                 return
 
             if path == "/api/lanes":
@@ -701,12 +766,16 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 if not self._require_admin(ident):
                     return
                 is_tok_admin = _parse_bool(body["admin"], "admin") if "admin" in body else False
+                is_tok_human = _parse_bool(body["human"], "human") if "human" in body else False
+                if is_tok_human and not self._require_human(ident, "Minting a human approver token"):
+                    return
                 res = issue_token(
                     roles=body.get("roles") or "general",
                     harness=str(body.get("harness") or "generic"),
                     label=str(body.get("label") or ""),
                     admin=is_tok_admin,
                     path=self.server.tokens_path,
+                    human=is_tok_human,
                 )
                 self._send_json(HTTPStatus.CREATED, res)
                 return
@@ -779,6 +848,9 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     else:
                         raise BoardError("roles must be a non-empty string or list.", 400)
                 admin_val = _parse_bool(body["admin"], "admin") if "admin" in body else None
+                human_val = _parse_bool(body["human"], "human") if "human" in body else None
+                if human_val is not None and not self._require_human(ident, "Changing a token's human approver flag"):
+                    return
                 label_val = str(body["label"]) if "label" in body else None
                 harness_val = str(body["harness"]) if "harness" in body else None
                 try:
@@ -789,6 +861,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                         label=label_val,
                         harness=harness_val,
                         path=self.server.tokens_path,
+                        human=human_val,
                     )
                 except ValueError as exc:
                     raise BoardError(str(exc), 400)
@@ -859,6 +932,15 @@ def main(argv: Optional[list[str]] = None) -> int:
         help="Allow unauthenticated admin access from direct loopback (127.0.0.1/::1, non-proxied) for local Web UI",
     )
     p.add_argument("--no-local-admin", action="store_false", dest="local_admin")
+    p.add_argument(
+        "--local-human",
+        action="store_true",
+        default=os.environ.get("AGENT_BOARD_LOCAL_HUMAN", "0") == "1",
+        help=(
+            "Also treat direct loopback requests as a human approver. Only for single-user test setups: "
+            "any local process, including a local agent, could then approve gate cards."
+        ),
+    )
     args = p.parse_args(argv)
 
     store = BoardStore(args.db, archive_days=max(0, args.archive_days))
@@ -868,10 +950,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         tokens_path=Path(args.tokens),
         public_url=args.public_url,
         local_admin=args.local_admin,
+        local_human=args.local_admin and args.local_human,
     )
     print(
         f"agent-board v{__version__} listening on http://{args.host}:{args.port} "
-        f"(db={args.db}, local_admin={args.local_admin})",
+        f"(db={args.db}, local_admin={args.local_admin}, local_human={args.local_admin and args.local_human})",
         flush=True,
     )
     try:

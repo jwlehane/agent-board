@@ -45,6 +45,27 @@ if [[ ! -f "$TOKENS_FILE" ]]; then
   printf '%s\n' "$ADMIN_TOK" > "$ADMIN_TOKEN_FILE"
   chmod 600 "$ADMIN_TOKEN_FILE"
   echo "✓ Minted initial admin token (saved 0600 to $ADMIN_TOKEN_FILE)"
+  echo "  This admin token manages the board but cannot approve gate cards."
+
+  # Approvals need a human approver token. It is printed once and never saved,
+  # so an agent that can read the config dir still cannot approve its own work.
+  if [[ -t 0 && -t 1 ]]; then
+    read -r -p "Mint your own human approver token now? [y/N] " MINT_HUMAN || MINT_HUMAN=""
+    if [[ "$MINT_HUMAN" =~ ^[Yy] ]]; then
+      if HUMAN_TOK="$(PYTHONPATH="$REPO_DIR" "$PYTHON_BIN" -m board.tokens issue --roles '*' --harness web-ui --label owner --admin --human --path "$TOKENS_FILE")"; then
+        echo ""
+        echo "  Your human approver token (shown once, not saved; put it in your password manager):"
+        echo "    $HUMAN_TOK"
+        echo ""
+      else
+        echo "  Skipped. Mint one later with: agent-board token issue --human --admin --roles '*' --label owner"
+      fi
+    else
+      echo "  To approve gate cards later, run in a terminal: agent-board token issue --human --admin --roles '*' --label owner"
+    fi
+  else
+    echo "  To approve gate cards, run in a terminal: agent-board token issue --human --admin --roles '*' --label owner"
+  fi
 fi
 
 cat > "$HOME/.config/systemd/user/agent-board.service" << EOF
@@ -74,7 +95,7 @@ WantedBy=default.target
 EOF
 
 if command -v loginctl >/dev/null 2>&1; then
-  loginctl enable-linger "$USER" 2>/dev/null || true
+  loginctl enable-linger "${USER:-$(id -un)}" 2>/dev/null || true
 fi
 
 if command -v systemctl >/dev/null 2>&1; then

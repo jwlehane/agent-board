@@ -2,7 +2,13 @@
 """board/store.py — Thread-safe SQLite WAL board & worker registry store (stdlib only).
 
 Implements atomic task claiming, lease heartbeats, automatic stale-lease recovery,
-structured handoffs, gate-tier approval enforcement, and live worker fleet telemetry.
+structured handoffs, gate-tier approval enforcement, agent-type / per-worker card
+assignment, and live worker fleet telemetry.
+
+Gate-tier cards have no admin bypass here: an unapproved gate card cannot be
+claimed, completed, or restored from the archive as ``done`` by anyone. Only
+``approve_task`` records approval, and the HTTP layer allows that only for a
+human approver identity (``board/server.py``).
 
 Provenance:
 - Assistant Involvement: Created with Google Antigravity Assistant
@@ -35,6 +41,13 @@ _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 DEFAULT_LEASE_SEC = 900  # 15 minutes; extended by worker heartbeats
 WORKER_OFFLINE_SEC = 180  # worker marked offline if no heartbeat in 3 minutes
 DEFAULT_ARCHIVE_DAYS = 7
+MAX_WORKER_ID_LEN = 128
+STRICT_LANES_ENV = "AGENT_BOARD_STRICT_LANES"
+
+
+def strict_lanes_enabled() -> bool:
+    """When on, cards may only be created in lanes that are defined (or aliased) on the board."""
+    return os.environ.get(STRICT_LANES_ENV, "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def default_archive_days() -> int:
@@ -312,7 +325,18 @@ class BoardStore:
         repo: str = "",
         acceptance: str = "",
         created_by: str = "human",
+        assigned_harness: str = "",
+        assigned_worker: str = "",
     ) -> Dict[str, Any]:
+        """Create a ready card.
+
+        ``assigned_harness`` targets an agent type (a harness id such as ``claude`` or
+        ``agy``): the card stays unassigned to any particular worker, and the first
+        available worker of that type whose lanes cover the card claims it.
+        ``assigned_worker`` pins the card to one worker id. The returned dict carries
+        a non-persisted ``warnings`` list (undefined lane, no worker of that type
+        online, and so on).
+        """
         title = (title or "").strip()
         if not title:
             raise BoardError("Task title is required.")
@@ -329,10 +353,15 @@ class BoardStore:
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 resolved_role = self._resolve_lane_conn(conn, role)
+                warnings = self._check_lane_defined_conn(conn, resolved_role)
+                canon_h, canon_w, assign_warnings = self._resolve_assignment_conn(
+                    conn, resolved_role, assigned_harness, assigned_worker
+                )
+                warnings.extend(assign_warnings)
                 conn.execute(
                     "INSERT INTO tasks(id, title, body, status, role, tier, priority, repo, acceptance, created_by, "
-                    "created_at, updated_at, status_changed_at) "
-                    "VALUES (?, ?, ?, 'ready', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "assigned_harness, assigned_worker, created_at, updated_at, status_changed_at) "
+                    "VALUES (?, ?, ?, 'ready', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         task_id,
                         title,
@@ -343,6 +372,8 @@ class BoardStore:
                         repo or "",
                         acceptance or "",
                         created_by,
+                        canon_h,
+                        canon_w,
                         now,
                         now,
                         now,
@@ -352,11 +383,20 @@ class BoardStore:
                     conn,
                     task_id,
                     "created",
-                    {"role": resolved_role, "tier": tier, "priority": priority, "by": created_by},
+                    {
+                        "role": resolved_role,
+                        "tier": tier,
+                        "priority": priority,
+                        "by": created_by,
+                        "assigned_harness": canon_h,
+                        "assigned_worker": canon_w,
+                    },
                 )
                 conn.execute("COMMIT")
                 row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
-                return self._enrich_tasks(conn, [dict(row)], now=now)[0]
+                task_dict = self._enrich_tasks(conn, [dict(row)], now=now)[0]
+                task_dict["warnings"] = warnings
+                return task_dict
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
@@ -463,14 +503,32 @@ class BoardStore:
         harness: str,
         worker_id: str = "",
         lease_sec: int = DEFAULT_LEASE_SEC,
-        allow_gate: bool = False,
     ) -> Optional[Dict[str, Any]]:
-        """Atomically claim the highest-priority ready task matching ordered roles."""
+        """Atomically claim the highest-priority ready task matching ordered roles.
+
+        A card assigned to an agent type is only offered to claimers of that harness;
+        a card assigned to a worker only to that worker id. At equal priority, cards
+        aimed at this worker come first, then cards aimed at its agent type, then
+        open cards. Unapproved gate cards are never claimable, whoever asks.
+        """
         role_order = [r.strip() for r in roles if r and r.strip()]
         if not role_order:
             role_order = ["general"]
         now = int(time.time())
         lease_exp = now + max(60, min(7200, int(lease_sec)))
+        claimer_harness = (harness or "").strip().lower()
+        claimer_worker = (worker_id or harness or "").strip().lower()
+        filters = (
+            "AND (tier != 'gate' OR approved_by IS NOT NULL) "
+            "AND (COALESCE(assigned_harness, '') = '' OR lower(assigned_harness) = ?) "
+            "AND (COALESCE(assigned_worker, '') = '' OR lower(assigned_worker) = ?) "
+        )
+        order = (
+            "ORDER BY priority DESC, "
+            "CASE WHEN COALESCE(assigned_worker, '') != '' THEN 0 "
+            "WHEN COALESCE(assigned_harness, '') != '' THEN 1 ELSE 2 END ASC, "
+            "created_at ASC LIMIT 1"
+        )
 
         with self._lock:
             conn = self._connect()
@@ -489,19 +547,11 @@ class BoardStore:
                 chosen = None
                 for rname in resolved_order:
                     if rname == "*":
-                        sql = (
-                            "SELECT * FROM tasks WHERE status='ready' "
-                            + ("" if allow_gate else "AND (tier != 'gate' OR approved_by IS NOT NULL) ")
-                            + "ORDER BY priority DESC, created_at ASC LIMIT 1"
-                        )
-                        chosen = conn.execute(sql).fetchone()
+                        sql = "SELECT * FROM tasks WHERE status='ready' " + filters + order
+                        chosen = conn.execute(sql, (claimer_harness, claimer_worker)).fetchone()
                     else:
-                        sql = (
-                            "SELECT * FROM tasks WHERE status='ready' AND role=? "
-                            + ("" if allow_gate else "AND (tier != 'gate' OR approved_by IS NOT NULL) ")
-                            + "ORDER BY priority DESC, created_at ASC LIMIT 1"
-                        )
-                        chosen = conn.execute(sql, (rname,)).fetchone()
+                        sql = "SELECT * FROM tasks WHERE status='ready' AND role=? " + filters + order
+                        chosen = conn.execute(sql, (rname, claimer_harness, claimer_worker)).fetchone()
                     if chosen:
                         break
 
@@ -520,7 +570,19 @@ class BoardStore:
                     "lease_expires_at=?, updated_at=?, status_changed_at=?, block_kind=NULL, block_reason=NULL WHERE id=?",
                     (harness, worker_id or harness, now, now, lease_exp, now, now, tid),
                 )
-                self._log_event(conn, tid, "claimed", {"harness": harness, "worker_id": worker_id, "role": chosen["role"]}, run_id)
+                self._log_event(
+                    conn,
+                    tid,
+                    "claimed",
+                    {
+                        "harness": harness,
+                        "worker_id": worker_id,
+                        "role": chosen["role"],
+                        "assigned_harness": chosen["assigned_harness"],
+                        "assigned_worker": chosen["assigned_worker"],
+                    },
+                    run_id,
+                )
                 conn.execute("COMMIT")
 
                 task_dict = self._enrich_tasks(
@@ -655,8 +717,8 @@ class BoardStore:
         author: str,
         evidence: str = "",
         run_id: Optional[int] = None,
-        is_admin: bool = False,
     ) -> Dict[str, Any]:
+        """Mark a card done. An unapproved gate card is refused for every caller, admin included."""
         now = int(time.time())
         with self._lock:
             conn = self._connect()
@@ -665,9 +727,10 @@ class BoardStore:
                 row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
                 if not row:
                     raise BoardError(f"Task '{task_id}' not found.", 404)
-                if row["tier"] == "gate" and not row["approved_by"] and not is_admin:
+                if row["tier"] == "gate" and not row["approved_by"]:
                     raise BoardError(
-                        "Gate-tier task requires human/admin approval before completion. Use handoff to submit for review.",
+                        "Gate-tier task needs a human approval before it can be completed. "
+                        "Submit a handoff for review instead.",
                         403,
                     )
                 conn.execute(
@@ -776,6 +839,8 @@ class BoardStore:
                 conn.close()
 
     def approve_task(self, task_id: str, approver: str, complete_if_review: bool = True, note: str = "") -> Dict[str, Any]:
+        """Record a human approval. The store does not authenticate: callers must check
+        the approver is a human identity first (the HTTP layer does)."""
         now = int(time.time())
         with self._lock:
             conn = self._connect()
@@ -814,6 +879,158 @@ class BoardStore:
                     },
                 )
                 return {"ok": True, "task_id": task_id, "status": new_status, "approved_by": approver}
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    # ------------------------------------------------------------------
+    # Agent-type / worker assignment
+    # ------------------------------------------------------------------
+    def _check_lane_defined_conn(self, conn: sqlite3.Connection, lane: str) -> List[str]:
+        """Return warnings for an undefined lane, or raise when strict lanes are on."""
+        if lane == "*" or conn.execute("SELECT 1 FROM lanes WHERE lower(name)=?", (lane.lower(),)).fetchone():
+            return []
+        defined = [str(r["name"]) for r in conn.execute("SELECT name FROM lanes ORDER BY name").fetchall()]
+        hint = f"Defined lanes: {', '.join(defined) or '(none)'}. Define it with: agent-board lane add {lane}"
+        if strict_lanes_enabled():
+            raise BoardError(f"Lane '{lane}' is not defined on this board. {hint}", 400)
+        return [f"Lane '{lane}' is not defined, so no worker may be set up to pull it. {hint}"]
+
+    @staticmethod
+    def _worker_online(row: sqlite3.Row, now: int) -> bool:
+        return (now - int(row["last_seen_at"] or 0)) <= WORKER_OFFLINE_SEC
+
+    @staticmethod
+    def _worker_lanes(row: sqlite3.Row) -> List[str]:
+        lanes: List[str] = []
+        for col in ("roles_json", "fallbacks_json"):
+            try:
+                vals = json.loads(row[col] or "[]")
+            except ValueError:
+                vals = []
+            if isinstance(vals, list):
+                lanes.extend(str(v).strip().lower() for v in vals if str(v).strip())
+        return lanes
+
+    def _resolve_assignment_conn(
+        self,
+        conn: sqlite3.Connection,
+        lane: str,
+        assigned_harness: Optional[str],
+        assigned_worker: Optional[str],
+    ) -> tuple[Optional[str], Optional[str], List[str]]:
+        """Validate an assignment and return (canonical harness, canonical worker, warnings)."""
+        warnings: List[str] = []
+        h_raw = (assigned_harness or "").strip()
+        w_raw = (assigned_worker or "").strip()
+        now = int(time.time())
+
+        canon_h: Optional[str] = None
+        if h_raw:
+            row = conn.execute("SELECT id FROM harnesses WHERE lower(id)=?", (h_raw.lower(),)).fetchone()
+            if not row:
+                known = [str(r["id"]) for r in conn.execute("SELECT id FROM harnesses ORDER BY id").fetchall()]
+                raise BoardError(
+                    f"Unknown agent type '{h_raw}'. Define it first (agent-board agent-type add {h_raw.lower()} "
+                    f"--name ...) or use one of: {', '.join(known) or '(none)'}.",
+                    400,
+                )
+            canon_h = str(row["id"])
+
+        canon_w: Optional[str] = None
+        if w_raw:
+            if len(w_raw) > MAX_WORKER_ID_LEN or any(ord(ch) < 32 for ch in w_raw):
+                raise BoardError("Invalid worker id.", 400)
+            wrow = conn.execute("SELECT * FROM workers WHERE lower(id)=?", (w_raw.lower(),)).fetchone()
+            if wrow:
+                canon_w = str(wrow["id"])
+                if canon_h and str(wrow["harness"] or "").lower() != canon_h.lower():
+                    raise BoardError(
+                        f"Worker '{canon_w}' is agent type '{wrow['harness']}', not '{canon_h}'.",
+                        409,
+                    )
+                w_lanes = self._worker_lanes(wrow)
+                if "*" not in w_lanes and lane.lower() not in w_lanes:
+                    warnings.append(
+                        f"Worker '{canon_w}' does not list lane '{lane}' in its roles, so it will not pull this card "
+                        "until its roles include it."
+                    )
+                if not self._worker_online(wrow, now):
+                    warnings.append(f"Worker '{canon_w}' is offline; the card waits until it checks in.")
+            else:
+                canon_w = w_raw
+                warnings.append(f"Worker '{w_raw}' has not registered with this board yet; the card waits until it does.")
+
+        if canon_h and not canon_w:
+            online = [
+                r
+                for r in conn.execute(
+                    "SELECT * FROM workers WHERE lower(harness)=? AND paused=0", (canon_h.lower(),)
+                ).fetchall()
+                if self._worker_online(r, now)
+            ]
+            if not online:
+                warnings.append(f"No '{canon_h}' worker is online right now; the card waits for the next one.")
+            elif not any("*" in self._worker_lanes(r) or lane.lower() in self._worker_lanes(r) for r in online):
+                warnings.append(
+                    f"{len(online)} '{canon_h}' worker(s) online, but none lists lane '{lane}' in its roles."
+                )
+        return canon_h, canon_w, warnings
+
+    @staticmethod
+    def describe_assignment(assigned_harness: Optional[str], assigned_worker: Optional[str]) -> str:
+        if assigned_worker:
+            return f"worker '{assigned_worker}'"
+        if assigned_harness:
+            return f"any available '{assigned_harness}' agent"
+        return "any agent in the lane"
+
+    def assign_task(
+        self,
+        task_id: str,
+        author: str,
+        assigned_harness: Optional[str] = None,
+        assigned_worker: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Retarget a ready or blocked card to an agent type, a worker, or back to anyone (both empty)."""
+        now = int(time.time())
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+                if not row:
+                    raise BoardError(f"Task '{task_id}' not found.", 404)
+                if row["status"] not in ("ready", "blocked"):
+                    raise BoardError(
+                        f"Task '{task_id}' is '{row['status']}'; only ready or blocked cards can be reassigned.",
+                        409,
+                    )
+                canon_h, canon_w, warnings = self._resolve_assignment_conn(
+                    conn, str(row["role"]), assigned_harness, assigned_worker
+                )
+                conn.execute(
+                    "UPDATE tasks SET assigned_harness=?, assigned_worker=?, updated_at=? WHERE id=?",
+                    (canon_h, canon_w, now, task_id),
+                )
+                target = self.describe_assignment(canon_h, canon_w)
+                conn.execute(
+                    "INSERT INTO comments(task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
+                    (task_id, author or "human", f"[Assigned] to {target}", now),
+                )
+                self._log_event(
+                    conn,
+                    task_id,
+                    "assigned",
+                    {"author": author, "assigned_harness": canon_h, "assigned_worker": canon_w},
+                )
+                conn.execute("COMMIT")
+                task_dict = self._enrich_tasks(
+                    conn, [dict(conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone())], now=now
+                )[0]
+                return {"ok": True, "task": task_dict, "warnings": warnings}
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
@@ -1199,7 +1416,7 @@ class BoardStore:
                     conn.execute("COMMIT")
                     return {"ok": True, "task_id": task_id, "status": "archived", "archived_at": row["archived_at"]}
                 if row["tier"] == "gate" and not is_admin and not row["approved_by"]:
-                    raise BoardError("Gate-tier task requires admin approval before archiving.", 403)
+                    raise BoardError("Only an admin can archive an unapproved gate-tier task (it still needs a human approval to reach done).", 403)
                 conn.execute(
                     "UPDATE tasks SET status='archived', archived_at=?, completed_at=COALESCE(completed_at, ?), "
                     "lease_expires_at=NULL, updated_at=?, status_changed_at=? WHERE id=?",
@@ -1249,6 +1466,12 @@ class BoardStore:
                     raise BoardError(f"Task '{task_id}' not found.", 404)
                 if row["status"] != "archived":
                     raise BoardError(f"Task '{task_id}' is '{row['status']}', not 'archived'.", 409)
+                if target == "done" and row["tier"] == "gate" and not row["approved_by"]:
+                    raise BoardError(
+                        "An unapproved gate-tier card cannot be restored as 'done'. "
+                        "Reopen it to 'ready' and get a human approval.",
+                        403,
+                    )
                 if target == "done":
                     conn.execute(
                         "UPDATE tasks SET status='done', archived_at=NULL, updated_at=?, status_changed_at=? WHERE id=?",
@@ -1586,11 +1809,35 @@ class BoardStore:
                 )
 
     def list_lanes(self) -> List[Dict[str, Any]]:
+        """Defined lanes, each with ``ready_cards`` and ``online_workers`` covering it.
+
+        A lane with ready cards and zero online workers is work parked where nothing
+        can pull it; ``uncovered`` flags exactly that.
+        """
+        now = int(time.time())
         with self._lock:
             conn = self._connect()
             try:
                 rows = conn.execute("SELECT * FROM lanes ORDER BY CASE WHEN name='general' THEN 0 ELSE 1 END, name ASC").fetchall()
-                return [self._format_lane(r) for r in rows]
+                ready_counts = {
+                    str(r["role"]).lower(): int(r["n"])
+                    for r in conn.execute("SELECT role, COUNT(*) AS n FROM tasks WHERE status='ready' GROUP BY role").fetchall()
+                }
+                online_lanes = [
+                    self._worker_lanes(w)
+                    for w in conn.execute("SELECT * FROM workers WHERE paused=0").fetchall()
+                    if self._worker_online(w, now)
+                ]
+                out = []
+                for r in rows:
+                    lane = self._format_lane(r)
+                    key = lane["name"].lower()
+                    covering = sum(1 for wl in online_lanes if "*" in wl or key in wl)
+                    lane["ready_cards"] = ready_counts.get(key, 0)
+                    lane["online_workers"] = covering
+                    lane["uncovered"] = lane["ready_cards"] > 0 and covering == 0
+                    out.append(lane)
+                return out
             finally:
                 conn.close()
 
@@ -1774,7 +2021,32 @@ class BoardStore:
                     "CASE agent_type WHEN 'cli' THEN 0 WHEN 'gui' THEN 1 ELSE 2 END ASC, "
                     "builtin DESC, name ASC"
                 ).fetchall()
-                return [self._format_harness(r) for r in rows]
+                now = int(time.time())
+                online: Dict[str, int] = {}
+                idle: Dict[str, int] = {}
+                for w in conn.execute("SELECT * FROM workers").fetchall():
+                    if not self._worker_online(w, now) or w["paused"]:
+                        continue
+                    key = str(w["harness"] or "").lower()
+                    online[key] = online.get(key, 0) + 1
+                    if (w["status"] or "idle") == "idle":
+                        idle[key] = idle.get(key, 0) + 1
+                waiting = {
+                    str(r["h"]).lower(): int(r["n"])
+                    for r in conn.execute(
+                        "SELECT assigned_harness AS h, COUNT(*) AS n FROM tasks "
+                        "WHERE status='ready' AND COALESCE(assigned_harness, '') != '' GROUP BY assigned_harness"
+                    ).fetchall()
+                }
+                out = []
+                for r in rows:
+                    h = self._format_harness(r)
+                    key = h["id"].lower()
+                    h["online_workers"] = online.get(key, 0)
+                    h["idle_workers"] = idle.get(key, 0)
+                    h["waiting_cards"] = waiting.get(key, 0)
+                    out.append(h)
+                return out
             finally:
                 conn.close()
 
@@ -1880,6 +2152,16 @@ class BoardStore:
                     raise BoardError(f"Harness '{harness_id}' not found.", 404)
                 if row["builtin"]:
                     raise BoardError(f"Cannot delete built-in harness '{row['id']}'.", 400)
+                pending = conn.execute(
+                    "SELECT COUNT(*) FROM tasks WHERE lower(assigned_harness)=? AND status IN ('ready', 'blocked')",
+                    (hid,),
+                ).fetchone()[0]
+                if pending:
+                    raise BoardError(
+                        f"{pending} open card(s) are assigned to agent type '{row['id']}'. "
+                        "Reassign them before deleting it.",
+                        409,
+                    )
                 cur = conn.execute("DELETE FROM harnesses WHERE id=?", (row["id"],))
                 conn.execute("COMMIT")
                 return {"ok": True, "deleted": cur.rowcount, "id": row["id"]}

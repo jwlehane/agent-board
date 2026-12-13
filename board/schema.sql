@@ -14,6 +14,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     body             TEXT NOT NULL DEFAULT '',
     status           TEXT NOT NULL DEFAULT 'ready',   -- ready | running | review | blocked | done | archived
     role             TEXT NOT NULL DEFAULT 'general', -- target lane / specialist role
+    assigned_harness TEXT,                            -- optional agent type (harness id): any available worker of this type may claim
+    assigned_worker  TEXT,                            -- optional specific worker id: only this worker may claim
     harness          TEXT,                            -- worker harness that claimed it
     worker_id        TEXT,                            -- worker instance that claimed it
     tier             TEXT NOT NULL DEFAULT 'notify',  -- gate | notify | silent

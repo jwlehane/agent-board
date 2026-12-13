@@ -129,7 +129,7 @@ class TestV04MigrationsAndTiming(unittest.TestCase):
             store.block_task(t_blocked_warn["id"], "w1", "needs_input", "Waiting on key")
             store.block_task(t_blocked_danger["id"], "w1", "dependency", "Upstream API down")
             store.add_comment(t_ready_warn["id"], "human", "Initial note")
-            store.complete_task(t_done_old["id"], "admin", "Shipped", is_admin=True)
+            store.complete_task(t_done_old["id"], "admin", "Shipped")
 
             # Backdate timestamps deterministically to test every threshold
             conn = sqlite3.connect(str(store.db_path))

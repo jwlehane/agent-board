@@ -243,7 +243,7 @@ Protocol:
 4. Close out the task before exiting using ONE of:
    - Complete (non-gate tasks):
      ${BOARD_CLI} complete ${CARD_ID} --run-id ${RUN_ID} --evidence "<concise summary or PR URL>"
-   - Handoff for human/admin review (required for gate-tier tasks):
+   - Handoff for human review (required for gate-tier tasks; you cannot approve your own work):
      ${BOARD_CLI} handoff ${CARD_ID} --run-id ${RUN_ID} --observation "<what was found/changed>" --conclusion "<1-2 sentence recommendation/decision needed>" --verification-method "<tests/checks run>" --caveats "<risks/open questions>" --artifacts "<PR/file links>"
    - Block if unable to proceed:
      ${BOARD_CLI} block ${CARD_ID} --run-id ${RUN_ID} --kind <dependency|needs_input|capability> --reason "<clear blocker and what input is needed>"

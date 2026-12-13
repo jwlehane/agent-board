@@ -8,3 +8,13 @@ If you discover a security issue (such as token scope bypass, OAuth/PKCE flaw, o
 - **Localhost binding:** `install.sh` binds to `127.0.0.1` by default.
 - **Reverse-proxy awareness:** The `--local-admin` convenience flag only applies to direct loopback requests without `X-Forwarded-For` or `CF-Connecting-IP` headers.
 - **Scoped lane isolation:** Always issue non-admin lane tokens for autonomous workers and reserve admin tokens for human operators.
+- **Human-only approval (`v0.4.0`):** Approving a `gate` or `review` card needs a token with the `human` capability, which is separate from `admin`. Nothing lets an admin skip a gate: an admin cannot claim, complete, or archive-and-restore an unapproved `gate` card. MCP and OAuth identities are always non-human, whatever token authorized them. Only a human caller can mint a human token or set the flag; the local `token issue --human` path needs an interactive terminal and a typed confirmation. The loopback local-admin identity is not human unless the server runs with `--local-human`.
+- **A presented token never falls back:** On loopback, a request that sends a wrong or revoked token gets `401`; it is not quietly treated as local admin.
+
+## Threat Model and Limits
+
+The approval rules stop an agent that talks to the board through its API, CLI-over-HTTP or MCP, including one that holds an admin token. They do not stop a process that can write the board's files:
+
+- **Same OS user:** An agent running as the same user as the server can open `board.db` and `tokens.json` directly and edit them. The interactive-terminal check on local human-token minting is a speed bump, not a boundary. For a hard boundary, run the board as a separate OS user (or on a separate host) and give agents only HTTP or MCP access with scoped tokens.
+- **`--local-human`:** Turns every loopback process into an approver. Use it only on a machine where no agent runs.
+- **Human tokens in agent hands:** A human token pasted into an agent's config is still accepted over plain HTTP. Keep it in a password manager and never put it in `worker.json`, an MCP config or a `.env` file.

@@ -36,7 +36,8 @@ flowchart LR
 2. **Lease Heartbeats + Stale-Lease Sweep:** Claiming a task sets `lease_expires_at` (default 15 minutes). Workers extend the lease in a background loop while running. If a machine sleeps, loses Wi-Fi, or crashes, the next read/claim automatically sweeps expired leases to `blocked (kind=transient)`.
 3. **Dead-Man's Switch:** In `scripts/agent-worker.sh`, once the harness adapter exits, the worker checks the task's actual status on the board. If the agent exited without calling `complete`, `handoff`, or `block`, the worker immediately marks it `blocked (kind=transient)`.
 4. **Pre-Claim RAM Floor:** Before claiming a task, `agent-worker.sh` checks `/proc/meminfo` `MemAvailable` against `min_mem_mb` so constrained VMs defer work rather than triggering an OOM kill.
-5. **Gate-Tier Protection:** Tasks created with `tier=gate` cannot be claimed or completed by non-admin lane tokens until an admin records approval (`POST /api/tasks/<id>/approve`).
+5. **Gate-Tier Protection:** Tasks created with `tier=gate` cannot be claimed, completed, or restored from the archive to `done` by anyone, admins included, until a human approver records approval (`POST /api/tasks/<id>/approve` with a token minted `--human`). MCP and OAuth identities are never human, and there is no MCP approve tool.
+6. **Agent-Type Assignment:** A card can carry `assigned_harness` (any available worker of that agent type may claim it) or `assigned_worker` (only that worker may claim it). Claims match both case-insensitively on top of the lane filter. At equal priority, pinned cards come before type cards, which come before open cards. Assignment never overrides the lane or the gate.
 
 ---
 

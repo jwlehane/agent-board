@@ -8,13 +8,15 @@
 
 | Token Class | Mint Flag(s) | Typical Scope | Storage & Hygiene |
 | :--- | :--- | :--- | :--- |
-| **Web Admin (`web-admin`)** | `--admin --harness web-ui --label web-admin` | Full board, approvals, sweeps, worker controls, token management across desktop & mobile browsers | Stored once in your password manager under `board.yourdomain.com` + browser `localStorage` (**Remember on this browser**) |
+| **Human Approver (`owner`)** | `--human --admin --roles '*' --label <person>` (interactive terminal, or the Web UI when you are already signed in as a human) | Everything an admin can do, plus approving `gate` and `review` cards | A person's password manager only. Never in `worker.json`, an MCP config, or `.env`. The installer offers to mint one and does not save it |
+| **Web Admin (`web-admin`)** | `--admin --harness web-ui --label web-admin` | Full board, sweeps, worker, lane and agent-type controls, token management across desktop & mobile browsers. Cannot approve; the UI asks for a human approver token when you click **Approve** | Stored once in your password manager under `board.yourdomain.com` + browser `localStorage` (**Remember on this browser**) |
 | **CLI / Automation Admin** | `--admin --harness cli --label <host>-cli` | Host automation scripts, standup digests, scheduled sweeps, CLI administration | Stored locally on the host with `chmod 600` (`~/.config/agent-board/cli.token`) |
 | **Scoped Worker / Agent (`abt_*`)** | `--roles <lanes> --harness <harness> --label <id>` | Least-privilege lane access: can only read, claim, comment, hand off, block, or complete tasks matching its granted roles | Placed in `worker.json` (`0600`), IDE `mcp_config.json`, or a bot `.env` file (`0600`) |
 
 ### Security Guarantees
 - **Hashed Token Registry:** Raw `abt_*` secrets are shown **once** at mint time and never written to the server registry. `tokens.json` (`0600`) stores only SHA-256 digests and non-secret prefixes (`abt_xxxxxxxx`), verified in constant time via `hmac.compare_digest`.
 - **Per-Lane Isolation:** Scoped lane tokens cannot inspect other lanes, approve `gate`-tier tasks, pause/reconfigure workers, or mint/revoke tokens.
+- **Human-Only Approval (`v0.4.0`):** Only tokens minted `--human` can approve. A lane-scoped human token approves only within its lanes. MCP and OAuth sessions are never human, even when authorized with a human token, so connect agents with ordinary scoped tokens.
 - **Persistent OAuth 2.1 & Cascading Revocation (`v0.3.1`):** Hosted MCP clients (such as Claude Web / Mobile / Duet) exchange the consent flow into SHA-256 hashed `abo_*` access tokens (24h) and single-use rotating `abr_*` refresh tokens (90d) persisted in SQLite WAL (`oauth_clients`, `oauth_tokens`). Revoking the parent `abt_*` token immediately invalidates all downstream OAuth sessions.
 
 ---
