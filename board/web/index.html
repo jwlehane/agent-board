@@ -166,6 +166,88 @@
       max-inline-size: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     }
     .task-meta .pill { display: inline-block; }
+    .task-preview {
+      margin: 0; font-size: 0.76rem; color: var(--muted);
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      line-height: 1.3;
+    }
+    .task-foot {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem;
+      font-size: 0.7rem; color: var(--muted); font-family: var(--font-mono);
+      padding-block-start: 0.2rem; border-block-start: 1px dashed color-mix(in srgb, var(--border) 60%, transparent);
+    }
+    .task-foot-counts { margin-inline-start: auto; display: inline-flex; gap: 0.35rem; align-items: center; }
+    .lane-swatch {
+      display: inline-block; inline-size: 7px; block-size: 7px; border-radius: 50%;
+      margin-inline-end: 0.25rem; vertical-align: middle;
+    }
+
+    /* Markdown prose & Card Detail enhancements */
+    .md-prose {
+      background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px;
+      padding: 0.85rem 1rem; font-family: var(--font-sans); font-size: 0.88rem; line-height: 1.6;
+      color: var(--text); overflow-wrap: anywhere;
+    }
+    .md-prose > :first-child { margin-block-start: 0; }
+    .md-prose > :last-child { margin-block-end: 0; }
+    .md-prose h3, .md-prose h4, .md-prose h5 {
+      margin: 0.85rem 0 0.35rem; font-size: 0.92rem; font-weight: 700; color: var(--text);
+    }
+    .md-prose h3 { font-size: 0.98rem; border-block-end: 1px solid color-mix(in srgb, var(--border) 65%, transparent); padding-block-end: 0.2rem; }
+    .md-prose p { margin: 0.45rem 0; }
+    .md-prose ul, .md-prose ol { margin: 0.4rem 0; padding-inline-start: 1.35rem; display: grid; gap: 0.22rem; }
+    .md-prose code {
+      font-family: var(--font-mono); font-size: 0.8em;
+      background: color-mix(in srgb, var(--border) 40%, var(--surface));
+      padding: 0.1rem 0.35rem; border-radius: 5px;
+    }
+    .md-prose pre.md-code {
+      margin: 0.55rem 0; padding: 0.7rem 0.85rem; border-radius: 8px;
+      background: #050811; color: #e2e8f0; border: 1px solid var(--border);
+      font-family: var(--font-mono); font-size: 0.76rem; overflow-x: auto; white-space: pre;
+    }
+    .md-prose pre.md-code code { background: transparent; padding: 0; font-size: inherit; color: inherit; }
+    .md-prose a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+
+    .callout-banner {
+      padding: 0.7rem 0.9rem; border-radius: 10px; font-size: 0.83rem;
+      display: grid; gap: 0.25rem; border: 1px solid var(--border);
+    }
+    .callout-banner[data-tone="review"] {
+      background: color-mix(in srgb, var(--accent) 12%, var(--surface-2));
+      border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+    }
+    .callout-banner[data-tone="blocked"] {
+      background: color-mix(in srgb, var(--danger) 12%, var(--surface-2));
+      border-color: color-mix(in srgb, var(--danger) 55%, var(--border));
+    }
+    .timing-strip {
+      display: flex; flex-wrap: wrap; gap: 0.4rem 0.8rem;
+      padding: 0.5rem 0.75rem; border-radius: 8px;
+      background: var(--surface-2); border: 1px solid var(--border);
+      font-size: 0.74rem; color: var(--muted); font-family: var(--font-mono);
+    }
+    .timing-strip strong { color: var(--text); font-weight: 600; }
+    .handoff-card {
+      padding: 0.7rem 0.85rem; border: 1px solid var(--accent); border-radius: 10px;
+      background: var(--surface-2); font-size: 0.82rem; display: grid; gap: 0.35rem;
+    }
+    .handoff-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.4rem; align-items: center; }
+    .handoff-card p { margin: 0; line-height: 1.45; }
+    .comment-item {
+      padding: 0.55rem 0.7rem; border: 1px solid var(--border); border-radius: 8px;
+      background: var(--surface-2); display: grid; gap: 0.25rem;
+    }
+    .comment-item.comment-audit {
+      padding: 0.35rem 0.65rem; background: transparent;
+      border-style: dashed; opacity: 0.86; font-size: 0.76rem;
+    }
+    .comment-head {
+      display: flex; justify-content: space-between; align-items: center; gap: 0.5rem;
+      font-family: var(--font-mono); font-size: 0.71rem; color: var(--muted);
+    }
+    .telemetry-pills { display: flex; flex-wrap: wrap; gap: 0.25rem; margin-block-start: 0.3rem; }
+    .telemetry-pills .pill { font-size: 0.66rem; padding: 0.1rem 0.42rem; }
     .btn-show-more { inline-size: 100%; text-align: center; }
 
     @media (max-width: 959px) {
@@ -306,9 +388,10 @@
         <button type="button" class="btn btn-primary" id="btn-new-task">+ New Task</button>
         <button type="button" class="btn" id="btn-standup">Standup</button>
         <button type="button" class="chip" id="btn-toggle-archived" aria-pressed="false">Show Archived</button>
-        <input type="search" id="filter-role" placeholder="Filter by role (e.g. backend, review)">
+        <input type="search" id="filter-role" list="lanes-datalist" placeholder="Filter by role (e.g. backend, review)">
         <span class="pill" id="board-summary">Loading...</span>
         <span class="pill" id="archive-policy-pill" title="Configured via AGENT_BOARD_ARCHIVE_DAYS">Auto-archive: 7d</span>
+        <button type="button" class="pill" id="btn-stale-sweep" data-tone="warn" hidden style="cursor:pointer" title="Inspect and sweep stale cards"></button>
         <span class="desc" style="margin-inline-start:auto">Click any card to view handoffs, comments, or approve gate-tier tasks.</span>
       </div>
       <div class="welcome-box" id="welcome-box" hidden>
@@ -368,6 +451,55 @@
             </thead>
             <tbody id="workers-tbody"></tbody>
           </table>
+        </div>
+      </div>
+
+      <div class="card" id="worker-types-card">
+        <div class="card-head">
+          <div>
+            <h2>Lanes &amp; Worker Types</h2>
+            <p class="desc">Manage specialist lanes (with automatic alias mapping) and agent harnesses/adapters used across workers and onboarding commands.</p>
+          </div>
+          <div class="toolbar">
+            <button type="button" class="btn btn-primary" id="btn-add-lane">+ Add Lane</button>
+            <button type="button" class="btn" id="btn-add-harness">+ Add Harness</button>
+          </div>
+        </div>
+        <div>
+          <h3 style="margin:0 0 0.45rem;font-size:0.84rem;color:var(--muted);text-transform:uppercase;letter-spacing:0.04em">Lanes / Roles</h3>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Lane</th>
+                  <th>Aliases</th>
+                  <th>Default Tier</th>
+                  <th>Min RAM</th>
+                  <th>Description</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="lanes-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+        <div>
+          <h3 style="margin:0.35rem 0 0.45rem;font-size:0.84rem;color:var(--muted);text-transform:uppercase;letter-spacing:0.04em">Harnesses / Adapters</h3>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Name</th>
+                  <th>Type</th>
+                  <th>Adapter / Cmd</th>
+                  <th>Description</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="harnesses-tbody"></tbody>
+            </table>
+          </div>
         </div>
       </div>
 
@@ -490,7 +622,7 @@
         <div class="grid-2">
           <div class="field">
             <label for="nt-role">Target Role / Lane</label>
-            <input id="nt-role" name="role" value="general" required>
+            <input id="nt-role" name="role" list="lanes-datalist" value="general" required>
           </div>
           <div class="field">
             <label for="nt-tier">Tier</label>
@@ -510,8 +642,8 @@
           </div>
         </div>
         <div class="field">
-          <label for="nt-body">Instructions / Context</label>
-          <textarea id="nt-body" name="body" placeholder="Describe the task, constraints, and expected deliverables..."></textarea>
+          <label for="nt-body">Instructions / Context (Markdown)</label>
+          <textarea id="nt-body" name="body" rows="7" placeholder="## Summary&#10;What needs to happen and why.&#10;&#10;## Details / Constraints&#10;Key files, constraints, or links.&#10;&#10;## Decision / Action Needed&#10;Specific review or approval needed (if any)."></textarea>
         </div>
         <div class="field">
           <label for="nt-acceptance">Acceptance Criteria (optional)</label>
@@ -565,7 +697,7 @@
           </div>
           <div class="field">
             <label for="aw-roles">Authorized Roles (comma-separated)</label>
-            <input id="aw-roles" value="general" required>
+            <input id="aw-roles" list="lanes-datalist" value="general" required>
           </div>
           <div class="field">
             <label for="aw-admin">Token Scope</label>
@@ -575,6 +707,9 @@
             </select>
           </div>
         </div>
+        <label style="display:flex;align-items:center;gap:0.45rem;font-size:0.82rem;cursor:pointer">
+          <input type="checkbox" id="aw-with-avmc"> Include <code>--with-avmc</code> (bundle <code>agy-vm-control</code> guardrails &amp; <code>agy-headless</code> on CLI worker)
+        </label>
         <p class="desc" id="aw-agent-desc" style="padding:0.5rem 0.7rem;border:1px solid var(--border);border-radius:8px;background:var(--surface-2)"></p>
         <div id="aw-result" hidden style="display:grid;gap:0.65rem">
           <p style="margin:0;font-size:0.82rem;color:var(--ok);font-weight:600">Scoped token minted (copy now — it will not be shown again):</p>
@@ -635,11 +770,11 @@
         <input type="hidden" id="ew-id">
         <div class="field">
           <label for="ew-roles">Primary Roles (comma-separated)</label>
-          <input id="ew-roles" required placeholder="e.g. backend, review">
+          <input id="ew-roles" list="lanes-datalist" required placeholder="e.g. backend, review">
         </div>
         <div class="field">
           <label for="ew-fallbacks">Fallback Roles (optional, comma-separated)</label>
-          <input id="ew-fallbacks" placeholder="e.g. general">
+          <input id="ew-fallbacks" list="lanes-datalist" placeholder="e.g. general">
         </div>
         <p style="margin:0;font-size:0.78rem;color:var(--muted)">Updated roles take effect automatically on the worker's next poll/heartbeat.</p>
       </div>
@@ -665,7 +800,7 @@
         </div>
         <div class="field">
           <label for="et-roles">Roles / Lanes (comma-separated, or <code>*</code> for all lanes)</label>
-          <input id="et-roles" required placeholder="e.g. backend, general or *">
+          <input id="et-roles" list="lanes-datalist" required placeholder="e.g. backend, general or *">
         </div>
         <label style="display:flex;align-items:center;gap:0.45rem;font-size:0.84rem;cursor:pointer">
           <input type="checkbox" id="et-admin"> Admin privileges (approve gate tasks, manage workers &amp; tokens)
@@ -745,6 +880,126 @@
     </div>
   </dialog>
 
+  <datalist id="lanes-datalist"></datalist>
+
+  <!-- ADD / EDIT LANE MODAL -->
+  <dialog id="lane-dialog" class="modal" aria-labelledby="ln-title">
+    <form class="modal-inner" id="lane-form">
+      <div class="modal-head">
+        <h3 id="ln-title">Add Lane / Role</h3>
+        <button type="button" class="btn btn-sm" data-close="lane-dialog">Close</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="ln-mode" value="create">
+        <div class="grid-2">
+          <div class="field">
+            <label for="ln-name">Canonical Lane Slug</label>
+            <input id="ln-name" required placeholder="e.g. backend, frontend, ops">
+          </div>
+          <div class="field">
+            <label for="ln-display">Display Name</label>
+            <input id="ln-display" placeholder="e.g. Backend Engineering">
+          </div>
+          <div class="field">
+            <label for="ln-aliases">Aliases (comma-separated)</label>
+            <input id="ln-aliases" placeholder="e.g. be, api, server">
+          </div>
+          <div class="field">
+            <label for="ln-color">Accent Color (optional)</label>
+            <input id="ln-color" placeholder="#38bdf8">
+          </div>
+          <div class="field">
+            <label for="ln-tier">Default Tier</label>
+            <select id="ln-tier">
+              <option value="notify">notify</option>
+              <option value="silent">silent</option>
+              <option value="gate">gate</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="ln-min-mem">Min Free RAM (MiB)</label>
+            <input id="ln-min-mem" type="number" min="0" value="512">
+          </div>
+          <div class="field">
+            <label for="ln-stale-warn">Stale Warn Hours (optional)</label>
+            <input id="ln-stale-warn" type="number" min="1" placeholder="72 (default 3d)">
+          </div>
+        </div>
+        <div class="field">
+          <label for="ln-desc">Description</label>
+          <input id="ln-desc" placeholder="What tasks belong in this lane?">
+        </div>
+        <div class="field">
+          <label for="ln-prompt">Default Role Prompt (optional)</label>
+          <textarea id="ln-prompt" rows="3" placeholder="Optional lane-specific instructions for workers..."></textarea>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <span id="ln-status" class="mono" style="font-size:0.76rem;color:var(--muted)"></span>
+        <button type="submit" class="btn btn-primary" id="ln-submit">Save Lane</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- ADD / EDIT HARNESS MODAL -->
+  <dialog id="harness-dialog" class="modal" aria-labelledby="hn-title">
+    <form class="modal-inner" id="harness-form">
+      <div class="modal-head">
+        <h3 id="hn-title">Add Harness / Adapter</h3>
+        <button type="button" class="btn btn-sm" data-close="harness-dialog">Close</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="hn-mode" value="create">
+        <div class="grid-2">
+          <div class="field">
+            <label for="hn-id">Harness ID Slug</label>
+            <input id="hn-id" required placeholder="e.g. hermes, goose, my-bot">
+          </div>
+          <div class="field">
+            <label for="hn-name">Display Name</label>
+            <input id="hn-name" required placeholder="e.g. Hermes Agent (CLI)">
+          </div>
+          <div class="field">
+            <label for="hn-type">Surface Type</label>
+            <select id="hn-type">
+              <option value="cli">CLI Pull-Worker</option>
+              <option value="gui">GUI / IDE Agent</option>
+              <option value="cloud">Cloud / Hosted Agent</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="hn-adapter">Adapter Script</label>
+            <input id="hn-adapter" value="custom" placeholder="e.g. custom, agy, claude, mcp">
+          </div>
+          <div class="field">
+            <label for="hn-cmd">Default Command (optional)</label>
+            <input id="hn-cmd" placeholder="e.g. hermes">
+          </div>
+        </div>
+        <div class="field">
+          <label for="hn-desc">Description</label>
+          <textarea id="hn-desc" rows="3" placeholder="How this harness runs or connects to the board..."></textarea>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <span id="hn-status" class="mono" style="font-size:0.76rem;color:var(--muted)"></span>
+        <button type="submit" class="btn btn-primary" id="hn-submit">Save Harness</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- STALE CARD SWEEP MODAL -->
+  <dialog id="stale-sweep-dialog" class="modal" aria-labelledby="sw-title">
+    <div class="modal-inner">
+      <div class="modal-head">
+        <h3 id="sw-title">Stale Card Maintenance</h3>
+        <button type="button" class="btn btn-sm" data-close="stale-sweep-dialog">Close</button>
+      </div>
+      <div class="modal-body" id="stale-sweep-body" style="font-size:0.84rem">Loading...</div>
+      <div class="modal-foot" id="stale-sweep-foot"></div>
+    </div>
+  </dialog>
+
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
   <script type="module">
@@ -789,6 +1044,9 @@
     let currentTasks = [];
     let currentWorkers = [];
     let currentTokens = [];
+    let currentLanes = [];
+    let currentHarnesses = [];
+    let lastMintedWorkerCtx = null;
     let workerTypeFilter = 'all';
     let awTypeFilter = 'all';
     let isAdmin = false;
@@ -825,6 +1083,159 @@
       if (sec < 3600) return `${Math.floor(sec / 60)}m`;
       if (sec < 86400) return `${Math.floor(sec / 3600)}h ${Math.floor((sec % 3600) / 60)}m`;
       return `${Math.floor(sec / 86400)}d ${Math.floor((sec % 86400) / 3600)}h`;
+    }
+
+    function fmtCompactAge(sec) {
+      sec = Math.max(0, Number(sec || 0));
+      if (sec < 60) return '<1m';
+      if (sec < 3600) return `${Math.floor(sec / 60)}m`;
+      if (sec < 86400) return `${Math.floor(sec / 3600)}h`;
+      const days = sec / 86400;
+      return days >= 10 ? `${Math.round(days)}d` : `${Math.round(days * 10) / 10}d`;
+    }
+
+    function fmtAbsTime(ts) {
+      if (!ts) return '—';
+      const d = new Date(Number(ts) * 1000);
+      return Number.isNaN(d.getTime()) ? '—' : d.toLocaleString();
+    }
+
+    function renderInlineMd(escapedText) {
+      const codeSlots = [];
+      let s = escapedText.replace(/`([^`\n]+)`/g, (_, code) => {
+        const idx = codeSlots.length;
+        codeSlots.push(`<code>${code}</code>`);
+        return `\u0000CODE${idx}\u0000`;
+      });
+      // Markdown links [label](https://...) — strictly http(s)
+      s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, lbl, url) =>
+        `<a href="${url}" target="_blank" rel="noopener noreferrer">${lbl}</a>`
+      );
+      // Bare https:// links (avoid already linked href="...")
+      s = s.replace(/(^|[\s(>])(https?:\/\/[^\s<)]+)/g, (_, pre, url) => {
+        const clean = url.replace(/[.,;:!?]+$/, '');
+        const trail = url.slice(clean.length);
+        return `${pre}<a href="${clean}" target="_blank" rel="noopener noreferrer">${clean}</a>${trail}`;
+      });
+      s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+      s = s.replace(/(^|[^\w*])\*([^*\n]+)\*(?!\w)/g, '$1<em>$2</em>');
+      s = s.replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codeSlots[Number(idx)] || '');
+      return s;
+    }
+
+    function renderMarkdown(raw) {
+      const text = String(raw ?? '').replace(/\r\n?/g, '\n').trim();
+      if (!text) return '';
+      const escaped = esc(text);
+      const codeBlocks = [];
+      const withPlaceholders = escaped.replace(/```[^\n]*\n([\s\S]*?)```/g, (_, code) => {
+        const idx = codeBlocks.length;
+        codeBlocks.push(`<pre class="md-code"><code>${code.replace(/\n$/, '')}</code></pre>`);
+        return `\n\u0000BLOCK${idx}\u0000\n`;
+      });
+
+      const lines = withPlaceholders.split('\n');
+      const out = [];
+      let listType = null;
+      let paraBuf = [];
+
+      const flushPara = () => {
+        if (!paraBuf.length) return;
+        out.push(`<p>${renderInlineMd(paraBuf.join('<br>'))}</p>`);
+        paraBuf = [];
+      };
+      const closeList = () => {
+        if (!listType) return;
+        out.push(listType === 'ul' ? '</ul>' : '</ol>');
+        listType = null;
+      };
+
+      for (const line of lines) {
+        const trimmed = line.trim();
+        const blockMatch = trimmed.match(/^\u0000BLOCK(\d+)\u0000$/);
+        if (blockMatch) {
+          flushPara();
+          closeList();
+          out.push(codeBlocks[Number(blockMatch[1])] || '');
+          continue;
+        }
+        if (!trimmed) {
+          flushPara();
+          closeList();
+          continue;
+        }
+        const hMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+        if (hMatch) {
+          flushPara();
+          closeList();
+          const lvl = Math.min(5, hMatch[1].length + 2);
+          out.push(`<h${lvl}>${renderInlineMd(hMatch[2])}</h${lvl}>`);
+          continue;
+        }
+        const ulMatch = trimmed.match(/^[-*]\s+(.+)$/);
+        if (ulMatch) {
+          flushPara();
+          if (listType !== 'ul') {
+            closeList();
+            out.push('<ul>');
+            listType = 'ul';
+          }
+          out.push(`<li>${renderInlineMd(ulMatch[1])}</li>`);
+          continue;
+        }
+        const olMatch = trimmed.match(/^\d+\.\s+(.+)$/);
+        if (olMatch) {
+          flushPara();
+          if (listType !== 'ol') {
+            closeList();
+            out.push('<ol>');
+            listType = 'ol';
+          }
+          out.push(`<li>${renderInlineMd(olMatch[1])}</li>`);
+          continue;
+        }
+        closeList();
+        paraBuf.push(trimmed);
+      }
+      flushPara();
+      closeList();
+      return out.join('');
+    }
+
+    function getHarnessCatalog() {
+      if (currentHarnesses.length) {
+        return currentHarnesses.map((h) => ({
+          id: h.id,
+          name: h.name,
+          type: h.agent_type || 'cli',
+          adapter: h.adapter || 'custom',
+          default_cmd: h.default_cmd || '',
+          desc: h.description || '',
+          builtin: Boolean(h.builtin),
+        }));
+      }
+      return AGENT_CATALOG;
+    }
+
+    function syncLanesDatalist() {
+      const dl = document.getElementById('lanes-datalist');
+      if (!dl) return;
+      const seen = new Set();
+      const opts = [];
+      for (const ln of currentLanes) {
+        if (!seen.has(ln.name)) {
+          seen.add(ln.name);
+          const lbl = ln.display_name && ln.display_name !== ln.name ? `${ln.display_name}` : ln.description || '';
+          opts.push(`<option value="${esc(ln.name)}"${lbl ? ` label="${esc(lbl)}"` : ''}></option>`);
+        }
+      }
+      for (const t of currentTasks) {
+        if (t.role && !seen.has(t.role)) {
+          seen.add(t.role);
+          opts.push(`<option value="${esc(t.role)}"></option>`);
+        }
+      }
+      dl.innerHTML = opts.join('');
     }
 
     async function api(method, path, body = null) {
@@ -892,6 +1303,7 @@ Authorization: Bearer abt_<your-scoped-token>`;
         return `<button type="button" class="mobile-col-btn" data-mobile-col="${status}" aria-pressed="${pressed}">${label} (${count})</button>`;
       }).join('');
 
+      const laneColors = Object.fromEntries(currentLanes.filter((l) => l.color).map((l) => [l.name, l.color]));
       const grid = document.getElementById('kanban-grid');
       grid.dataset.cols = String(activeColumns.length);
       grid.innerHTML = activeColumns.map(([status, label]) => {
@@ -900,13 +1312,59 @@ Authorization: Bearer abt_<your-scoped-token>`;
         const visibleItems = items.slice(0, colLimit);
         const cards = visibleItems.map((t) => {
           const tierTone = t.tier === 'gate' ? 'warn' : 'ok';
+          const laneColor = laneColors[t.role] || '';
+          const safeColor = /^#[0-9a-fA-F]{3,8}$/.test(laneColor) ? laneColor : '';
+          const swatch = safeColor ? `<span class="lane-swatch" style="background:${safeColor}"></span>` : '';
+
+          let previewTxt = '';
+          if (t.status === 'review' && t.latest_handoff_conclusion) {
+            previewTxt = t.latest_handoff_conclusion;
+          } else if (t.status === 'blocked' && (t.block_reason || t.block_kind)) {
+            previewTxt = `${t.block_kind || 'blocked'}: ${t.block_reason || ''}`;
+          }
+          const previewHtml = previewTxt ? `<p class="task-preview" title="${esc(previewTxt)}">${esc(previewTxt)}</p>` : '';
+
+          let timingTxt = `opened ${fmtCompactAge(t.age_sec)} ago`;
+          if (t.status === 'ready') {
+            const idleStr = Number(t.idle_sec || 0) >= 86400 ? `${t.days_idle ?? 0}d` : fmtCompactAge(t.idle_sec);
+            timingTxt = `opened ${fmtCompactAge(t.age_sec)} ago · idle ${idleStr}`;
+          } else if (t.status === 'review') {
+            timingTxt = `in review ${fmtCompactAge(t.in_status_sec)}`;
+          } else if (t.status === 'blocked') {
+            timingTxt = `blocked ${fmtCompactAge(t.in_status_sec)}`;
+          } else if (t.status === 'running') {
+            timingTxt = `running ${fmtCompactAge(t.in_status_sec)}`;
+          } else if (t.status === 'done') {
+            timingTxt = `done ${fmtCompactAge(t.in_status_sec)} ago`;
+          } else if (t.status === 'archived') {
+            timingTxt = `archived ${fmtCompactAge(t.in_status_sec)} ago`;
+          }
+
+          const lastActTitle = `Last activity: ${fmtAbsTime(t.last_activity_at)}`;
+          const stalePill = (t.stale_level === 'warn' || t.stale_level === 'danger')
+            ? `<span class="pill" data-tone="${esc(t.stale_level)}" title="${esc(lastActTitle)}">${
+              t.status === 'running' ? 'hb stale' : `idle ${esc(t.days_idle ?? 0)}d`
+            }</span>`
+            : '';
+          const cCnt = Number(t.comment_count || 0);
+          const hCnt = Number(t.handoff_count || 0);
+          const countsHtml = (cCnt || hCnt)
+            ? `<span class="task-foot-counts">${cCnt ? `<span title="${cCnt} comment(s)">💬 ${cCnt}</span>` : ''}${hCnt ? `<span title="${hCnt} handoff(s)">⇄ ${hCnt}</span>` : ''}</span>`
+            : '';
+
           return `<button type="button" class="task-card" data-task-id="${esc(t.id)}">
             <p class="task-title">${esc(t.title)}</p>
             <div class="task-meta">
-              <span class="pill">${esc(t.role)}</span>
+              <span class="pill">${swatch}${esc(t.role)}</span>
               <span class="pill" data-tone="${tierTone}">${esc(t.tier)}</span>
               <span>p${esc(t.priority)}</span>
               ${t.harness ? `<span>@${esc(t.harness)}</span>` : ''}
+            </div>
+            ${previewHtml}
+            <div class="task-foot" title="${esc(lastActTitle)}">
+              <span>${esc(timingTxt)}</span>
+              ${stalePill}
+              ${countsHtml}
             </div>
           </button>`;
         }).join('') || `<div style="font-size:0.78rem;color:var(--muted);padding:0.4rem">Empty</div>`;
@@ -925,6 +1383,45 @@ Authorization: Bearer abt_<your-scoped-token>`;
       }).join('');
       document.getElementById('board-summary').textContent = `${filtered.length} task(s)`;
       document.getElementById('welcome-box').hidden = !(currentTasks.length === 0 && isAdmin);
+
+      const staleBtn = document.getElementById('btn-stale-sweep');
+      if (staleBtn) {
+        const staleTasks = currentTasks.filter((t) => t.stale_level === 'warn' || t.stale_level === 'danger');
+        if (staleTasks.length > 0) {
+          const hasDanger = staleTasks.some((t) => t.stale_level === 'danger');
+          staleBtn.dataset.tone = hasDanger ? 'danger' : 'warn';
+          staleBtn.textContent = `Stale: ${staleTasks.length}${isAdmin ? ' · Sweep' : ''}`;
+          staleBtn.hidden = false;
+        } else {
+          staleBtn.hidden = true;
+        }
+      }
+    }
+
+    function renderWorkerMetaPills(meta) {
+      if (!meta || typeof meta !== 'object') return '';
+      const pills = [];
+      if (meta.cgroup_version != null) {
+        pills.push(`<span class="pill" data-tone="${Number(meta.cgroup_version) >= 2 ? 'ok' : ''}" title="Host cgroup hierarchy">cg v${esc(meta.cgroup_version)}</span>`);
+      }
+      if (meta.swap_total_mb != null) {
+        const gb = (Number(meta.swap_total_mb) / 1024).toFixed(1);
+        pills.push(`<span class="pill" data-tone="${Number(meta.swap_total_mb) === 0 ? 'warn' : ''}" title="Total swap configured">swap ${gb}G</span>`);
+      }
+      if (meta.avmc_tier) {
+        pills.push(`<span class="pill" title="avmc memory tier">avmc:${esc(meta.avmc_tier)}</span>`);
+      }
+      if (meta.avmc_open_issues != null) {
+        const n = Number(meta.avmc_open_issues);
+        pills.push(`<span class="pill" data-tone="${n > 0 ? 'warn' : 'ok'}" title="Open avmc host issues">avmc issues:${n}</span>`);
+      }
+      if (meta.node_heap_cap_mb != null) {
+        pills.push(`<span class="pill" title="NODE_OPTIONS max-old-space-size">heap ${esc(meta.node_heap_cap_mb)}M</span>`);
+      }
+      if (meta.agy_bin) {
+        pills.push(`<span class="pill" data-tone="${meta.agy_bin === 'agy-headless' ? 'ok' : ''}" title="Detected AGY binary">${esc(meta.agy_bin)}</span>`);
+      }
+      return pills.length ? `<div class="telemetry-pills">${pills.join('')}</div>` : '';
     }
 
     function renderWorkers(workers) {
@@ -944,6 +1441,7 @@ Authorization: Bearer abt_<your-scoped-token>`;
         const rolesTxt = (w.roles || []).join(', ');
         const fbTxt = (w.fallbacks || []).length ? ` -> ${(w.fallbacks || []).join(', ')}` : '';
         const memTxt = w.mem_avail_mb != null ? `${esc(w.mem_avail_mb)} MiB` : '—';
+        const metaPills = renderWorkerMetaPills(w.meta);
         const toggleLabel = w.paused ? 'Resume' : 'Pause';
         const controls = isAdmin
           ? `<div style="display:flex;gap:0.3rem;flex-wrap:wrap">
@@ -953,7 +1451,7 @@ Authorization: Bearer abt_<your-scoped-token>`;
              </div>`
           : '—';
         return `<tr>
-          <td><strong>${esc(w.id)}</strong><br><span class="mono" style="font-size:0.72rem;color:var(--muted)">${esc(w.hostname)}</span></td>
+          <td><strong>${esc(w.id)}</strong><br><span class="mono" style="font-size:0.72rem;color:var(--muted)">${esc(w.hostname)}</span>${metaPills}</td>
           <td><span class="pill">${esc(typeLabels[atype] || atype)}</span></td>
           <td><span class="pill" data-tone="${tone}"><span class="dot"></span>${esc(w.status)}</span></td>
           <td class="mono">${esc(w.harness)}</td>
@@ -966,10 +1464,68 @@ Authorization: Bearer abt_<your-scoped-token>`;
       }).join('');
     }
 
+    function renderLanes(lanes) {
+      currentLanes = lanes || [];
+      syncLanesDatalist();
+      const tbody = document.getElementById('lanes-tbody');
+      if (!tbody) return;
+      if (!currentLanes.length) {
+        tbody.innerHTML = `<tr><td colspan="6" style="color:var(--muted);text-align:center;padding:0.75rem">No lanes configured yet.</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = currentLanes.map((ln) => {
+        const safeColor = /^#[0-9a-fA-F]{3,8}$/.test(ln.color || '') ? ln.color : '';
+        const swatch = safeColor ? `<span class="lane-swatch" style="background:${safeColor}"></span>` : '';
+        const aliasesHtml = (ln.aliases || []).length
+          ? (ln.aliases || []).map((a) => `<span class="pill">${esc(a)}</span>`).join(' ')
+          : '<span style="color:var(--muted)">—</span>';
+        const actions = isAdmin
+          ? `<div style="display:flex;gap:0.3rem;flex-wrap:wrap">
+               <button type="button" class="btn btn-sm" data-edit-lane="${esc(ln.name)}">Edit</button>
+               <button type="button" class="btn btn-sm btn-danger" data-delete-lane="${esc(ln.name)}">Delete</button>
+             </div>`
+          : '—';
+        return `<tr>
+          <td>${swatch}<strong>${esc(ln.name)}</strong>${ln.display_name && ln.display_name !== ln.name ? `<br><span style="font-size:0.72rem;color:var(--muted)">${esc(ln.display_name)}</span>` : ''}</td>
+          <td>${aliasesHtml}</td>
+          <td><span class="pill" data-tone="${ln.default_tier === 'gate' ? 'warn' : 'ok'}">${esc(ln.default_tier)}</span></td>
+          <td class="mono">${esc(ln.min_mem_mb ?? 512)} MiB</td>
+          <td style="font-size:0.78rem;color:var(--muted)">${esc(ln.description || '—')}</td>
+          <td>${actions}</td>
+        </tr>`;
+      }).join('');
+    }
+
+    function renderHarnesses(harnesses) {
+      currentHarnesses = harnesses || [];
+      populateAgentSelect();
+      const tbody = document.getElementById('harnesses-tbody');
+      if (!tbody) return;
+      const list = getHarnessCatalog();
+      const typeLabels = { cli: 'CLI', gui: 'GUI / IDE', cloud: 'Cloud' };
+      tbody.innerHTML = list.map((h) => {
+        const actions = isAdmin
+          ? `<div style="display:flex;gap:0.3rem;flex-wrap:wrap">
+               <button type="button" class="btn btn-sm" data-edit-harness="${esc(h.id)}">Edit</button>
+               ${h.builtin ? '' : `<button type="button" class="btn btn-sm btn-danger" data-delete-harness="${esc(h.id)}">Delete</button>`}
+             </div>`
+          : '—';
+        return `<tr>
+          <td class="mono"><strong>${esc(h.id)}</strong>${h.builtin ? ' <span class="pill" style="font-size:0.64rem">built-in</span>' : ''}</td>
+          <td>${esc(h.name)}</td>
+          <td><span class="pill">${esc(typeLabels[h.type] || h.type)}</span></td>
+          <td class="mono">${esc(h.adapter || 'custom')}${h.default_cmd ? `<br><span style="font-size:0.72rem;color:var(--muted)">${esc(h.default_cmd)}</span>` : ''}</td>
+          <td style="font-size:0.78rem;color:var(--muted)">${esc(h.desc || '—')}</td>
+          <td>${actions}</td>
+        </tr>`;
+      }).join('');
+    }
+
     function populateAgentSelect() {
       const sel = document.getElementById('aw-harness');
       const prev = sel.value;
-      const list = awTypeFilter === 'all' ? AGENT_CATALOG : AGENT_CATALOG.filter((a) => a.type === awTypeFilter);
+      const catalog = getHarnessCatalog();
+      const list = awTypeFilter === 'all' ? catalog : catalog.filter((a) => a.type === awTypeFilter);
       const groups = [
         ['cli', 'CLI Pull-Workers'],
         ['gui', 'GUI / IDE Agents'],
@@ -978,7 +1534,7 @@ Authorization: Bearer abt_<your-scoped-token>`;
       sel.innerHTML = groups.map(([t, lbl]) => {
         const items = list.filter((a) => a.type === t);
         if (!items.length) return '';
-        return `<optgroup label="${lbl}">${items.map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join('')}</optgroup>`;
+        return `<optgroup label="${lbl}">${items.map((a) => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join('')}</optgroup>`;
       }).join('');
       if (list.some((a) => a.id === prev)) sel.value = prev;
       updateAgentDesc();
@@ -986,12 +1542,14 @@ Authorization: Bearer abt_<your-scoped-token>`;
 
     function updateAgentDesc() {
       const id = document.getElementById('aw-harness').value;
-      const item = AGENT_CATALOG.find((a) => a.id === id) || AGENT_CATALOG[0];
+      const catalog = getHarnessCatalog();
+      const item = catalog.find((a) => a.id === id) || catalog[0];
       document.getElementById('aw-agent-desc').textContent = item ? item.desc : '';
     }
 
-    function buildConnectionSnippets(agent, url, token, label, roles) {
-      const cliSnippet = `bash worker-install.sh --url "${url}" --token "${token}" --worker-id "${label}" --role "${roles}" --harness "${agent.id}"`;
+    function buildConnectionSnippets(agent, url, token, label, roles, withAvmc = false) {
+      const avmcFlag = withAvmc ? ' --with-avmc' : '';
+      const cliSnippet = `bash worker-install.sh --url "${url}" --token "${token}" --worker-id "${label}" --role "${roles}" --harness "${agent.id}"${avmcFlag}`;
       const stdioSnippet = JSON.stringify({
         mcpServers: {
           'agent-board': {
@@ -1055,36 +1613,117 @@ Authorization: Bearer abt_<your-scoped-token>`;
       const d = await api('GET', `/api/tasks/${encodeURIComponent(taskId)}`);
       const t = d.task;
       document.getElementById('td-title').textContent = `${t.id}: ${t.title}`;
-      const commentsHtml = (d.comments || []).map((c) =>
-        `<div style="padding:0.5rem 0.65rem;border:1px solid var(--border);border-radius:8px;background:var(--surface-2)">
-          <div class="mono" style="font-size:0.72rem;color:var(--muted)">${esc(c.author)}</div>
-          <div style="font-size:0.82rem;white-space:pre-wrap">${esc(c.body)}</div>
-        </div>`
-      ).join('') || '<p style="font-size:0.8rem;color:var(--muted)">No comments yet.</p>';
 
-      const handoffsHtml = (d.handoffs || []).map((h) =>
-        `<div style="padding:0.6rem 0.75rem;border:1px solid var(--accent);border-radius:8px;background:var(--surface-2);font-size:0.8rem">
-          <strong>Handoff by ${esc(h.author)} (${esc(h.harness)})</strong>
-          <p style="margin:0.3rem 0"><b>Observation:</b> ${esc(h.observation)}</p>
-          <p style="margin:0.3rem 0"><b>Conclusion:</b> ${esc(h.conclusion)}</p>
-          ${h.verification_method ? `<p style="margin:0.3rem 0"><b>Verification:</b> ${esc(h.verification_method)}</p>` : ''}
-        </div>`
-      ).join('');
+      const auditRe = /^\[(Completed|Blocked|Approved|Requeued|Archived|Unarchived|stale-sweep)\b/i;
+      const commentsHtml = (d.comments || []).map((c) => {
+        const isAudit = auditRe.test((c.body || '').trim());
+        const tsStr = fmtAbsTime(c.created_at);
+        return `<div class="comment-item${isAudit ? ' comment-audit' : ''}">
+          <div class="comment-head">
+            <span>${esc(c.author)}</span>
+            <span title="${esc(tsStr)}">${esc(tsStr)}</span>
+          </div>
+          <div style="font-size:${isAudit ? '0.77rem' : '0.84rem'};line-height:1.45">${isAudit ? esc(c.body) : renderMarkdown(c.body)}</div>
+        </div>`;
+      }).join('') || '<p style="font-size:0.8rem;color:var(--muted)">No comments yet.</p>';
+
+      const handoffsHtml = (d.handoffs || []).map((h) => {
+        const verifiedLine = h.verified_at
+          ? `<p style="font-size:0.74rem;color:var(--ok)"><strong>Verified (${esc(h.verify_outcome || 'approved')}):</strong> by ${esc(h.verified_by || 'admin')} at ${esc(fmtAbsTime(h.verified_at))}${h.verify_notes ? ` — ${esc(h.verify_notes)}` : ''}</p>`
+          : '';
+        return `<div class="handoff-card">
+          <div class="handoff-head">
+            <strong>Handoff by ${esc(h.author)} (${esc(h.harness)})</strong>
+            <span class="mono" style="font-size:0.72rem;color:var(--muted)">${esc(fmtAbsTime(h.created_at))}</span>
+          </div>
+          <p><strong>Observation:</strong> ${renderInlineMd(esc(h.observation))}</p>
+          <p><strong>Conclusion:</strong> ${renderInlineMd(esc(h.conclusion))}</p>
+          ${h.verification_method ? `<p><strong>Verification:</strong> ${renderInlineMd(esc(h.verification_method))}</p>` : ''}
+          ${h.caveats ? `<p><strong>Caveats:</strong> ${renderInlineMd(esc(h.caveats))}</p>` : ''}
+          ${h.artifacts ? `<p><strong>Artifacts:</strong> ${renderInlineMd(esc(h.artifacts))}</p>` : ''}
+          ${h.logic_chain ? `<p><strong>Logic Chain:</strong> ${renderInlineMd(esc(h.logic_chain))}</p>` : ''}
+          ${verifiedLine}
+        </div>`;
+      }).join('');
+
+      let calloutHtml = '';
+      if (t.status === 'review') {
+        const latestHo = (d.handoffs || [])[0];
+        const summary = latestHo ? latestHo.conclusion : (t.latest_handoff_conclusion || 'Ready for human/admin review.');
+        calloutHtml = `<div class="callout-banner" data-tone="review">
+          <strong>Awaiting Review (${esc(fmtCompactAge(t.in_status_sec))})</strong>
+          <span>${renderInlineMd(esc(summary))}</span>
+        </div>`;
+      } else if (t.status === 'blocked') {
+        calloutHtml = `<div class="callout-banner" data-tone="blocked">
+          <strong>Blocked (${esc(t.block_kind || 'needs_input')} · ${esc(fmtCompactAge(t.in_status_sec))})</strong>
+          <span style="white-space:pre-wrap">${renderInlineMd(esc(t.block_reason || 'Action needed to unblock this card.'))}</span>
+        </div>`;
+      }
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      const timingParts = [
+        `<span title="${esc(fmtAbsTime(t.created_at))}">Opened: <strong>${esc(fmtCompactAge(t.age_sec))} ago</strong></span>`,
+        `<span>In ${esc(t.status)}: <strong>${esc(fmtCompactAge(t.in_status_sec))}</strong></span>`,
+        `<span title="Last activity: ${esc(fmtAbsTime(t.last_activity_at))}">Idle: <strong>${esc(t.days_idle ?? 0)}d</strong>${t.stale_level && t.stale_level !== 'ok' ? ` <span class="pill" data-tone="${esc(t.stale_level)}" style="padding:0.05rem 0.4rem;font-size:0.66rem">${esc(t.stale_level)}</span>` : ''}</span>`,
+      ];
+      if (t.status === 'running' && t.lease_expires_at) {
+        const rem = Number(t.lease_expires_at) - nowSec;
+        timingParts.push(`<span title="Lease expires: ${esc(fmtAbsTime(t.lease_expires_at))}">Lease: <strong>${rem > 0 ? `${esc(fmtDur(rem))} left` : 'expired'}</strong></span>`);
+      }
+      if (t.completed_at) {
+        timingParts.push(`<span title="${esc(fmtAbsTime(t.completed_at))}">Completed: <strong>${esc(new Date(Number(t.completed_at) * 1000).toLocaleDateString())}</strong></span>`);
+      }
+      if (t.archived_at) {
+        timingParts.push(`<span title="${esc(fmtAbsTime(t.archived_at))}">Archived: <strong>${esc(new Date(Number(t.archived_at) * 1000).toLocaleDateString())}</strong></span>`);
+      }
+
+      const runs = d.runs || [];
+      const runsHtml = runs.length
+        ? `<details class="tip-box">
+            <summary>Execution Runs (${runs.length})</summary>
+            <div style="display:grid;gap:0.35rem;margin-block-start:0.5rem">
+              ${runs.map((r) => `<div class="mono" style="font-size:0.74rem;padding:0.35rem 0.5rem;border:1px solid var(--border);border-radius:6px">
+                #${esc(r.id)} · ${esc(r.worker_id || 'worker')} (${esc(r.harness || '?')}) · <strong>${esc(r.outcome || 'running')}</strong>
+                · started ${esc(fmtAbsTime(r.started_at))}${r.ended_at ? ` · ended ${esc(fmtAbsTime(r.ended_at))}` : ''}
+                ${r.notes ? `<div style="color:var(--muted);margin-top:0.2rem">${esc(r.notes)}</div>` : ''}
+              </div>`).join('')}
+            </div>
+          </details>`
+        : '';
+
+      const deadEnds = d.dead_ends || [];
+      const deadEndsHtml = deadEnds.length
+        ? `<details class="tip-box">
+            <summary>Dead Ends (${deadEnds.length})</summary>
+            <div style="display:grid;gap:0.35rem;margin-block-start:0.5rem">
+              ${deadEnds.map((de) => `<div style="font-size:0.78rem;padding:0.4rem 0.55rem;border:1px solid var(--border);border-radius:6px">
+                <div class="mono" style="font-size:0.7rem;color:var(--muted)">${esc(de.author || 'agent')} (${esc(de.harness || '?')}) · ${esc(fmtAbsTime(de.created_at))}</div>
+                <div><strong>Approach:</strong> ${esc(de.approach)}</div>
+                <div><strong>Why failed:</strong> ${esc(de.why_failed)}</div>
+                ${de.evidence ? `<div style="color:var(--muted)"><strong>Evidence:</strong> ${esc(de.evidence)}</div>` : ''}
+              </div>`).join('')}
+            </div>
+          </details>`
+        : '';
 
       document.getElementById('td-body').innerHTML = `
+        ${calloutHtml}
         <div class="task-meta">
           <span class="pill">${esc(t.status)}</span>
           <span class="pill">${esc(t.role)}</span>
-          <span class="pill">${esc(t.tier)}</span>
+          <span class="pill" data-tone="${t.tier === 'gate' ? 'warn' : 'ok'}">${esc(t.tier)}</span>
           <span>priority ${esc(t.priority)}</span>
+          ${t.repo ? `<span>repo: ${esc(t.repo)}</span>` : ''}
           ${t.worker_id ? `<span>worker: ${esc(t.worker_id)}</span>` : ''}
-          ${t.archived_at ? `<span>archived: ${esc(new Date(Number(t.archived_at) * 1000).toLocaleDateString())}</span>` : ''}
         </div>
-        ${t.body ? `<pre class="codebox">${esc(t.body)}</pre>` : ''}
-        ${t.acceptance ? `<p style="margin:0;font-size:0.82rem"><strong>Acceptance:</strong> ${esc(t.acceptance)}</p>` : ''}
-        ${t.block_reason ? `<p style="margin:0;font-size:0.82rem;color:var(--danger)"><strong>Blocked (${esc(t.block_kind)}):</strong> ${esc(t.block_reason)}</p>` : ''}
+        <div class="timing-strip">${timingParts.join('')}</div>
+        ${t.body ? `<div class="md-prose">${renderMarkdown(t.body)}</div>` : ''}
+        ${t.acceptance ? `<p style="margin:0;font-size:0.83rem"><strong>Acceptance:</strong> ${renderInlineMd(esc(t.acceptance))}</p>` : ''}
         ${handoffsHtml}
-        <div><strong style="font-size:0.82rem">Comments</strong><div style="display:grid;gap:0.45rem;margin-top:0.4rem">${commentsHtml}</div></div>
+        ${runsHtml}
+        ${deadEndsHtml}
+        <div><strong style="font-size:0.82rem">Comments (${(d.comments || []).length})</strong><div style="display:grid;gap:0.45rem;margin-top:0.4rem">${commentsHtml}</div></div>
         <div class="field">
           <label for="td-comment-input">Add Comment</label>
           <div style="display:flex;gap:0.5rem">
@@ -1182,6 +1821,8 @@ Authorization: Bearer abt_<your-scoped-token>`;
         }
         document.getElementById('tokens-card').hidden = !isAdmin;
         document.getElementById('btn-add-worker').hidden = !isAdmin;
+        document.getElementById('btn-add-lane').hidden = !isAdmin;
+        document.getElementById('btn-add-harness').hidden = !isAdmin;
         const updatePill = document.getElementById('update-pill');
         if (me.update && me.update.update_available) {
           updatePill.textContent = `Update ${me.update.latest} available`;
@@ -1192,8 +1833,15 @@ Authorization: Bearer abt_<your-scoped-token>`;
         }
 
         const tasksUrl = showArchived ? '/api/tasks?include_archived=1&limit=500' : '/api/tasks';
-        const [tRes, wRes] = await Promise.all([api('GET', tasksUrl), api('GET', '/api/workers')]);
+        const [tRes, wRes, lRes, hRes] = await Promise.all([
+          api('GET', tasksUrl),
+          api('GET', '/api/workers'),
+          api('GET', '/api/lanes').catch(() => ({ lanes: [] })),
+          api('GET', '/api/harnesses').catch(() => ({ harnesses: [] })),
+        ]);
         currentTasks = tRes.tasks || [];
+        renderLanes(lRes.lanes || []);
+        renderHarnesses(hRes.harnesses || []);
         renderBoard();
         renderWorkers(wRes.workers || []);
         if (isAdmin) {
@@ -1279,8 +1927,19 @@ Authorization: Bearer abt_<your-scoped-token>`;
         const s = await api('GET', '/api/standup?hours=24');
         const c = s.counts;
         const w = s.workers;
-        const listHtml = (items, empty) => items.length
-          ? `<ul style="margin:0.35rem 0 0;padding-inline-start:1.2rem;display:grid;gap:0.25rem">${items.map((t) => `<li><code>${esc(t.id)}</code> <span class="pill">${esc(t.role)}</span> ${esc(t.title)}</li>`).join('')}</ul>`
+        const listHtml = (items, empty, mode = '') => items.length
+          ? `<ul style="margin:0.35rem 0 0;padding-inline-start:1.2rem;display:grid;gap:0.3rem">${items.map((t) => {
+              const tone = t.stale_level && t.stale_level !== 'ok' ? ` data-tone="${esc(t.stale_level)}"` : '';
+              let ageBadge = '';
+              if (mode === 'review') {
+                ageBadge = ` <span class="pill"${tone} title="Last activity: ${esc(fmtAbsTime(t.last_activity_at))}">in review ${esc(fmtCompactAge(t.in_status_sec))}</span>`;
+              } else if (mode === 'blocked') {
+                ageBadge = ` <span class="pill"${tone} title="Last activity: ${esc(fmtAbsTime(t.last_activity_at))}">idle ${esc(t.days_idle ?? 0)}d</span>`;
+              } else if (t.days_idle != null && t.stale_level && t.stale_level !== 'ok') {
+                ageBadge = ` <span class="pill"${tone}>idle ${esc(t.days_idle)}d</span>`;
+              }
+              return `<li><code>${esc(t.id)}</code> <span class="pill">${esc(t.role)}</span> ${esc(t.title)}${ageBadge}</li>`;
+            }).join('')}</ul>`
           : `<p class="desc" style="margin-block-start:0.25rem">${empty}</p>`;
         body.innerHTML = `
           <div style="display:flex;flex-wrap:wrap;gap:0.4rem">
@@ -1293,8 +1952,8 @@ Authorization: Bearer abt_<your-scoped-token>`;
             <span class="pill" style="margin-inline-start:auto">Workers ${w.online}/${w.total} online</span>
           </div>
           <div><strong>Completed (last ${s.window_hours}h): ${s.completed_recent.length}</strong>${listHtml(s.completed_recent, 'No tasks completed in this window.')}</div>
-          <div><strong>Awaiting Review: ${s.in_review.length}</strong>${listHtml(s.in_review, 'Nothing awaiting review.')}</div>
-          <div><strong>Blocked: ${s.blocked.length}</strong>${listHtml(s.blocked, 'No blocked tasks.')}</div>
+          <div><strong>Awaiting Review: ${s.in_review.length}</strong>${listHtml(s.in_review, 'Nothing awaiting review.', 'review')}</div>
+          <div><strong>Blocked: ${s.blocked.length}</strong>${listHtml(s.blocked, 'No blocked tasks.', 'blocked')}</div>
         `;
       } catch (err) {
         body.textContent = `Error loading standup: ${err.message}`;
@@ -1509,7 +2168,23 @@ Authorization: Bearer abt_<your-scoped-token>`;
       });
     });
 
+    function renderMintedSnippets() {
+      if (!lastMintedWorkerCtx) return;
+      const { agent, token, label, roles } = lastMintedWorkerCtx;
+      const withAvmc = Boolean(document.getElementById('aw-with-avmc')?.checked);
+      const snips = buildConnectionSnippets(agent, publicUrl, token, label, roles, withAvmc);
+      document.getElementById('aw-token-out').textContent = token;
+      document.getElementById('aw-primary-label').textContent = snips.primaryLabel;
+      document.getElementById('aw-primary-out').textContent = snips.primaryOut;
+      document.getElementById('aw-alt-cli').textContent = snips.cliSnippet;
+      document.getElementById('aw-alt-stdio').textContent = snips.stdioSnippet;
+      document.getElementById('aw-alt-http').textContent = snips.httpSnippet;
+    }
+
+    document.getElementById('aw-with-avmc').addEventListener('change', renderMintedSnippets);
+
     document.getElementById('btn-add-worker').addEventListener('click', () => {
+      lastMintedWorkerCtx = null;
       document.getElementById('aw-result').hidden = true;
       document.getElementById('aw-other-methods').open = false;
       document.getElementById('aw-status').textContent = '';
@@ -1523,22 +2198,217 @@ Authorization: Bearer abt_<your-scoped-token>`;
       const harness = document.getElementById('aw-harness').value;
       const roles = document.getElementById('aw-roles').value.trim();
       const admin = document.getElementById('aw-admin').value === '1';
-      const agent = AGENT_CATALOG.find((a) => a.id === harness) || { id: harness, name: harness, type: 'cli' };
+      const catalog = getHarnessCatalog();
+      const agent = catalog.find((a) => a.id === harness) || { id: harness, name: harness, type: 'cli' };
       try {
         const res = await api('POST', '/api/tokens', { label, harness, roles, admin });
-        const snips = buildConnectionSnippets(agent, publicUrl, res.token, label, roles);
-        document.getElementById('aw-token-out').textContent = res.token;
-        document.getElementById('aw-primary-label').textContent = snips.primaryLabel;
-        document.getElementById('aw-primary-out').textContent = snips.primaryOut;
-        document.getElementById('aw-alt-cli').textContent = snips.cliSnippet;
-        document.getElementById('aw-alt-stdio').textContent = snips.stdioSnippet;
-        document.getElementById('aw-alt-http').textContent = snips.httpSnippet;
+        lastMintedWorkerCtx = { agent, token: res.token, label, roles };
+        renderMintedSnippets();
         document.getElementById('aw-result').hidden = false;
         document.getElementById('aw-status').textContent = 'Scoped token issued.';
         showToast(`Minted token for ${label}`);
         await refreshAll();
       } catch (err) {
         document.getElementById('aw-status').textContent = err.message;
+      }
+    });
+
+    // Lanes CRUD
+    document.getElementById('btn-add-lane').addEventListener('click', () => {
+      document.getElementById('ln-mode').value = 'create';
+      document.getElementById('ln-title').textContent = 'Add Lane / Role';
+      document.getElementById('ln-name').value = '';
+      document.getElementById('ln-name').disabled = false;
+      document.getElementById('ln-display').value = '';
+      document.getElementById('ln-aliases').value = '';
+      document.getElementById('ln-color').value = '';
+      document.getElementById('ln-tier').value = 'notify';
+      document.getElementById('ln-min-mem').value = '512';
+      document.getElementById('ln-stale-warn').value = '';
+      document.getElementById('ln-desc').value = '';
+      document.getElementById('ln-prompt').value = '';
+      document.getElementById('ln-status').textContent = '';
+      document.getElementById('lane-dialog').showModal();
+    });
+
+    document.getElementById('lanes-tbody').addEventListener('click', async (e) => {
+      const editBtn = e.target.closest('[data-edit-lane]');
+      if (editBtn) {
+        const ln = currentLanes.find((x) => x.name === editBtn.dataset.editLane);
+        if (!ln) return;
+        document.getElementById('ln-mode').value = 'edit';
+        document.getElementById('ln-title').textContent = `Edit Lane: ${ln.name}`;
+        document.getElementById('ln-name').value = ln.name;
+        document.getElementById('ln-name').disabled = true;
+        document.getElementById('ln-display').value = ln.display_name || '';
+        document.getElementById('ln-aliases').value = (ln.aliases || []).join(', ');
+        document.getElementById('ln-color').value = ln.color || '';
+        document.getElementById('ln-tier').value = ln.default_tier || 'notify';
+        document.getElementById('ln-min-mem').value = String(ln.min_mem_mb ?? 512);
+        document.getElementById('ln-stale-warn').value = ln.stale_warn_hours != null ? String(ln.stale_warn_hours) : '';
+        document.getElementById('ln-desc').value = ln.description || '';
+        document.getElementById('ln-prompt').value = ln.default_prompt || '';
+        document.getElementById('ln-status').textContent = '';
+        document.getElementById('lane-dialog').showModal();
+        return;
+      }
+      const delBtn = e.target.closest('[data-delete-lane]');
+      if (delBtn) {
+        const name = delBtn.dataset.deleteLane;
+        try {
+          await api('DELETE', `/api/lanes/${encodeURIComponent(name)}`);
+          showToast(`Deleted lane ${name}`);
+          await refreshAll();
+        } catch (err) {
+          showToast(err.message);
+        }
+      }
+    });
+
+    document.getElementById('lane-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const mode = document.getElementById('ln-mode').value;
+      const name = document.getElementById('ln-name').value.trim();
+      const staleWarnRaw = document.getElementById('ln-stale-warn').value.trim();
+      const payload = {
+        name,
+        display_name: document.getElementById('ln-display').value.trim(),
+        aliases: document.getElementById('ln-aliases').value.split(',').map((s) => s.trim()).filter(Boolean),
+        color: document.getElementById('ln-color').value.trim(),
+        default_tier: document.getElementById('ln-tier').value,
+        min_mem_mb: Number(document.getElementById('ln-min-mem').value || 512),
+        stale_warn_hours: staleWarnRaw ? Number(staleWarnRaw) : null,
+        description: document.getElementById('ln-desc').value.trim(),
+        default_prompt: document.getElementById('ln-prompt').value,
+      };
+      try {
+        if (mode === 'edit') {
+          await api('PATCH', `/api/lanes/${encodeURIComponent(name)}`, payload);
+          showToast(`Updated lane ${name}`);
+        } else {
+          await api('POST', '/api/lanes', payload);
+          showToast(`Created lane ${name}`);
+        }
+        document.getElementById('lane-dialog').close();
+        await refreshAll();
+      } catch (err) {
+        document.getElementById('ln-status').textContent = err.message;
+      }
+    });
+
+    // Harnesses CRUD
+    document.getElementById('btn-add-harness').addEventListener('click', () => {
+      document.getElementById('hn-mode').value = 'create';
+      document.getElementById('hn-title').textContent = 'Add Harness / Adapter';
+      document.getElementById('hn-id').value = '';
+      document.getElementById('hn-id').disabled = false;
+      document.getElementById('hn-name').value = '';
+      document.getElementById('hn-type').value = 'cli';
+      document.getElementById('hn-adapter').value = 'custom';
+      document.getElementById('hn-cmd').value = '';
+      document.getElementById('hn-desc').value = '';
+      document.getElementById('hn-status').textContent = '';
+      document.getElementById('harness-dialog').showModal();
+    });
+
+    document.getElementById('harnesses-tbody').addEventListener('click', async (e) => {
+      const editBtn = e.target.closest('[data-edit-harness]');
+      if (editBtn) {
+        const h = getHarnessCatalog().find((x) => x.id === editBtn.dataset.editHarness);
+        if (!h) return;
+        document.getElementById('hn-mode').value = 'edit';
+        document.getElementById('hn-title').textContent = `Edit Harness: ${h.id}`;
+        document.getElementById('hn-id').value = h.id;
+        document.getElementById('hn-id').disabled = true;
+        document.getElementById('hn-name').value = h.name || '';
+        document.getElementById('hn-type').value = h.type || 'cli';
+        document.getElementById('hn-adapter').value = h.adapter || 'custom';
+        document.getElementById('hn-cmd').value = h.default_cmd || '';
+        document.getElementById('hn-desc').value = h.desc || '';
+        document.getElementById('hn-status').textContent = '';
+        document.getElementById('harness-dialog').showModal();
+        return;
+      }
+      const delBtn = e.target.closest('[data-delete-harness]');
+      if (delBtn) {
+        const hid = delBtn.dataset.deleteHarness;
+        try {
+          await api('DELETE', `/api/harnesses/${encodeURIComponent(hid)}`);
+          showToast(`Deleted harness ${hid}`);
+          await refreshAll();
+        } catch (err) {
+          showToast(err.message);
+        }
+      }
+    });
+
+    document.getElementById('harness-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const mode = document.getElementById('hn-mode').value;
+      const id = document.getElementById('hn-id').value.trim();
+      const payload = {
+        id,
+        name: document.getElementById('hn-name').value.trim(),
+        agent_type: document.getElementById('hn-type').value,
+        adapter: document.getElementById('hn-adapter').value.trim() || 'custom',
+        default_cmd: document.getElementById('hn-cmd').value.trim(),
+        description: document.getElementById('hn-desc').value.trim(),
+      };
+      try {
+        if (mode === 'edit') {
+          await api('PATCH', `/api/harnesses/${encodeURIComponent(id)}`, payload);
+          showToast(`Updated harness ${id}`);
+        } else {
+          await api('POST', '/api/harnesses', payload);
+          showToast(`Created harness ${id}`);
+        }
+        document.getElementById('harness-dialog').close();
+        await refreshAll();
+      } catch (err) {
+        document.getElementById('hn-status').textContent = err.message;
+      }
+    });
+
+    // Stale Card Maintenance modal
+    document.getElementById('btn-stale-sweep').addEventListener('click', async () => {
+      const dlg = document.getElementById('stale-sweep-dialog');
+      const body = document.getElementById('stale-sweep-body');
+      const foot = document.getElementById('stale-sweep-foot');
+      const staleCards = currentTasks.filter((t) => t.stale_level === 'warn' || t.stale_level === 'danger');
+      const listHtml = staleCards.map((t) =>
+        `<li><code>${esc(t.id)}</code> <span class="pill">${esc(t.status)}</span> <span class="pill" data-tone="${esc(t.stale_level)}">idle ${esc(t.days_idle ?? 0)}d</span> ${esc(t.title)}</li>`
+      ).join('');
+      body.innerHTML = `<p style="margin:0">Detected <strong>${staleCards.length}</strong> stale/aging card(s) across the board:</p>
+        <ul style="margin:0.35rem 0 0;padding-inline-start:1.2rem;display:grid;gap:0.3rem">${listHtml}</ul>
+        <div id="sw-dryrun-box" style="margin-top:0.5rem;color:var(--muted);font-size:0.8rem"></div>`;
+      foot.innerHTML = `<span class="mono" style="font-size:0.74rem;color:var(--muted)">Sweep expires untouched ready cards (&gt;7d) to blocked/needs_input</span>
+        ${isAdmin ? '<button type="button" class="btn btn-primary" id="sw-apply-btn">Expire Untouched Ready (&gt;7d)</button>' : ''}`;
+      dlg.showModal();
+      if (isAdmin) {
+        try {
+          const dry = await api('POST', '/api/maintenance/sweep', { stale_days: 7, apply: false });
+          const box = document.getElementById('sw-dryrun-box');
+          if (box) {
+            box.textContent = `Dry-run (>7d untouched in ready): ${dry.count} card(s) eligible for auto-expiry.`;
+          }
+          const applyBtn = document.getElementById('sw-apply-btn');
+          if (applyBtn) {
+            applyBtn.disabled = dry.count === 0;
+            applyBtn.onclick = async () => {
+              try {
+                const applied = await api('POST', '/api/maintenance/sweep', { stale_days: 7, apply: true });
+                dlg.close();
+                showToast(`Expired ${applied.expired_count} stale ready card(s)`);
+                await refreshAll();
+              } catch (err) {
+                showToast(err.message);
+              }
+            };
+          }
+        } catch (err) {
+          const box = document.getElementById('sw-dryrun-box');
+          if (box) box.textContent = `Sweep preview error: ${err.message}`;
+        }
       }
     });
 

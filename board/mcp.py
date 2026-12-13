@@ -318,12 +318,19 @@ MCP_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "board_create",
-        "description": "Create a new task card on the board.",
+        "description": (
+            "Create a new task card on the board. Format 'body' as concise human-readable Markdown using: "
+            "## Summary (what & why), ## Details / Constraints (key files, limits, links), and "
+            "## Decision / Action Needed (specific review or approval requested, if any)."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "title": {"type": "string"},
-                "body": {"type": "string"},
+                "body": {
+                    "type": "string",
+                    "description": "Concise Markdown using sections: ## Summary, ## Details / Constraints, ## Decision / Action Needed.",
+                },
                 "role": {"type": "string", "default": "general"},
                 "tier": {"type": "string", "enum": ["silent", "notify", "gate"], "default": "notify"},
                 "priority": {"type": "integer", "minimum": 0, "maximum": 5, "default": 1},
@@ -357,7 +364,11 @@ MCP_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "board_handoff",
-        "description": "Submit a structured handoff and transition the task to 'review'.",
+        "description": (
+            "Submit a concise human-readable structured handoff and transition the task to 'review'. "
+            "Write 'observation' (what was found/changed), 'conclusion' (1-2 sentence recommendation or decision needed), "
+            "'verification_method' (tests/checks run), plus optional 'caveats' (risks/open questions) and 'artifacts' (PR/file links)."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -449,8 +460,10 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
 
     if name == "board_list":
         req_role = args.get("role")
-        if req_role and not authorized_for_role(identity, req_role):
-            raise BoardError(f"Token not authorized for role '{req_role}'.", 403)
+        if req_role:
+            resolved_req = store.resolve_lane(str(req_role))
+            if not (authorized_for_role(identity, str(req_role)) or authorized_for_role(identity, resolved_req)):
+                raise BoardError(f"Token not authorized for role '{req_role}'.", 403)
         return store.list_tasks(
             status=args.get("status"),
             role=req_role,
@@ -467,7 +480,8 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
 
     if name == "board_create":
         role = str(args.get("role") or identity.get("role") or "general")
-        if not authorized_for_role(identity, role):
+        resolved_role = store.resolve_lane(role)
+        if not (authorized_for_role(identity, role) or authorized_for_role(identity, resolved_role)):
             raise BoardError(f"Token not authorized to create tasks in role '{role}'.", 403)
         return store.create_task(
             title=str(args["title"]),
@@ -483,8 +497,10 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
         req_role = args.get("role")
         roles = [str(req_role)] if req_role else (["*"] if is_admin else list(identity.get("roles") or ["general"]))
         for r in roles:
-            if r != "*" and not authorized_for_role(identity, r):
-                raise BoardError(f"Token not authorized to claim role '{r}'.", 403)
+            if r != "*":
+                resolved_r = store.resolve_lane(r)
+                if not (authorized_for_role(identity, r) or authorized_for_role(identity, resolved_r)):
+                    raise BoardError(f"Token not authorized to claim role '{r}'.", 403)
         card = store.claim_next(roles=roles, harness=harness, worker_id=str(args.get("worker_id") or author), allow_gate=is_admin)
         return card or {"claimed": False, "message": "No ready tasks available for your role(s)."}
 

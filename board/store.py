@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -29,6 +30,8 @@ SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
 VALID_STATUSES = frozenset({"ready", "running", "review", "blocked", "done", "archived"})
 VALID_TIERS = frozenset({"gate", "notify", "silent"})
 VALID_BLOCK_KINDS = frozenset({"dependency", "needs_input", "capability", "transient"})
+VALID_AGENT_TYPES = frozenset({"cli", "gui", "cloud"})
+_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 DEFAULT_LEASE_SEC = 900  # 15 minutes; extended by worker heartbeats
 WORKER_OFFLINE_SEC = 180  # worker marked offline if no heartbeat in 3 minutes
 DEFAULT_ARCHIVE_DAYS = 7
@@ -102,8 +105,9 @@ class BoardStore:
             tid = r["id"]
             conn.execute(
                 "UPDATE tasks SET status='blocked', block_kind='transient', "
-                "block_reason='Claim lease expired without worker heartbeat' WHERE id=?",
-                (tid,),
+                "block_reason='Claim lease expired without worker heartbeat', "
+                "updated_at=?, status_changed_at=? WHERE id=?",
+                (now, now, tid),
             )
             conn.execute(
                 "UPDATE runs SET ended_at=?, outcome='expired', notes='Lease expired' "
@@ -130,11 +134,170 @@ class BoardStore:
         for r in rows:
             tid = r["id"]
             conn.execute(
-                "UPDATE tasks SET status='archived', archived_at=? WHERE id=?",
-                (now, tid),
+                "UPDATE tasks SET status='archived', archived_at=?, updated_at=?, status_changed_at=? WHERE id=?",
+                (now, now, now, tid),
             )
             self._log_event(conn, tid, "auto_archived", {"archive_days": self.archive_days})
         return len(rows)
+
+    def _resolve_lane_conn(self, conn: sqlite3.Connection, role: str) -> str:
+        """Resolve a role or lane alias to its canonical lane name inside an open connection."""
+        raw = (role or "general").strip()
+        if not raw:
+            return "general"
+        if raw == "*":
+            return "*"
+        low = raw.lower()
+        rows = conn.execute("SELECT name, aliases_json FROM lanes").fetchall()
+        for r in rows:
+            if (r["name"] or "").lower() == low:
+                return str(r["name"])
+        for r in rows:
+            try:
+                aliases = json.loads(r["aliases_json"] or "[]")
+            except ValueError:
+                aliases = []
+            if any(str(a).strip().lower() == low for a in aliases):
+                return str(r["name"])
+        return raw
+
+    def resolve_lane(self, role: str) -> str:
+        """Public helper to atomically resolve a role name or alias to its canonical lane."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                return self._resolve_lane_conn(conn, role)
+            finally:
+                conn.close()
+
+    def _enrich_tasks(
+        self,
+        conn: sqlite3.Connection,
+        tasks: List[Dict[str, Any]],
+        now: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        """Attach consistent timing, idle ages, stale_level, counts, and handoff conclusion."""
+        if not tasks:
+            return tasks
+        now_ts = int(time.time()) if now is None else int(now)
+        ids = [t["id"] for t in tasks if t.get("id")]
+        if not ids:
+            return tasks
+
+        placeholders = ",".join("?" for _ in ids)
+        comment_stats: Dict[str, tuple[int, int]] = {}
+        for r in conn.execute(
+            f"SELECT task_id, COUNT(*) AS cnt, MAX(created_at) AS max_at "
+            f"FROM comments WHERE task_id IN ({placeholders}) GROUP BY task_id",
+            ids,
+        ).fetchall():
+            comment_stats[r["task_id"]] = (int(r["cnt"] or 0), int(r["max_at"] or 0))
+
+        handoff_stats: Dict[str, tuple[int, int]] = {}
+        for r in conn.execute(
+            f"SELECT task_id, COUNT(*) AS cnt, MAX(created_at) AS max_at "
+            f"FROM handoffs WHERE task_id IN ({placeholders}) GROUP BY task_id",
+            ids,
+        ).fetchall():
+            handoff_stats[r["task_id"]] = (int(r["cnt"] or 0), int(r["max_at"] or 0))
+
+        latest_conclusions: Dict[str, str] = {}
+        for r in conn.execute(
+            f"SELECT h.task_id, h.conclusion FROM handoffs h "
+            f"JOIN (SELECT task_id, MAX(id) AS max_id FROM handoffs WHERE task_id IN ({placeholders}) GROUP BY task_id) m "
+            f"ON h.id = m.max_id",
+            ids,
+        ).fetchall():
+            txt = (r["conclusion"] or "").strip()
+            if len(txt) > 120:
+                txt = txt[:119].rstrip() + "…"
+            latest_conclusions[r["task_id"]] = txt
+
+        event_max: Dict[str, int] = {}
+        for r in conn.execute(
+            f"SELECT task_id, MAX(created_at) AS max_at FROM events WHERE task_id IN ({placeholders}) GROUP BY task_id",
+            ids,
+        ).fetchall():
+            event_max[r["task_id"]] = int(r["max_at"] or 0)
+
+        lane_warn_hours: Dict[str, Optional[int]] = {}
+        for r in conn.execute("SELECT name, stale_warn_hours FROM lanes").fetchall():
+            lane_warn_hours[str(r["name"])] = r["stale_warn_hours"]
+
+        for t in tasks:
+            tid = t["id"]
+            created_at = int(t.get("created_at") or now_ts)
+            c_cnt, c_max = comment_stats.get(tid, (0, 0))
+            h_cnt, h_max = handoff_stats.get(tid, (0, 0))
+            e_max = event_max.get(tid, 0)
+
+            candidates = [
+                created_at,
+                t.get("started_at"),
+                t.get("completed_at"),
+                t.get("archived_at"),
+                t.get("heartbeat_at"),
+                t.get("updated_at"),
+                t.get("status_changed_at"),
+                c_max or None,
+                h_max or None,
+                e_max or None,
+            ]
+            last_activity_at = max(int(ts) for ts in candidates if ts is not None)
+            status_changed_at = (
+                t.get("status_changed_at")
+                or t.get("archived_at")
+                or t.get("completed_at")
+                or t.get("started_at")
+                or created_at
+            )
+            age_sec = max(0, now_ts - created_at)
+            in_status_sec = max(0, now_ts - int(status_changed_at))
+            idle_sec = max(0, now_ts - last_activity_at)
+            days_idle = round(idle_sec / 86400.0, 1)
+
+            status = t.get("status") or "ready"
+            stale_level = "ok"
+            if status in ("done", "archived"):
+                stale_level = "ok"
+            elif status == "running":
+                hb_ts = int(t.get("heartbeat_at") or t.get("started_at") or created_at)
+                hb_age = max(0, now_ts - hb_ts)
+                lease_exp = t.get("lease_expires_at")
+                if (lease_exp is not None and now_ts > int(lease_exp)) or hb_age > 900:
+                    stale_level = "danger"
+                elif hb_age > 600:
+                    stale_level = "warn"
+            elif status == "review":
+                if idle_sec >= 72 * 3600:
+                    stale_level = "danger"
+                elif idle_sec >= 24 * 3600:
+                    stale_level = "warn"
+            elif status == "blocked":
+                if idle_sec >= 5 * 86400:
+                    stale_level = "danger"
+                elif idle_sec >= 2 * 86400:
+                    stale_level = "warn"
+            elif status == "ready":
+                custom_warn_h = lane_warn_hours.get(str(t.get("role") or ""))
+                warn_sec = int(custom_warn_h) * 3600 if custom_warn_h and int(custom_warn_h) > 0 else 3 * 86400
+                danger_sec = max(7 * 86400, warn_sec * 2)
+                if idle_sec >= danger_sec:
+                    stale_level = "danger"
+                elif idle_sec >= warn_sec:
+                    stale_level = "warn"
+
+            t["last_activity_at"] = last_activity_at
+            t["age_sec"] = age_sec
+            t["in_status_sec"] = in_status_sec
+            t["idle_sec"] = idle_sec
+            t["days_idle"] = days_idle
+            t["stale_level"] = stale_level
+            t["comment_count"] = c_cnt
+            t["handoff_count"] = h_cnt
+            t["latest_handoff_conclusion"] = latest_conclusions.get(tid, "")
+
+        return tasks
 
     # ------------------------------------------------------------------
     # Tasks CRUD & State Machine
@@ -165,15 +328,35 @@ class BoardStore:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                resolved_role = self._resolve_lane_conn(conn, role)
                 conn.execute(
-                    "INSERT INTO tasks(id, title, body, status, role, tier, priority, repo, acceptance, created_by, created_at) "
-                    "VALUES (?, ?, ?, 'ready', ?, ?, ?, ?, ?, ?, ?)",
-                    (task_id, title, body or "", role, tier, priority, repo or "", acceptance or "", created_by, now),
+                    "INSERT INTO tasks(id, title, body, status, role, tier, priority, repo, acceptance, created_by, "
+                    "created_at, updated_at, status_changed_at) "
+                    "VALUES (?, ?, ?, 'ready', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        task_id,
+                        title,
+                        body or "",
+                        resolved_role,
+                        tier,
+                        priority,
+                        repo or "",
+                        acceptance or "",
+                        created_by,
+                        now,
+                        now,
+                        now,
+                    ),
                 )
-                self._log_event(conn, task_id, "created", {"role": role, "tier": tier, "priority": priority, "by": created_by})
+                self._log_event(
+                    conn,
+                    task_id,
+                    "created",
+                    {"role": resolved_role, "tier": tier, "priority": priority, "by": created_by},
+                )
                 conn.execute("COMMIT")
                 row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
-                return dict(row)
+                return self._enrich_tasks(conn, [dict(row)], now=now)[0]
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
@@ -204,14 +387,21 @@ class BoardStore:
                 elif not include_archived:
                     clauses.append("status != 'archived'")
                 if role:
+                    resolved_filter_role = self._resolve_lane_conn(conn, role)
                     clauses.append("role = ?")
-                    params.append(role)
+                    params.append(resolved_filter_role)
                 if allowed_roles is not None and "*" not in allowed_roles:
                     if not allowed_roles:
                         return []
-                    placeholders = ",".join("?" for _ in allowed_roles)
+                    expanded_allowed = list(
+                        dict.fromkeys(
+                            [r for r in allowed_roles]
+                            + [self._resolve_lane_conn(conn, r) for r in allowed_roles]
+                        )
+                    )
+                    placeholders = ",".join("?" for _ in expanded_allowed)
                     clauses.append(f"role IN ({placeholders})")
-                    params.extend(allowed_roles)
+                    params.extend(expanded_allowed)
 
                 where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
                 sql = (
@@ -229,7 +419,7 @@ class BoardStore:
                 )
                 params.append(max(1, min(500, int(limit))))
                 rows = conn.execute(sql, params).fetchall()
-                return [dict(r) for r in rows]
+                return self._enrich_tasks(conn, [dict(r) for r in rows])
             finally:
                 conn.close()
 
@@ -240,6 +430,7 @@ class BoardStore:
                 row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
                 if not row:
                     raise BoardError(f"Task '{task_id}' not found.", 404)
+                task_dict = self._enrich_tasks(conn, [dict(row)])[0]
                 comments = [
                     dict(r)
                     for r in conn.execute("SELECT * FROM comments WHERE task_id=? ORDER BY id ASC", (task_id,)).fetchall()
@@ -257,7 +448,7 @@ class BoardStore:
                     for r in conn.execute("SELECT * FROM dead_ends WHERE task_id=? ORDER BY id DESC", (task_id,)).fetchall()
                 ]
                 return {
-                    "task": dict(row),
+                    "task": task_dict,
                     "comments": comments,
                     "runs": runs,
                     "handoffs": handoffs,
@@ -287,8 +478,16 @@ class BoardStore:
                 conn.execute("BEGIN IMMEDIATE")
                 self._sweep_expired_leases(conn)
 
-                chosen = None
+                resolved_order: List[str] = []
                 for rname in role_order:
+                    canon = self._resolve_lane_conn(conn, rname)
+                    if canon not in resolved_order:
+                        resolved_order.append(canon)
+                    if rname != "*" and rname not in resolved_order:
+                        resolved_order.append(rname)
+
+                chosen = None
+                for rname in resolved_order:
                     if rname == "*":
                         sql = (
                             "SELECT * FROM tasks WHERE status='ready' "
@@ -317,14 +516,16 @@ class BoardStore:
                 )
                 run_id = int(cur.lastrowid)
                 conn.execute(
-                    "UPDATE tasks SET status='running', harness=?, worker_id=?, started_at=?, heartbeat_at=?, lease_expires_at=?, "
-                    "block_kind=NULL, block_reason=NULL WHERE id=?",
-                    (harness, worker_id or harness, now, now, lease_exp, tid),
+                    "UPDATE tasks SET status='running', harness=?, worker_id=?, started_at=?, heartbeat_at=?, "
+                    "lease_expires_at=?, updated_at=?, status_changed_at=?, block_kind=NULL, block_reason=NULL WHERE id=?",
+                    (harness, worker_id or harness, now, now, lease_exp, now, now, tid),
                 )
                 self._log_event(conn, tid, "claimed", {"harness": harness, "worker_id": worker_id, "role": chosen["role"]}, run_id)
                 conn.execute("COMMIT")
 
-                task_dict = dict(conn.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone())
+                task_dict = self._enrich_tasks(
+                    conn, [dict(conn.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone())], now=now
+                )[0]
                 task_dict["run_id"] = run_id
                 return task_dict
             except Exception:
@@ -351,8 +552,8 @@ class BoardStore:
                 if row["status"] != "running":
                     raise BoardError(f"Task '{task_id}' is '{row['status']}', not 'running'.", 409)
                 conn.execute(
-                    "UPDATE tasks SET heartbeat_at=?, lease_expires_at=? WHERE id=?",
-                    (now, lease_exp, task_id),
+                    "UPDATE tasks SET heartbeat_at=?, lease_expires_at=?, updated_at=? WHERE id=?",
+                    (now, lease_exp, now, task_id),
                 )
                 if run_id is not None:
                     conn.execute("UPDATE runs SET heartbeat_at=? WHERE id=? AND task_id=?", (now, int(run_id), task_id))
@@ -379,6 +580,7 @@ class BoardStore:
                     "INSERT INTO comments(task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
                     (task_id, author or "agent", body, now),
                 )
+                conn.execute("UPDATE tasks SET updated_at=? WHERE id=?", (now, task_id))
                 self._log_event(conn, task_id, "commented", {"author": author})
                 conn.execute("COMMIT")
                 return {"id": int(cur.lastrowid), "task_id": task_id, "author": author, "body": body, "created_at": now}
@@ -429,8 +631,8 @@ class BoardStore:
                     ),
                 )
                 conn.execute(
-                    "UPDATE tasks SET status='review', lease_expires_at=NULL WHERE id=?",
-                    (task_id,),
+                    "UPDATE tasks SET status='review', lease_expires_at=NULL, updated_at=?, status_changed_at=? WHERE id=?",
+                    (now, now, task_id),
                 )
                 if run_id is not None:
                     conn.execute(
@@ -469,8 +671,8 @@ class BoardStore:
                         403,
                     )
                 conn.execute(
-                    "UPDATE tasks SET status='done', completed_at=?, lease_expires_at=NULL WHERE id=?",
-                    (now, task_id),
+                    "UPDATE tasks SET status='done', completed_at=?, lease_expires_at=NULL, updated_at=?, status_changed_at=? WHERE id=?",
+                    (now, now, now, task_id),
                 )
                 if evidence:
                     conn.execute(
@@ -513,8 +715,9 @@ class BoardStore:
                 if not row:
                     raise BoardError(f"Task '{task_id}' not found.", 404)
                 conn.execute(
-                    "UPDATE tasks SET status='blocked', block_kind=?, block_reason=?, lease_expires_at=NULL WHERE id=?",
-                    (kind, reason, task_id),
+                    "UPDATE tasks SET status='blocked', block_kind=?, block_reason=?, lease_expires_at=NULL, "
+                    "updated_at=?, status_changed_at=? WHERE id=?",
+                    (kind, reason, now, now, task_id),
                 )
                 conn.execute(
                     "INSERT INTO comments(task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
@@ -554,8 +757,9 @@ class BoardStore:
                 if not conn.execute("SELECT 1 FROM tasks WHERE id=?", (task_id,)).fetchone():
                     raise BoardError(f"Task '{task_id}' not found.", 404)
                 conn.execute(
-                    "UPDATE tasks SET status='ready', block_kind=NULL, block_reason=NULL, lease_expires_at=NULL WHERE id=?",
-                    (task_id,),
+                    "UPDATE tasks SET status='ready', block_kind=NULL, block_reason=NULL, lease_expires_at=NULL, "
+                    "updated_at=?, status_changed_at=? WHERE id=?",
+                    (now, now, task_id),
                 )
                 if note:
                     conn.execute(
@@ -582,9 +786,11 @@ class BoardStore:
                     raise BoardError(f"Task '{task_id}' not found.", 404)
                 new_status = "done" if (complete_if_review and row["status"] == "review") else row["status"]
                 completed_at = now if new_status == "done" else row["completed_at"]
+                status_changed_at = now if new_status != row["status"] else (row["status_changed_at"] or row["created_at"])
                 conn.execute(
-                    "UPDATE tasks SET approved_by=?, approved_at=?, status=?, completed_at=? WHERE id=?",
-                    (approver, now, new_status, completed_at, task_id),
+                    "UPDATE tasks SET approved_by=?, approved_at=?, status=?, completed_at=?, "
+                    "updated_at=?, status_changed_at=? WHERE id=?",
+                    (approver, now, new_status, completed_at, now, status_changed_at, task_id),
                 )
                 conn.execute(
                     "UPDATE handoffs SET verified_by=?, verified_at=?, verify_outcome='approved', verify_notes=? "
@@ -630,11 +836,17 @@ class BoardStore:
         mem_avail_mb: Optional[int] = None,
         version: str = "",
         agent_type: str = "cli",
+        meta: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         worker_id = (worker_id or "").strip()
         if not worker_id:
             raise BoardError("worker_id is required.")
         atype = agent_type if agent_type in ("cli", "gui", "cloud") else "cli"
+        meta_str: Optional[str] = None
+        if meta is not None:
+            if not isinstance(meta, dict):
+                raise BoardError("Worker meta must be a JSON object.")
+            meta_str = json.dumps(meta)
         now = int(time.time())
         with self._lock:
             conn = self._connect()
@@ -652,9 +864,11 @@ class BoardStore:
                     last_act = last_action if last_action else existing["last_action"]
                     last_act_at = now if last_action else existing["last_action_at"]
                     eff_status = "paused" if (existing["paused"] and status == "idle") else status
+                    existing_meta = existing["meta_json"] if "meta_json" in existing.keys() else "{}"
+                    new_meta_json = meta_str if meta_str is not None else (existing_meta or "{}")
                     conn.execute(
                         "UPDATE workers SET hostname=?, harness=?, agent_type=?, roles_json=?, fallbacks_json=?, status=?, "
-                        "current_task_id=?, last_action=?, last_action_at=?, mem_avail_mb=?, version=?, last_seen_at=? "
+                        "current_task_id=?, last_action=?, last_action_at=?, mem_avail_mb=?, version=?, last_seen_at=?, meta_json=? "
                         "WHERE id=?",
                         (
                             hostname or existing["hostname"],
@@ -669,14 +883,15 @@ class BoardStore:
                             mem_avail_mb,
                             version or existing["version"],
                             now,
+                            new_meta_json,
                             worker_id,
                         ),
                     )
                 else:
                     conn.execute(
                         "INSERT INTO workers(id, hostname, harness, agent_type, roles_json, fallbacks_json, status, paused, "
-                        "current_task_id, last_action, last_action_at, mem_avail_mb, version, started_at, last_seen_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)",
+                        "current_task_id, last_action, last_action_at, mem_avail_mb, version, started_at, last_seen_at, meta_json) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (
                             worker_id,
                             hostname or "unknown",
@@ -692,6 +907,7 @@ class BoardStore:
                             version or "",
                             now,
                             now,
+                            meta_str if meta_str is not None else "{}",
                         ),
                     )
                 conn.execute("COMMIT")
@@ -710,6 +926,13 @@ class BoardStore:
         online = age_s <= WORKER_OFFLINE_SEC
         raw_status = row["status"] or "idle"
         display_status = "offline" if not online else ("paused" if (row["paused"] and raw_status != "running") else raw_status)
+        meta_raw = row["meta_json"] if "meta_json" in row.keys() else "{}"
+        try:
+            meta_obj = json.loads(meta_raw or "{}")
+            if not isinstance(meta_obj, dict):
+                meta_obj = {}
+        except ValueError:
+            meta_obj = {}
         return {
             "id": row["id"],
             "hostname": row["hostname"],
@@ -730,6 +953,7 @@ class BoardStore:
             "last_seen_at": last_seen,
             "last_seen_age_sec": age_s,
             "config_updated_at": row["config_updated_at"],
+            "meta": meta_obj,
         }
 
     def list_workers(self) -> List[Dict[str, Any]]:
@@ -831,19 +1055,30 @@ class BoardStore:
                         counts[r["status"]] = int(r["cnt"])
 
                 def _short(rows: List[sqlite3.Row]) -> List[Dict[str, Any]]:
+                    enriched = self._enrich_tasks(conn, [dict(r) for r in rows], now=now)
                     return [
                         {
-                            "id": r["id"],
-                            "title": r["title"],
-                            "role": r["role"],
-                            "worker_id": r["worker_id"],
-                            "harness": r["harness"],
-                            "tier": r["tier"],
-                            "block_kind": r["block_kind"],
-                            "block_reason": r["block_reason"],
-                            "completed_at": r["completed_at"],
+                            "id": t["id"],
+                            "title": t["title"],
+                            "status": t["status"],
+                            "role": t["role"],
+                            "worker_id": t["worker_id"],
+                            "harness": t["harness"],
+                            "tier": t["tier"],
+                            "block_kind": t["block_kind"],
+                            "block_reason": t["block_reason"],
+                            "completed_at": t["completed_at"],
+                            "last_activity_at": t["last_activity_at"],
+                            "age_sec": t["age_sec"],
+                            "in_status_sec": t["in_status_sec"],
+                            "idle_sec": t["idle_sec"],
+                            "days_idle": t["days_idle"],
+                            "stale_level": t["stale_level"],
+                            "comment_count": t["comment_count"],
+                            "handoff_count": t["handoff_count"],
+                            "latest_handoff_conclusion": t["latest_handoff_conclusion"],
                         }
-                        for r in rows
+                        for t in enriched
                     ]
 
                 completed_recent = _short(
@@ -924,8 +1159,9 @@ class BoardStore:
                 reason = f"Auto-expired after {days}d untouched in ready queue"
                 for t in targets:
                     conn.execute(
-                        "UPDATE tasks SET status='blocked', block_kind='needs_input', block_reason=? WHERE id=?",
-                        (reason, t["id"]),
+                        "UPDATE tasks SET status='blocked', block_kind='needs_input', block_reason=?, "
+                        "updated_at=?, status_changed_at=? WHERE id=?",
+                        (reason, now, now, t["id"]),
                     )
                     conn.execute(
                         "INSERT INTO comments(task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
@@ -966,8 +1202,8 @@ class BoardStore:
                     raise BoardError("Gate-tier task requires admin approval before archiving.", 403)
                 conn.execute(
                     "UPDATE tasks SET status='archived', archived_at=?, completed_at=COALESCE(completed_at, ?), "
-                    "lease_expires_at=NULL WHERE id=?",
-                    (now, now, task_id),
+                    "lease_expires_at=NULL, updated_at=?, status_changed_at=? WHERE id=?",
+                    (now, now, now, now, task_id),
                 )
                 conn.execute(
                     "UPDATE runs SET ended_at=?, outcome=COALESCE(outcome, 'archived') WHERE task_id=? AND ended_at IS NULL",
@@ -1014,12 +1250,15 @@ class BoardStore:
                 if row["status"] != "archived":
                     raise BoardError(f"Task '{task_id}' is '{row['status']}', not 'archived'.", 409)
                 if target == "done":
-                    conn.execute("UPDATE tasks SET status='done', archived_at=NULL WHERE id=?", (task_id,))
+                    conn.execute(
+                        "UPDATE tasks SET status='done', archived_at=NULL, updated_at=?, status_changed_at=? WHERE id=?",
+                        (now, now, task_id),
+                    )
                 else:
                     conn.execute(
                         "UPDATE tasks SET status='ready', archived_at=NULL, completed_at=NULL, "
-                        "block_kind=NULL, block_reason=NULL, lease_expires_at=NULL WHERE id=?",
-                        (task_id,),
+                        "block_kind=NULL, block_reason=NULL, lease_expires_at=NULL, updated_at=?, status_changed_at=? WHERE id=?",
+                        (now, now, task_id),
                     )
                 comment_body = f"[Unarchived -> {target}] {clean_note}" if clean_note else f"[Unarchived -> {target}]"
                 conn.execute(
@@ -1071,8 +1310,8 @@ class BoardStore:
 
                 for t in targets:
                     conn.execute(
-                        "UPDATE tasks SET status='archived', archived_at=? WHERE id=?",
-                        (now, t["id"]),
+                        "UPDATE tasks SET status='archived', archived_at=?, updated_at=?, status_changed_at=? WHERE id=?",
+                        (now, now, now, t["id"]),
                     )
                     self._log_event(conn, t["id"], "auto_archived", {"archive_days": days, "author": author})
                 conn.execute("COMMIT")
@@ -1268,6 +1507,382 @@ class BoardStore:
                 cur = conn.execute("DELETE FROM oauth_tokens WHERE parent_prefix LIKE ?", (pref + "%",))
                 conn.execute("COMMIT")
                 return int(cur.rowcount or 0)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    # ------------------------------------------------------------------
+    # UI-Managed Lanes / Roles & Harnesses / Adapters
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _format_lane(row: sqlite3.Row) -> Dict[str, Any]:
+        try:
+            aliases = json.loads(row["aliases_json"] or "[]")
+            if not isinstance(aliases, list):
+                aliases = []
+        except ValueError:
+            aliases = []
+        return {
+            "name": row["name"],
+            "display_name": row["display_name"] or row["name"],
+            "description": row["description"] or "",
+            "aliases": [str(a) for a in aliases if str(a).strip()],
+            "color": row["color"] or "",
+            "default_tier": row["default_tier"] or "notify",
+            "default_prompt": row["default_prompt"] or "",
+            "min_mem_mb": int(row["min_mem_mb"] if row["min_mem_mb"] is not None else 512),
+            "stale_warn_hours": row["stale_warn_hours"],
+            "stale_expire_days": row["stale_expire_days"],
+            "archive_days": row["archive_days"],
+            "created_at": int(row["created_at"]),
+            "updated_at": int(row["updated_at"]),
+        }
+
+    @staticmethod
+    def _clean_slug(raw: str, field_name: str) -> str:
+        val = (raw or "").strip().lower()
+        if not val or not _SLUG_RE.match(val):
+            raise BoardError(
+                f"Invalid {field_name} '{raw}'. Use lowercase letters, digits, '.', '_' or '-' (1-64 chars).",
+                400,
+            )
+        return val
+
+    @staticmethod
+    def _clean_aliases(raw_aliases: Any, own_name: str) -> List[str]:
+        if raw_aliases is None:
+            return []
+        if isinstance(raw_aliases, str):
+            items = [a.strip().lower() for a in raw_aliases.split(",") if a.strip()]
+        elif isinstance(raw_aliases, list):
+            items = [str(a).strip().lower() for a in raw_aliases if str(a).strip()]
+        else:
+            raise BoardError("aliases must be a list or comma-separated string.", 400)
+        deduped: List[str] = []
+        for a in items:
+            if not _SLUG_RE.match(a):
+                raise BoardError(f"Invalid alias '{a}'.", 400)
+            if a != own_name and a not in deduped:
+                deduped.append(a)
+        return deduped
+
+    def _check_lane_alias_conflicts(self, conn: sqlite3.Connection, lane_name: str, aliases: List[str]) -> None:
+        wanted = set(aliases) | {lane_name}
+        for r in conn.execute("SELECT name, aliases_json FROM lanes WHERE name != ?", (lane_name,)).fetchall():
+            other_name = str(r["name"]).lower()
+            if other_name in wanted:
+                raise BoardError(f"Alias conflicts with existing lane '{other_name}'.", 409)
+            try:
+                other_aliases = {str(a).lower() for a in json.loads(r["aliases_json"] or "[]")}
+            except ValueError:
+                other_aliases = set()
+            overlap = wanted & other_aliases
+            if overlap:
+                raise BoardError(
+                    f"Lane/alias {sorted(overlap)[0]!r} already mapped to lane '{other_name}'.",
+                    409,
+                )
+
+    def list_lanes(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute("SELECT * FROM lanes ORDER BY CASE WHEN name='general' THEN 0 ELSE 1 END, name ASC").fetchall()
+                return [self._format_lane(r) for r in rows]
+            finally:
+                conn.close()
+
+    def get_lane(self, name: str) -> Optional[Dict[str, Any]]:
+        key = (name or "").strip().lower()
+        if not key:
+            return None
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute("SELECT * FROM lanes WHERE lower(name)=?", (key,)).fetchone()
+                return self._format_lane(row) if row else None
+            finally:
+                conn.close()
+
+    def create_lane(
+        self,
+        name: str,
+        display_name: str = "",
+        description: str = "",
+        aliases: Any = None,
+        color: str = "",
+        default_tier: str = "notify",
+        default_prompt: str = "",
+        min_mem_mb: int = 512,
+        stale_warn_hours: Optional[int] = None,
+        stale_expire_days: Optional[int] = None,
+        archive_days: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        slug = self._clean_slug(name, "lane name")
+        tier = (default_tier or "notify").strip().lower()
+        if tier not in VALID_TIERS:
+            raise BoardError(f"Invalid default_tier '{tier}'.", 400)
+        clean_aliases = self._clean_aliases(aliases, slug)
+        mem_mb = max(0, int(min_mem_mb if min_mem_mb is not None else 512))
+        now = int(time.time())
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                if conn.execute("SELECT 1 FROM lanes WHERE lower(name)=?", (slug,)).fetchone():
+                    raise BoardError(f"Lane '{slug}' already exists.", 409)
+                self._check_lane_alias_conflicts(conn, slug, clean_aliases)
+                conn.execute(
+                    "INSERT INTO lanes(name, display_name, description, aliases_json, color, default_tier, "
+                    "default_prompt, min_mem_mb, stale_warn_hours, stale_expire_days, archive_days, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        slug,
+                        (display_name or slug).strip(),
+                        (description or "").strip(),
+                        json.dumps(clean_aliases),
+                        (color or "").strip(),
+                        tier,
+                        default_prompt or "",
+                        mem_mb,
+                        int(stale_warn_hours) if stale_warn_hours not in (None, "") else None,
+                        int(stale_expire_days) if stale_expire_days not in (None, "") else None,
+                        int(archive_days) if archive_days not in (None, "") else None,
+                        now,
+                        now,
+                    ),
+                )
+                conn.execute("COMMIT")
+                row = conn.execute("SELECT * FROM lanes WHERE name=?", (slug,)).fetchone()
+                return self._format_lane(row)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def update_lane(self, name: str, **fields: Any) -> Dict[str, Any]:
+        slug = (name or "").strip().lower()
+        now = int(time.time())
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute("SELECT * FROM lanes WHERE lower(name)=?", (slug,)).fetchone()
+                if not row:
+                    raise BoardError(f"Lane '{name}' not found.", 404)
+                cur = self._format_lane(row)
+                display_name = str(fields["display_name"]).strip() if "display_name" in fields and fields["display_name"] is not None else cur["display_name"]
+                description = str(fields["description"]).strip() if "description" in fields and fields["description"] is not None else cur["description"]
+                aliases = self._clean_aliases(fields["aliases"], cur["name"]) if "aliases" in fields else cur["aliases"]
+                color = str(fields["color"]).strip() if "color" in fields and fields["color"] is not None else cur["color"]
+                default_tier = str(fields["default_tier"]).strip().lower() if "default_tier" in fields and fields["default_tier"] is not None else cur["default_tier"]
+                if default_tier not in VALID_TIERS:
+                    raise BoardError(f"Invalid default_tier '{default_tier}'.", 400)
+                default_prompt = str(fields["default_prompt"]) if "default_prompt" in fields and fields["default_prompt"] is not None else cur["default_prompt"]
+                min_mem_mb = max(0, int(fields["min_mem_mb"])) if "min_mem_mb" in fields and fields["min_mem_mb"] not in (None, "") else cur["min_mem_mb"]
+                stale_warn_hours = (
+                    (int(fields["stale_warn_hours"]) if fields["stale_warn_hours"] not in (None, "") else None)
+                    if "stale_warn_hours" in fields
+                    else cur["stale_warn_hours"]
+                )
+                stale_expire_days = (
+                    (int(fields["stale_expire_days"]) if fields["stale_expire_days"] not in (None, "") else None)
+                    if "stale_expire_days" in fields
+                    else cur["stale_expire_days"]
+                )
+                archive_days = (
+                    (int(fields["archive_days"]) if fields["archive_days"] not in (None, "") else None)
+                    if "archive_days" in fields
+                    else cur["archive_days"]
+                )
+                self._check_lane_alias_conflicts(conn, cur["name"], aliases)
+                conn.execute(
+                    "UPDATE lanes SET display_name=?, description=?, aliases_json=?, color=?, default_tier=?, "
+                    "default_prompt=?, min_mem_mb=?, stale_warn_hours=?, stale_expire_days=?, archive_days=?, updated_at=? "
+                    "WHERE name=?",
+                    (
+                        display_name or cur["name"],
+                        description,
+                        json.dumps(aliases),
+                        color,
+                        default_tier,
+                        default_prompt,
+                        min_mem_mb,
+                        stale_warn_hours,
+                        stale_expire_days,
+                        archive_days,
+                        now,
+                        cur["name"],
+                    ),
+                )
+                conn.execute("COMMIT")
+                updated = conn.execute("SELECT * FROM lanes WHERE name=?", (cur["name"],)).fetchone()
+                return self._format_lane(updated)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def delete_lane(self, name: str) -> Dict[str, Any]:
+        slug = (name or "").strip().lower()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                cur = conn.execute("DELETE FROM lanes WHERE lower(name)=?", (slug,))
+                if cur.rowcount == 0:
+                    raise BoardError(f"Lane '{name}' not found.", 404)
+                conn.execute("COMMIT")
+                return {"ok": True, "deleted": cur.rowcount, "name": slug}
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    @staticmethod
+    def _format_harness(row: sqlite3.Row) -> Dict[str, Any]:
+        try:
+            env_obj = json.loads(row["default_env_json"] or "{}")
+            if not isinstance(env_obj, dict):
+                env_obj = {}
+        except ValueError:
+            env_obj = {}
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "agent_type": row["agent_type"] or "cli",
+            "adapter": row["adapter"] or "custom",
+            "default_cmd": row["default_cmd"] or "",
+            "description": row["description"] or "",
+            "default_env": env_obj,
+            "builtin": bool(row["builtin"]),
+            "created_at": int(row["created_at"]),
+            "updated_at": int(row["updated_at"]),
+        }
+
+    def list_harnesses(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT * FROM harnesses ORDER BY "
+                    "CASE agent_type WHEN 'cli' THEN 0 WHEN 'gui' THEN 1 ELSE 2 END ASC, "
+                    "builtin DESC, name ASC"
+                ).fetchall()
+                return [self._format_harness(r) for r in rows]
+            finally:
+                conn.close()
+
+    def create_harness(
+        self,
+        harness_id: str,
+        name: str,
+        agent_type: str = "cli",
+        adapter: str = "custom",
+        default_cmd: str = "",
+        description: str = "",
+        default_env: Optional[Dict[str, Any]] = None,
+        builtin: bool = False,
+    ) -> Dict[str, Any]:
+        hid = self._clean_slug(harness_id, "harness id")
+        clean_name = (name or "").strip()
+        if not clean_name:
+            raise BoardError("Harness name is required.", 400)
+        atype = (agent_type or "cli").strip().lower()
+        if atype not in VALID_AGENT_TYPES:
+            raise BoardError(f"Invalid agent_type '{atype}'. Must be one of: cli, gui, cloud.", 400)
+        env_dict = default_env if isinstance(default_env, dict) else {}
+        now = int(time.time())
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                if conn.execute("SELECT 1 FROM harnesses WHERE lower(id)=?", (hid,)).fetchone():
+                    raise BoardError(f"Harness '{hid}' already exists.", 409)
+                conn.execute(
+                    "INSERT INTO harnesses(id, name, agent_type, adapter, default_cmd, description, default_env_json, builtin, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        hid,
+                        clean_name,
+                        atype,
+                        (adapter or "custom").strip(),
+                        (default_cmd or "").strip(),
+                        (description or "").strip(),
+                        json.dumps(env_dict),
+                        1 if builtin else 0,
+                        now,
+                        now,
+                    ),
+                )
+                conn.execute("COMMIT")
+                row = conn.execute("SELECT * FROM harnesses WHERE id=?", (hid,)).fetchone()
+                return self._format_harness(row)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def update_harness(self, harness_id: str, **fields: Any) -> Dict[str, Any]:
+        hid = (harness_id or "").strip().lower()
+        now = int(time.time())
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute("SELECT * FROM harnesses WHERE lower(id)=?", (hid,)).fetchone()
+                if not row:
+                    raise BoardError(f"Harness '{harness_id}' not found.", 404)
+                cur = self._format_harness(row)
+                name = str(fields["name"]).strip() if "name" in fields and fields["name"] is not None else cur["name"]
+                if not name:
+                    raise BoardError("Harness name cannot be empty.", 400)
+                atype = str(fields["agent_type"]).strip().lower() if "agent_type" in fields and fields["agent_type"] is not None else cur["agent_type"]
+                if atype not in VALID_AGENT_TYPES:
+                    raise BoardError(f"Invalid agent_type '{atype}'.", 400)
+                adapter = str(fields["adapter"]).strip() if "adapter" in fields and fields["adapter"] is not None else cur["adapter"]
+                default_cmd = str(fields["default_cmd"]).strip() if "default_cmd" in fields and fields["default_cmd"] is not None else cur["default_cmd"]
+                description = str(fields["description"]).strip() if "description" in fields and fields["description"] is not None else cur["description"]
+                if "default_env" in fields and fields["default_env"] is not None:
+                    if not isinstance(fields["default_env"], dict):
+                        raise BoardError("default_env must be a JSON object.", 400)
+                    default_env = fields["default_env"]
+                else:
+                    default_env = cur["default_env"]
+                conn.execute(
+                    "UPDATE harnesses SET name=?, agent_type=?, adapter=?, default_cmd=?, description=?, "
+                    "default_env_json=?, updated_at=? WHERE id=?",
+                    (name, atype, adapter or "custom", default_cmd, description, json.dumps(default_env), now, cur["id"]),
+                )
+                conn.execute("COMMIT")
+                updated = conn.execute("SELECT * FROM harnesses WHERE id=?", (cur["id"],)).fetchone()
+                return self._format_harness(updated)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def delete_harness(self, harness_id: str) -> Dict[str, Any]:
+        hid = (harness_id or "").strip().lower()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute("SELECT id, builtin FROM harnesses WHERE lower(id)=?", (hid,)).fetchone()
+                if not row:
+                    raise BoardError(f"Harness '{harness_id}' not found.", 404)
+                if row["builtin"]:
+                    raise BoardError(f"Cannot delete built-in harness '{row['id']}'.", 400)
+                cur = conn.execute("DELETE FROM harnesses WHERE id=?", (row["id"],))
+                conn.execute("COMMIT")
+                return {"ok": True, "deleted": cur.rowcount, "id": row["id"]}
             except Exception:
                 conn.execute("ROLLBACK")
                 raise

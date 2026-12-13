@@ -297,6 +297,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_whb.add_argument("--task-id", default=None)
     sp_whb.add_argument("--last-action", default="")
     sp_whb.add_argument("--mem-avail-mb", type=int, default=None)
+    sp_whb.add_argument("--meta-json", default="", help="Optional JSON object of host guardrail telemetry")
 
     sp_tok = sub.add_parser("token", help="Manage scoped tokens (local or admin HTTP)")
     tok_sub = sp_tok.add_subparsers(dest="tok_cmd", required=True)
@@ -515,21 +516,25 @@ def main(argv: Optional[List[str]] = None) -> int:
                 res = client._req("POST", f"/api/tasks/{quote(args.task_id, safe='')}/unarchive", {"status": args.to, "note": args.note})
                 _print_out(res, args.as_json)
             elif args.cmd == "worker-heartbeat":
-                res = client._req(
-                    "POST",
-                    "/api/workers/heartbeat",
-                    {
-                        "worker_id": args.worker_id,
-                        "hostname": args.hostname,
-                        "harness": args.harness,
-                        "roles": [r.strip() for r in args.roles.split(",") if r.strip()],
-                        "fallbacks": [r.strip() for r in args.fallbacks.split(",") if r.strip()],
-                        "status": args.status,
-                        "current_task_id": args.task_id,
-                        "last_action": args.last_action,
-                        "mem_avail_mb": args.mem_avail_mb,
-                    },
-                )
+                hb_payload: Dict[str, Any] = {
+                    "worker_id": args.worker_id,
+                    "hostname": args.hostname,
+                    "harness": args.harness,
+                    "roles": [r.strip() for r in args.roles.split(",") if r.strip()],
+                    "fallbacks": [r.strip() for r in args.fallbacks.split(",") if r.strip()],
+                    "status": args.status,
+                    "current_task_id": args.task_id,
+                    "last_action": args.last_action,
+                    "mem_avail_mb": args.mem_avail_mb,
+                }
+                if args.meta_json:
+                    try:
+                        parsed_meta = json.loads(args.meta_json)
+                        if isinstance(parsed_meta, dict):
+                            hb_payload["meta"] = parsed_meta
+                    except ValueError:
+                        raise BoardError("Invalid JSON for --meta-json.", 400)
+                res = client._req("POST", "/api/workers/heartbeat", hb_payload)
                 _print_out(res.get("worker"), args.as_json)
             elif args.cmd == "token":
                 if args.tok_cmd == "issue":
@@ -621,6 +626,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             elif args.cmd == "unarchive":
                 _print_out(store.unarchive_task(args.task_id, "local-cli", args.to, args.note), args.as_json)
             elif args.cmd == "worker-heartbeat":
+                meta_obj: Optional[Dict[str, Any]] = None
+                if args.meta_json:
+                    try:
+                        parsed_meta = json.loads(args.meta_json)
+                        if isinstance(parsed_meta, dict):
+                            meta_obj = parsed_meta
+                    except ValueError:
+                        raise BoardError("Invalid JSON for --meta-json.", 400)
                 _print_out(
                     store.worker_heartbeat(
                         args.worker_id,
@@ -632,6 +645,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         args.task_id,
                         args.last_action,
                         args.mem_avail_mb,
+                        meta=meta_obj,
                     ),
                     args.as_json,
                 )
