@@ -236,6 +236,31 @@ def _m8_pair_review_columns(conn: sqlite3.Connection, _schema_path: Path = DEFAU
             conn.execute(f"ALTER TABLE tasks ADD COLUMN {name} {decl}")
 
 
+def _m9_health_checks(conn: sqlite3.Connection, _schema_path: Path = DEFAULT_SCHEMA_PATH) -> None:
+    """Add the health_checks table that backup and restore-drill results land in."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS health_checks ("
+        "name TEXT PRIMARY KEY, "
+        "label TEXT NOT NULL DEFAULT '', "
+        "ok INTEGER NOT NULL, "
+        "detail TEXT NOT NULL DEFAULT '', "
+        "max_age_sec INTEGER NOT NULL DEFAULT 0, "
+        "checked_at INTEGER NOT NULL, "
+        "last_ok_at INTEGER"
+        ")"
+    )
+
+
+def _m10_tasks_import_key(conn: sqlite3.Connection, _schema_path: Path = DEFAULT_SCHEMA_PATH) -> None:
+    """Add tasks.import_key so re-importing a plan skips cards already on the board."""
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+    if "import_key" not in cols:
+        conn.execute("ALTER TABLE tasks ADD COLUMN import_key TEXT")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_import_key ON tasks(import_key) WHERE import_key IS NOT NULL"
+    )
+
+
 MIGRATIONS: List[Tuple[int, str, Callable[..., None]]] = [
     (1, "baseline_schema", _m1_baseline),
     (2, "workers_agent_type_column", _m2_workers_agent_type),
@@ -245,6 +270,8 @@ MIGRATIONS: List[Tuple[int, str, Callable[..., None]]] = [
     (6, "lanes_harnesses_and_worker_meta", _m6_lanes_harnesses_and_worker_meta),
     (7, "task_assignment_columns", _m7_task_assignment_columns),
     (8, "pair_review_columns", _m8_pair_review_columns),
+    (9, "health_checks_table", _m9_health_checks),
+    (10, "tasks_import_key", _m10_tasks_import_key),
 ]
 
 

@@ -2,6 +2,30 @@
 
 All notable changes to `agent-board` are documented in this file.
 
+## v0.5.0 — 2026-12-13
+
+The Owner's Desk release: the board as one business's command center, run on its own server, with a first screen that says what needs the owner.
+
+### Added
+- **Today** (`board/today.py`): at most five things that need a person, ranked, with the rest behind **Show N more**. On the Web UI's first screen (including phones), and as `agent-board today`, `GET /api/today?visible=N` and the MCP tool `board_today`.
+  - Tiers, in order: health (failed or overdue checks, unreadable sources), approvals (`gate` cards waiting to start, or with results to approve), decisions (`silent`/`notify` cards in review), questions (blocked `needs_input`/`capability`), uncovered work, stale cards. Within a tier: card priority, then days waited.
+  - Uncovered: a ready card that has waited 24 hours with no online, unpaused worker for its lane, agent type or pinned worker, and no claim in that lane in the last 3 days (hosted assistants never heartbeat), grouped by lane, type or worker. `pair` cards waiting for a second agent count too.
+  - A source the board cannot read is shown as a health item, never as an empty list.
+- **Advisor tokens**: read every lane (cards, Today, standup, workers, lanes, agent types) and comment. Every other write is `403` over REST, MCP and OAuth. CLI `token issue --advisor`, REST `POST /api/tokens {"advisor": true}`, and **Workers → + Advisor Token** in the Web UI. Over MCP an advisor sees only the read tools and `board_comment`.
+- **Sprint plan import**: `agent-board import sprint-plan FILE [--dry-run] [--plan NAME] [--no-create-lanes] [--lane-level N]` and admin `POST /api/import/sprint-plan`. `##` headings become lanes and bullets become cards, with `[gate|pair|notify|silent]`, `[p0-5]`/`[priority:N]` and `[for:agent-type]` tags, indented bodies and `Done when:` acceptance lines. Re-importing skips cards already imported (migration `v10`: `tasks.import_key`). Example: `docs/examples/sprint-plan.md`.
+- **Backups and restore drills**: `agent-board backup [--dest] [--keep 14] [--copy-cmd]` writes a self-contained `0600` copy with a manifest and can hand it to an offsite copy command (run without a shell). `agent-board drill` restores the newest backup into a scratch folder, runs SQLite's integrity check, and checks that every live card created before the backup is in it. Both record a health check (migration `v9`: `health_checks`) that Today and `doctor` report when it fails, or when a backup is over 2 days old or a drill over 8 days old.
+- **Desk install profile**: `sudo bash install.sh --profile desk [--public-url URL] [--backup-copy-cmd CMD]` (`scripts/install-desk.sh`) runs the board as its own system user with root-owned code in `/opt/agent-board`, private data in `/var/lib/agent-board`, loopback admin off, hardened systemd units, a nightly backup timer and a weekly drill timer, a CLI wrapper that runs as the service user, and the owner's human token minted on the terminal and never saved. It finishes with a first backup and drill.
+- `agent-board doctor` lists the backup and drill checks.
+- Env: `AGENT_BOARD_BACKUP_DIR`, `AGENT_BOARD_BACKUP_COPY_CMD`.
+
+### Security
+- Advisor tokens can never be admin, human or lane-scoped: minting or editing one that way is refused, and those flags are dropped if `tokens.json` is edited by hand.
+- The desk profile closes the "agent running as the same OS user" limit in `SECURITY.md` for client installs.
+
+### Changed
+- Standup, `GET /api/tasks`, `GET /api/tasks/<id>` and MCP `board_list`/`board_show` read every lane for admin and advisor tokens.
+- `install.sh` takes `--profile personal|desk` (default `personal`, unchanged).
+
 ## v0.4.0 — 2026-12-13
 
 ### Security

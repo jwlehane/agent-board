@@ -15,6 +15,14 @@ Two independent capabilities ride on a token:
   route around a gate. Identities reached through MCP or OAuth are never human,
   whatever token they came from (see ``board/mcp.py``).
 
+A third kind of token stands apart from both:
+
+- ``advisor``: an outside advisor's read-only view of every lane. It can read
+  cards, Today, the standup and the fleet, and it can comment. It cannot claim,
+  hand off, review, complete, block, assign, archive, approve or manage
+  anything. An advisor token is never admin or human and holds no lanes, so a
+  write path that forgets to check for it still refuses it.
+
 Provenance:
 - Assistant Involvement: Created with Google Antigravity Assistant
 - Timestamp: 2026-12-05T18:43:00Z
@@ -93,18 +101,26 @@ def issue_token(
     admin: bool = False,
     path: Path | str | None = None,
     human: bool = False,
+    advisor: bool = False,
 ) -> Dict[str, Any]:
     """Mint a new scoped token, store its SHA-256 hash, and return the raw token once.
 
     ``human=True`` marks the token as a human approver. Callers that act for a
     remote principal must check that principal is itself human first
     (``board/server.py`` does); this function only records the flag.
+
+    ``advisor=True`` mints a read-only advisor token. It cannot be combined with
+    admin or human, and it holds no lanes: reading every lane comes from the flag.
     """
+    if advisor and (admin or human):
+        raise ValueError("An advisor token is read-only; it cannot also be admin or human.")
     if isinstance(roles, str):
         role_list = [r.strip() for r in roles.split(",") if r.strip()]
     else:
         role_list = [r.strip() for r in roles if str(r).strip()]
-    if not role_list:
+    if advisor:
+        role_list = []
+    elif not role_list:
         role_list = ["admin"] if admin else ["general"]
 
     raw_token = "abt_" + secrets.token_hex(24)
@@ -116,6 +132,7 @@ def issue_token(
         "harness": harness or "generic",
         "admin": bool(admin),
         "human": bool(human),
+        "advisor": bool(advisor),
         "label": label,
         "created_at": int(time.time()),
         "last_used_at": None,
@@ -159,15 +176,20 @@ def touch_token_usage(
 
 
 def _record_to_identity(rec: Dict[str, Any]) -> Dict[str, Any]:
-    roles = list(rec.get("roles") or [])
+    advisor = bool(rec.get("advisor", False))
+    # An advisor identity never carries admin, human or lanes, even if tokens.json was
+    # edited by hand to say otherwise. This is the one place every token becomes an
+    # identity, so every write check downstream fails closed for it.
+    roles = [] if advisor else list(rec.get("roles") or [])
     default_role = next((r for r in roles if r != "*"), "general")
     return {
         "prefix": rec.get("prefix", ""),
         "roles": roles,
         "role": default_role,
         "harness": rec.get("harness", "generic"),
-        "admin": bool(rec.get("admin", False)),
-        "human": bool(rec.get("human", False)),
+        "admin": False if advisor else bool(rec.get("admin", False)),
+        "human": False if advisor else bool(rec.get("human", False)),
+        "advisor": advisor,
         "label": rec.get("label", ""),
     }
 
@@ -175,6 +197,7 @@ def _record_to_identity(rec: Dict[str, Any]) -> Dict[str, Any]:
 def _public_token_record(rec: Dict[str, Any], path: Path | str | None, now: int) -> Dict[str, Any]:
     item = {k: v for k, v in rec.items() if k != "sha256"}
     item["human"] = bool(item.get("human", False))
+    item["advisor"] = bool(item.get("advisor", False))
     disk_lu = item.get("last_used_at")
     cached_lu = _LAST_USED_CACHE.get(_cache_key(path, str(item.get("prefix", ""))))
     if disk_lu is not None and cached_lu is not None:
@@ -252,6 +275,12 @@ def update_token(
             target = matches[0] if matches else None
         if target is None:
             return None
+
+        if target.get("advisor") and (bool(admin) or bool(human) or roles is not None):
+            raise ValueError(
+                "An advisor token stays read-only: it cannot gain admin, human or lanes. "
+                "Mint a separate token for that."
+            )
 
         if roles is not None:
             if isinstance(roles, str):
@@ -367,13 +396,31 @@ def confirm_human_issuance(
     return answer == "human"
 
 
+def is_advisor(identity: Optional[Dict[str, Any]]) -> bool:
+    """True for a read-only advisor identity."""
+    return bool(identity and identity.get("advisor"))
+
+
+def reads_all_lanes(identity: Optional[Dict[str, Any]]) -> bool:
+    """Admins and advisors read every lane; everyone else reads their own lanes."""
+    return bool(identity and (identity.get("admin") or identity.get("advisor")))
+
+
 def authorized_for_role(identity: Dict[str, Any], role: Optional[str]) -> bool:
+    """May this identity act on cards in ``role``? Advisors may not act anywhere."""
+    if identity.get("advisor"):
+        return False
     if identity.get("admin"):
         return True
     if not role:
         return False
     roles = set(identity.get("roles") or [])
     return "*" in roles or role in roles
+
+
+def authorized_to_read(identity: Dict[str, Any], role: Optional[str]) -> bool:
+    """May this identity read (and comment on) cards in ``role``?"""
+    return reads_all_lanes(identity) or authorized_for_role(identity, role)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -390,6 +437,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         action="store_true",
         help="Mark as a human approver token (can approve gate cards; requires an interactive terminal)",
     )
+    ai.add_argument(
+        "--advisor",
+        action="store_true",
+        help="Read-only advisor token: reads every lane and can comment, nothing else",
+    )
     ai.add_argument("--path", default=None, help="Path to tokens.json")
 
     al = sub.add_parser("list", help="List issued tokens (prefixes only, no secrets)")
@@ -403,7 +455,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.cmd == "issue":
         if args.human and not confirm_human_issuance():
             return 1
-        res = issue_token(args.roles, args.harness, args.label, args.admin, args.path, human=args.human)
+        try:
+            res = issue_token(
+                args.roles, args.harness, args.label, args.admin, args.path, human=args.human, advisor=args.advisor
+            )
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
         print(res["token"])
         return 0
     if args.cmd == "list":
@@ -411,7 +469,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             lu = f"{rec['last_used_age_sec']}s_ago" if rec.get("last_used_age_sec") is not None else "never"
             print(
                 f"{rec['prefix']}… roles={','.join(rec['roles'])} harness={rec['harness']} "
-                f"admin={rec['admin']} human={rec.get('human', False)} last_used={lu} label={rec.get('label', '')}"
+                f"admin={rec['admin']} human={rec.get('human', False)} advisor={rec.get('advisor', False)} "
+                f"last_used={lu} label={rec.get('label', '')}"
             )
         return 0
     if args.cmd == "revoke":

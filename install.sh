@@ -3,9 +3,30 @@
 #
 # Usage:
 #   bash install.sh [--host 127.0.0.1] [--port 8731] [--public-url https://board.example.com]
+#
+# For a client's server, use the desk profile instead: the board runs as its own
+# system user with loopback admin off, hardened system units, and a nightly backup
+# plus weekly restore drill (see scripts/install-desk.sh):
+#   sudo bash install.sh --profile desk [--public-url https://board.example.com]
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+PROFILE=""
+PASS_ARGS=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --profile) PROFILE="$2"; shift 2 ;;
+    --profile=*) PROFILE="${1#--profile=}"; shift ;;
+    *) PASS_ARGS+=("$1"); shift ;;
+  esac
+done
+case "$PROFILE" in
+  "" | personal) ;;
+  desk) exec bash "$REPO_DIR/scripts/install-desk.sh" ${PASS_ARGS[@]+"${PASS_ARGS[@]}"} ;;
+  *) echo "Unknown profile '$PROFILE' (use: personal, desk)" >&2; exit 2 ;;
+esac
+set -- ${PASS_ARGS[@]+"${PASS_ARGS[@]}"}
 HOST="${AGENT_BOARD_HOST:-127.0.0.1}"
 PORT="${AGENT_BOARD_PORT:-8731}"
 PUBLIC_URL="${AGENT_BOARD_PUBLIC_URL:-}"

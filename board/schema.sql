@@ -46,7 +46,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     reviewer_harness TEXT,
     reviewer_principal TEXT,
     review_lease_expires_at INTEGER,
-    review_round     INTEGER NOT NULL DEFAULT 0       -- count of 'changes requested' verdicts
+    review_round     INTEGER NOT NULL DEFAULT 0,      -- count of 'changes requested' verdicts
+    import_key       TEXT                             -- stable key of a card imported from a plan (unique when set)
 );
 
 CREATE TABLE IF NOT EXISTS comments (
@@ -178,6 +179,18 @@ CREATE TABLE IF NOT EXISTS oauth_tokens (
     access_expires_at  INTEGER NOT NULL,
     refresh_expires_at INTEGER NOT NULL,
     created_at         INTEGER NOT NULL
+);
+
+-- Recorded results of the board's own checks (backup, restore drill). Today turns a
+-- failed or overdue check into an item, so an unverified backup is never silent.
+CREATE TABLE IF NOT EXISTS health_checks (
+    name        TEXT PRIMARY KEY,                     -- backup | restore_drill | ...
+    label       TEXT NOT NULL DEFAULT '',
+    ok          INTEGER NOT NULL,
+    detail      TEXT NOT NULL DEFAULT '',
+    max_age_sec INTEGER NOT NULL DEFAULT 0,           -- 0 = never overdue
+    checked_at  INTEGER NOT NULL,
+    last_ok_at  INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_tasks_status   ON tasks(status);

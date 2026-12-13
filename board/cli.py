@@ -23,8 +23,10 @@ import platform
 import shlex
 import shutil
 import stat
+import sqlite3
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.error import HTTPError, URLError
@@ -32,6 +34,8 @@ from urllib.parse import quote, urlencode, urlparse, urlunparse
 from urllib.request import Request, urlopen
 
 from board import __version__
+from board import backup as backup_mod
+from board.importer import parse_sprint_plan
 from board.migrations import run_migrations
 from board.store import SCHEMA_PATH, BoardError, BoardStore, default_archive_days, default_db_path
 from board.tokens import (
@@ -131,6 +135,55 @@ def _print_standup(out: Dict[str, Any], as_json: bool) -> None:
         for t in out["blocked"]:
             reason = t.get("block_reason") or t.get("block_kind") or ""
             print(f"  - [{t['id']}] ({t['role']}) {t['title']}{' — ' + reason if reason else ''}")
+
+
+def _print_today(out: Dict[str, Any], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(out, indent=2))
+        return
+    top = out.get("top") or []
+    print("=== Today ===")
+    if not top:
+        print(out.get("message") or "Nothing needs you right now.")
+        return
+    if out.get("message"):
+        print(out["message"])
+    for it in top:
+        cards = it.get("task_ids") or []
+        ref = f" [{cards[0]}]" if len(cards) == 1 else (f" [{len(cards)} cards]" if cards else "")
+        print(f"{it['rank']}. ({it['tier']}) {it['title']}{ref}")
+        print(f"   {it['why']}")
+        if (it.get("action") or {}).get("label"):
+            print(f"   -> {it['action']['label']}")
+    more = len(out.get("more") or [])
+    if more:
+        print(f"... and {more} more (agent-board --json today for all).")
+
+
+def _print_import(out: Dict[str, Any], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(out, indent=2))
+        return
+    mode = "DRY RUN, nothing written" if out.get("dry_run") else "imported"
+    print(f"Plan '{out.get('plan')}': {len(out['created'])} new card(s), {len(out['skipped'])} already on the board ({mode}).")
+    if out.get("lanes_created"):
+        print(f"New lanes: {', '.join(out['lanes_created'])}")
+    for t in out["created"]:
+        tag = f" for:{t['assigned_harness']}" if t.get("assigned_harness") else ""
+        print(f"  + [{t['id']}] ({t['lane']}, {t['tier']}, p{t['priority']}{tag}) {t['title']}")
+    for t in out["skipped"]:
+        print(f"  = [{t['task_id']}] ({t['lane']}) {t['title']}: {t['reason']}")
+    for w in out.get("warnings") or []:
+        print(f"Warning: {w}", file=sys.stderr)
+
+
+def _read_plan_file(path: str) -> str:
+    if path == "-":
+        return sys.stdin.read()
+    try:
+        return Path(path).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise BoardError(f"Cannot read plan file '{path}': {exc}", 400) from exc
 
 
 def _print_sweep(out: Dict[str, Any], as_json: bool) -> None:
@@ -247,8 +300,16 @@ def _print_out(data: Any, as_json: bool) -> None:
         print(json.dumps(data, indent=2))
 
 
-def _print_issued_token(token: str, board_url: str, roles: str, harness: str, label: str) -> None:
+def _print_issued_token(
+    token: str, board_url: str, roles: str, harness: str, label: str, advisor: bool = False
+) -> None:
     url = (board_url or os.environ.get("AGENT_BOARD_PUBLIC_URL") or "http://127.0.0.1:8731").rstrip("/")
+    if advisor:
+        print(token)
+        print()
+        print("# Read-only advisor token: it reads every lane and can comment, nothing else.")
+        print(f"# Open {url}/ and paste it, or add {url}/mcp as a connector in an assistant.")
+        return
     role_list = [r.strip() for r in (roles or "general").split(",") if r.strip()]
     primary_role = role_list[0] if role_list else "general"
     fallbacks = ",".join(role_list[1:]) if len(role_list) > 1 else ""
@@ -402,6 +463,29 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_app.add_argument("--note", default="")
 
     sub.add_parser("workers", help="List connected worker nodes")
+    sp_bak = sub.add_parser("backup", help="Back up the local board database and record the result for Today")
+    sp_bak.add_argument("--dest", default=None, help="Backup directory (default: AGENT_BOARD_BACKUP_DIR or ~/.local/share/agent-board/backups)")
+    sp_bak.add_argument("--keep", type=int, default=backup_mod.DEFAULT_KEEP, help="How many backups to keep (default 14)")
+    sp_bak.add_argument(
+        "--copy-cmd",
+        default=os.environ.get("AGENT_BOARD_BACKUP_COPY_CMD", ""),
+        help="Command that copies {file} offsite, e.g. 'rclone copy {file} drive:board' (no shell)",
+    )
+    sp_drill = sub.add_parser("drill", help="Restore the newest backup into a scratch dir and check it against the board")
+    sp_drill.add_argument("--dest", default=None, help="Backup directory (same default as backup)")
+    sp_imp = sub.add_parser("import", help="Import a plan into lanes and cards")
+    imp_sub = sp_imp.add_subparsers(dest="imp_cmd", required=True)
+    imp_sp = imp_sub.add_parser(
+        "sprint-plan",
+        help="Markdown plan: ## headings become lanes, bullets become cards, [gate] marks gate cards",
+    )
+    imp_sp.add_argument("file", help="Markdown file ('-' reads stdin)")
+    imp_sp.add_argument("--plan", default="", help="Plan name (default: the first # heading, else the file name)")
+    imp_sp.add_argument("--dry-run", action="store_true", help="Show what would be created; write nothing")
+    imp_sp.add_argument("--no-create-lanes", action="store_false", dest="create_lanes", help="Fail if a lane is not defined")
+    imp_sp.add_argument("--lane-level", type=int, default=None, help="Heading level that marks a lane (default: 2, or 1 if no ## headings)")
+    sp_today = sub.add_parser("today", help="Show the few things that need a person now, ranked (at most 5)")
+    sp_today.add_argument("--visible", type=int, default=5, help="How many items to show (default 5)")
     sp_st = sub.add_parser("standup", help="Show daily standup digest of recent completions and active work")
     sp_st.add_argument("--hours", type=int, default=24, help="Lookback window in hours (default 24)")
     sp_sw = sub.add_parser("sweep", help="Find or expire untouched stale ready tasks")
@@ -476,6 +560,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         action="store_true",
         help="Human approver token for a person (approves gate cards). Never give one to an agent.",
     )
+    t_iss.add_argument(
+        "--advisor",
+        action="store_true",
+        help="Read-only advisor token: reads every lane and can comment, nothing else.",
+    )
     tok_sub.add_parser("list")
     t_upd = tok_sub.add_parser("update")
     t_upd.add_argument("prefix")
@@ -530,6 +619,38 @@ def main(argv: Optional[List[str]] = None) -> int:
             proc = subprocess.run(cmd)
             return proc.returncode
 
+        if args.cmd in ("backup", "drill"):
+            db_p = Path(args.db) if args.db else default_db_path()
+            dest_p = Path(args.dest) if args.dest else None
+            store_b = BoardStore(db_p)
+            if args.cmd == "backup":
+                name, label, max_age = backup_mod.BACKUP_CHECK, "Nightly backup", backup_mod.BACKUP_MAX_AGE_SEC
+            else:
+                name, label, max_age = backup_mod.DRILL_CHECK, "Restore drill", backup_mod.DRILL_MAX_AGE_SEC
+            try:
+                if args.cmd == "backup":
+                    res_b = backup_mod.backup(db_p, dest_p, keep=args.keep, copy_cmd=args.copy_cmd)
+                    m = res_b["manifest"]
+                    detail = f"{m['file']}: {m['cards']} cards, {m['bytes']} bytes" + (
+                        f", copied with {res_b['copied_with']}" if res_b["copied_with"] else ""
+                    )
+                else:
+                    res_b = backup_mod.drill(db_p, dest_p)
+                    detail = (
+                        f"Restored {res_b['backup']}: {res_b['restored_cards']} cards; "
+                        f"all {res_b['expected_cards']} cards created before the backup are present"
+                    )
+            except (RuntimeError, OSError, sqlite3.Error) as exc:
+                store_b.record_health_check(name, False, str(exc), label=label, max_age_sec=max_age)
+                print(f"Error: {label} failed: {exc}", file=sys.stderr)
+                return 1
+            store_b.record_health_check(name, True, detail, label=label, max_age_sec=max_age)
+            if args.as_json:
+                print(json.dumps(res_b, indent=2))
+            else:
+                print(f"OK: {label}. {detail}")
+            return 0
+
         if args.cmd == "doctor":
             db_p = Path(args.db) if args.db else default_db_path()
             tok_p = default_tokens_path()
@@ -552,6 +673,22 @@ def main(argv: Optional[List[str]] = None) -> int:
             ]
             upd = check_for_update(__version__)
             arch_days = default_archive_days()
+            checks: List[Dict[str, Any]] = []
+            checks_error = ""
+            if db_p.is_file():
+                try:
+                    conn_d = sqlite3.connect(f"file:{db_p}?mode=ro", uri=True, timeout=5.0)
+                    try:
+                        conn_d.row_factory = sqlite3.Row
+                        has_tbl = conn_d.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='health_checks'"
+                        ).fetchone()
+                        if has_tbl:
+                            checks = [dict(r) for r in conn_d.execute("SELECT * FROM health_checks ORDER BY name")]
+                    finally:
+                        conn_d.close()
+                except sqlite3.Error as exc:
+                    checks_error = str(exc)
             report = {
                 "version": __version__,
                 "python": platform.python_version(),
@@ -571,6 +708,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "detected_binaries": found_bins,
                 "worker_config_loaded": bool(cfg),
                 "update": upd,
+                "checks": checks,
+                "checks_error": checks_error,
             }
             if args.as_json:
                 print(json.dumps(report, indent=2))
@@ -585,6 +724,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(f"  Tokens File:   {report['tokens_path']} ({report['tokens_count']} issued, mode={tok_mode or 'n/a'})")
                 print(f"  Auto-Archive:  {f'{arch_days}d' if arch_days > 0 else 'disabled (0)'} (AGENT_BOARD_ARCHIVE_DAYS)")
                 print(f"  Detected CLIs: {', '.join(found_bins) if found_bins else '(none on PATH)'}")
+                if checks_error:
+                    print(f"  Board checks:  could not read them ({checks_error})")
+                elif not checks:
+                    print("  Board checks:  none recorded (agent-board backup / drill, or the desk profile's timers)")
+                for c in checks:
+                    age = max(0, int(time.time()) - int(c.get("checked_at") or 0))
+                    overdue = bool(c.get("max_age_sec")) and age > int(c["max_age_sec"])
+                    state = "FAILED" if not c.get("ok") else ("OVERDUE" if overdue else "OK")
+                    label_c = str(c.get("label") or c["name"]) + ":"
+                    print(f"  {label_c:<16}{state} ({age // 3600}h ago) {str(c.get('detail') or '')[:100]}")
                 if upd.get("disabled"):
                     print("  Updates:       disabled (AGENT_BOARD_NO_UPDATE_CHECK)")
                 elif upd.get("update_available"):
@@ -726,6 +875,19 @@ def main(argv: Optional[List[str]] = None) -> int:
             elif args.cmd == "standup":
                 res = client._req("GET", "/api/standup", query={"hours": str(args.hours)})
                 _print_standup(res, args.as_json)
+            elif args.cmd == "today":
+                _print_today(client._req("GET", "/api/today", query={"visible": str(args.visible)}), args.as_json)
+            elif args.cmd == "import":
+                payload_imp: Dict[str, Any] = {
+                    "markdown": _read_plan_file(args.file),
+                    "plan": args.plan,
+                    "source": args.file,
+                    "dry_run": args.dry_run,
+                    "create_lanes": args.create_lanes,
+                }
+                if args.lane_level is not None:
+                    payload_imp["lane_level"] = args.lane_level
+                _print_import(client._req("POST", "/api/import/sprint-plan", payload_imp), args.as_json)
             elif args.cmd == "sweep":
                 res = client._req("POST", "/api/maintenance/sweep", {"stale_days": args.stale_days, "apply": bool(args.apply)})
                 _print_sweep(res, args.as_json)
@@ -774,12 +936,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                             "label": args.label,
                             "admin": args.admin,
                             "human": args.human,
+                            "advisor": args.advisor,
                         },
                     )
                     if args.as_json:
                         print(json.dumps(res, indent=2))
                     else:
-                        _print_issued_token(res["token"], args.url, args.roles, args.harness, args.label)
+                        _print_issued_token(res["token"], args.url, args.roles, args.harness, args.label, args.advisor)
                 elif args.tok_cmd == "list":
                     res = client._req("GET", "/api/tokens")
                     _print_out(res.get("tokens", []), args.as_json)
@@ -914,6 +1077,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                 _print_out(store.list_workers(), args.as_json)
             elif args.cmd == "standup":
                 _print_standup(store.standup_summary(hours=args.hours), args.as_json)
+            elif args.cmd == "today":
+                _print_today(store.today(visible=max(1, min(args.visible, 50))), args.as_json)
+            elif args.cmd == "import":
+                try:
+                    parsed_plan = parse_sprint_plan(
+                        _read_plan_file(args.file), plan=args.plan, source_name=args.file, lane_level=args.lane_level
+                    )
+                except ValueError as exc:
+                    raise BoardError(str(exc), 400) from exc
+                _print_import(
+                    store.import_plan(parsed_plan, created_by="local-cli", dry_run=args.dry_run, create_lanes=args.create_lanes),
+                    args.as_json,
+                )
             elif args.cmd == "sweep":
                 _print_sweep(store.sweep_stale_tasks(stale_days=args.stale_days, apply=bool(args.apply)), args.as_json)
             elif args.cmd == "archive":
@@ -954,11 +1130,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if args.tok_cmd == "issue":
                     if args.human and not confirm_human_issuance():
                         raise BoardError("Human approver token not minted.", 403)
-                    res = issue_token(args.roles, args.harness, args.label, args.admin, human=args.human)
+                    try:
+                        res = issue_token(
+                            args.roles, args.harness, args.label, args.admin, human=args.human, advisor=args.advisor
+                        )
+                    except ValueError as exc:
+                        raise BoardError(str(exc), 400) from exc
                     if args.as_json:
                         print(json.dumps(res, indent=2))
                     else:
-                        _print_issued_token(res["token"], args.url, args.roles, args.harness, args.label)
+                        _print_issued_token(res["token"], args.url, args.roles, args.harness, args.label, args.advisor)
                 elif args.tok_cmd == "list":
                     _print_out(list_tokens(), args.as_json)
                 elif args.tok_cmd == "update":
