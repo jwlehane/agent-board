@@ -46,13 +46,22 @@ from board.mcp import (
     render_consent_html,
     resolve_mcp_identity,
 )
+from board.demo import seed_business_demo
+from board.importer import parse_sprint_plan
 from board.store import BoardError, BoardStore, default_archive_days, default_db_path
 from board.tokens import (
     authorized_for_role,
+    authorized_to_read,
+    create_invite,
     default_tokens_path,
+    is_advisor,
     is_human,
     issue_token,
+    list_invites,
     list_tokens,
+    reads_all_lanes,
+    redeem_invite,
+    revoke_invite,
     revoke_token,
     update_token,
 )
@@ -202,9 +211,23 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
         return None
 
     def _require_admin(self, ident: Dict[str, Any]) -> bool:
-        if not ident.get("admin"):
+        if not ident.get("admin") or is_advisor(ident):
             self._send_json(HTTPStatus.FORBIDDEN, {"error": "Admin token required."})
             return False
+        return True
+
+    def _refuse_advisor_write(self, ident: Dict[str, Any], path: str) -> bool:
+        """Advisor tokens read and comment; every other write is refused here, by name."""
+        if not is_advisor(ident):
+            return False
+        parts = path.strip("/").split("/")
+        if len(parts) == 4 and parts[:2] == ["api", "tasks"] and parts[3] == "comment":
+            return False
+        self._send_json(
+            HTTPStatus.FORBIDDEN,
+            {"error": "Advisor tokens are read-only. They can read every lane and comment on cards, nothing else.",
+             "advisor": True},
+        )
         return True
 
     def _require_human(self, ident: Dict[str, Any], action: str) -> bool:
@@ -214,7 +237,8 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 {
                     "error": (
                         f"{action} requires a human approver token. Admin tokens, MCP and OAuth connections "
-                        "cannot approve. Mint one from a terminal with: agent-board token issue --human"
+                        "cannot approve. Ask an approver for an invite link, or run on the server: "
+                        "agent-board token invite"
                     ),
                     "needs_human": True,
                 },
@@ -284,8 +308,17 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 if not ident:
                     return
                 hours = _parse_int(qs["hours"], "hours", minimum=1) if "hours" in qs else 24
-                allowed = None if ident.get("admin") else list(ident.get("roles") or [])
+                allowed = None if reads_all_lanes(ident) else list(ident.get("roles") or [])
                 self._send_json(HTTPStatus.OK, self.server.store.standup_summary(hours=hours, allowed_roles=allowed))
+                return
+
+            if path == "/api/today":
+                ident = self._require_auth(allow_local_ui=True)
+                if not ident:
+                    return
+                allowed = None if reads_all_lanes(ident) else list(ident.get("roles") or [])
+                visible = _parse_int(qs["visible"], "visible", minimum=1, maximum=50) if "visible" in qs else 5
+                self._send_json(HTTPStatus.OK, self.server.store.today(allowed_roles=allowed, visible=visible))
                 return
 
             if path == "/api/tasks":
@@ -295,9 +328,9 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 req_role = qs.get("role")
                 if req_role:
                     resolved_req_role = self.server.store.resolve_lane(req_role)
-                    if not (authorized_for_role(ident, req_role) or authorized_for_role(ident, resolved_req_role)):
+                    if not (authorized_to_read(ident, req_role) or authorized_to_read(ident, resolved_req_role)):
                         raise BoardError(f"Token not authorized for role '{req_role}'.", 403)
-                allowed = None if ident.get("admin") else list(ident.get("roles") or [])
+                allowed = None if reads_all_lanes(ident) else list(ident.get("roles") or [])
                 limit = _parse_int(qs["limit"], "limit", minimum=1) if "limit" in qs else 200
                 include_archived = _parse_bool(qs["include_archived"], "include_archived") if "include_archived" in qs else False
                 tasks = self.server.store.list_tasks(
@@ -318,7 +351,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                         return
                     task_id = unquote(parts[2])
                     detail = self.server.store.get_task_detail(task_id)
-                    if not authorized_for_role(ident, detail["task"]["role"]):
+                    if not authorized_to_read(ident, detail["task"]["role"]):
                         raise BoardError("Token not authorized for this task's role.", 403)
                     self._send_json(HTTPStatus.OK, detail)
                     return
@@ -349,6 +382,13 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 if not ident or not self._require_admin(ident):
                     return
                 self._send_json(HTTPStatus.OK, {"tokens": list_tokens(self.server.tokens_path)})
+                return
+
+            if path == "/api/invites":
+                ident = self._require_auth(allow_local_ui=True)
+                if not ident or not self._require_admin(ident):
+                    return
+                self._send_json(HTTPStatus.OK, {"invites": list_invites(self.server.tokens_path)})
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})
@@ -398,9 +438,23 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.OK, resp)
                 return
 
+            # An approver link: the one-time code in the body is the credential, so this
+            # runs before sign-in. It only ever mints the token the invite describes.
+            if path == "/api/invites/redeem":
+                body = self._read_json()
+                try:
+                    res = redeem_invite(str(body.get("code") or ""), label=str(body.get("label") or ""),
+                                        path=self.server.tokens_path)
+                except ValueError as exc:
+                    raise BoardError(str(exc), 400) from exc
+                self._send_json(HTTPStatus.CREATED, res)
+                return
+
             # REST API endpoints
             ident = self._require_auth(allow_local_ui=True)
             if not ident:
+                return
+            if self._refuse_advisor_write(ident, path):
                 return
             body = self._read_json()
             author = ident.get("label") or ident.get("harness") or "agent"
@@ -460,7 +514,14 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 if len(parts) == 4:
                     task_id, verb = unquote(parts[2]), parts[3]
                     detail = self.server.store.get_task_detail(task_id)
-                    if not authorized_for_role(ident, detail["task"]["role"]):
+                    # Commenting needs read access only (an advisor may comment); every other
+                    # verb needs the right to act in the card's lane.
+                    allowed_here = (
+                        authorized_to_read(ident, detail["task"]["role"])
+                        if verb == "comment"
+                        else authorized_for_role(ident, detail["task"]["role"])
+                    )
+                    if not allowed_here:
                         raise BoardError("Token not authorized for this task's role.", 403)
                     run_id = _parse_int(body["run_id"], "run_id", minimum=1) if body.get("run_id") not in (None, "") else None
 
@@ -596,6 +657,28 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.OK, {"worker": worker})
                     return
 
+            if path == "/api/import/sprint-plan":
+                if not self._require_admin(ident):
+                    return
+                markdown = body.get("markdown")
+                if not isinstance(markdown, str) or not markdown.strip():
+                    raise BoardError("Send the plan as 'markdown' (a non-empty string).", 400)
+                lane_level = _parse_int(body["lane_level"], "lane_level", minimum=1, maximum=6) if body.get("lane_level") not in (None, "") else None
+                parsed = parse_sprint_plan(
+                    markdown,
+                    plan=str(body.get("plan") or ""),
+                    source_name=str(body.get("source") or ""),
+                    lane_level=lane_level,
+                )
+                res = self.server.store.import_plan(
+                    parsed,
+                    created_by=author,
+                    dry_run=_parse_bool(body["dry_run"], "dry_run") if "dry_run" in body else False,
+                    create_lanes=_parse_bool(body["create_lanes"], "create_lanes") if "create_lanes" in body else True,
+                )
+                self._send_json(HTTPStatus.OK, res)
+                return
+
             if path == "/api/maintenance/sweep":
                 if not self._require_admin(ident):
                     return
@@ -622,6 +705,12 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     author=author,
                 )
                 self._send_json(HTTPStatus.OK, res)
+                return
+
+            if path == "/api/demo/business":
+                if not self._require_admin(ident):
+                    return
+                self._send_json(HTTPStatus.CREATED, seed_business_demo(self.server.store))
                 return
 
             if path == "/api/demo/seed":
@@ -783,17 +872,52 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     return
                 is_tok_admin = _parse_bool(body["admin"], "admin") if "admin" in body else False
                 is_tok_human = _parse_bool(body["human"], "human") if "human" in body else False
+                is_tok_advisor = _parse_bool(body["advisor"], "advisor") if "advisor" in body else False
                 if is_tok_human and not self._require_human(ident, "Minting a human approver token"):
                     return
-                res = issue_token(
-                    roles=body.get("roles") or "general",
-                    harness=str(body.get("harness") or "generic"),
-                    label=str(body.get("label") or ""),
-                    admin=is_tok_admin,
-                    path=self.server.tokens_path,
-                    human=is_tok_human,
-                )
+                try:
+                    res = issue_token(
+                        roles=body.get("roles") or "general",
+                        harness=str(body.get("harness") or "generic"),
+                        label=str(body.get("label") or ""),
+                        admin=is_tok_admin,
+                        path=self.server.tokens_path,
+                        human=is_tok_human,
+                        advisor=is_tok_advisor,
+                    )
+                except ValueError as exc:
+                    raise BoardError(str(exc), 400) from exc
                 self._send_json(HTTPStatus.CREATED, res)
+                return
+
+            if path == "/api/invites":
+                # Same people who may mint a human token directly: a human approver with admin.
+                if not self._require_admin(ident) or not self._require_human(ident, "Creating an approver link"):
+                    return
+                is_inv_admin = _parse_bool(body["admin"], "admin") if "admin" in body else True
+                try:
+                    hours = float(body.get("hours", 24))
+                except (TypeError, ValueError) as exc:
+                    raise BoardError("'hours' must be a number.", 400) from exc
+                res = create_invite(
+                    roles=body.get("roles") or "*",
+                    label=str(body.get("label") or ""),
+                    admin=is_inv_admin,
+                    ttl_sec=int(hours * 3600),
+                    created_by=str(ident.get("label") or ident.get("prefix") or ""),
+                    path=self.server.tokens_path,
+                )
+                res["url"] = f"{self._base_url()}/#invite={res['code']}"
+                self._send_json(HTTPStatus.CREATED, res)
+                return
+
+            inv_parts = path.strip("/").split("/")
+            if len(inv_parts) == 4 and inv_parts[:2] == ["api", "invites"] and inv_parts[3] == "revoke":
+                if not self._require_admin(ident) or not self._require_human(ident, "Cancelling an approver link"):
+                    return
+                if not revoke_invite(inv_parts[2], path=self.server.tokens_path):
+                    raise BoardError(f"No pending approver link '{inv_parts[2]}'.", 404)
+                self._send_json(HTTPStatus.OK, {"revoked": True, "id": inv_parts[2]})
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})

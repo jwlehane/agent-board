@@ -91,7 +91,7 @@ cd ~/projects/agent-board
 bash install.sh
 ```
 
-Open `http://127.0.0.1:8731` in your browser and click **Load Sample Board** to explore demo tasks and mock workers right away.
+Open `http://127.0.0.1:8731` in your browser. On an empty board, click **Load Business Demo** to see a made-up landscaping company mid-week (approvals, a question, work in progress; [walkthrough](docs/demo-walkthrough.md)), or **Load Sample Board** for developer tasks and mock workers.
 
 ### Option B: macOS or Quick Local Test (No Background Service)
 
@@ -102,6 +102,26 @@ git clone https://github.com/jwlehane/agent-board.git ~/projects/agent-board
 cd ~/projects/agent-board
 python3 -m board.server --host 127.0.0.1 --port 8731 --local-admin
 ```
+
+### Option C: An Owner's Desk Server (for a Business, Not Just You)
+
+Use the desk profile when the board runs a business's work on a small server, cloud VM or office machine, and the owner approves from a phone. Run it as root from a checkout:
+
+```bash
+sudo bash install.sh --profile desk \
+  --public-url https://board.example.com \
+  --backup-copy-cmd 'rclone copy {file} client-drive:agent-board'
+```
+
+What it sets up, beyond a plain install:
+
+- **Its own system user** (`agent-board`). The database and tokens live in `/var/lib/agent-board` (`0750`, database `0600`), so an agent running as someone's login cannot open them. This closes the "same OS user" limit in [SECURITY.md](SECURITY.md).
+- **No loopback admin.** Every request needs a token, even from the server itself.
+- **Hardened systemd units** (read-only system, private `/tmp`, no new privileges), plus a **nightly backup** at 02:30 and a **weekly restore drill** on Sunday at 03:30. A failed or overdue backup or drill shows up at the top of **Today**.
+- **The owner's approver link.** The installer prints a one-time link instead of a token. Open it on your phone and it creates your human approver token there, ready for your password manager. No admin token is written to disk.
+- **A wrapper** at `/usr/local/bin/agent-board` that runs the CLI as the service user, so `sudo agent-board today` works.
+
+It finishes by taking the first backup and running the first drill, and exits with an error if either fails. Re-running it upgrades the code in place and keeps the data. Put the board behind HTTPS (Cloudflare Tunnel, Tailscale Funnel or a reverse proxy) before you share `--public-url`.
 
 ---
 
@@ -139,6 +159,56 @@ Follow these steps to add a machine, editor, or mobile app. For detailed instruc
 ---
 
 ## Everyday Features
+
+### Today: What Needs You, Ranked
+
+The first thing on the Web UI is **Today**: at most five things that need a person, most urgent first, with **Show N more** for the rest. The same list is `agent-board today`, `GET /api/today` and the MCP tool `board_today`, so you can ask your phone assistant "what needs me?"
+
+Items are ranked by kind first, then by card priority, then by how long they have waited:
+
+1. **Health:** a backup or restore drill failed or is overdue, or the board could not read part of its own data. A part it cannot read is shown as an item, never as a silent zero.
+2. **Approvals:** `gate` cards waiting for you to approve the start, or to approve the result.
+3. **Decisions:** `silent` or `notify` cards an agent handed back for review.
+4. **Questions:** cards an agent blocked because it needs your input, or a tool it does not have.
+5. **Nobody is covering it:** ready cards that have waited a day with no online worker for the lane, agent type or pinned worker, and `pair` cards with no second agent to review them. Hosted assistants never send heartbeats, so a claim in the last 3 days counts as coverage.
+6. **Stale:** cards stuck in the same place too long.
+
+Priority never lifts an item into a higher kind: a priority-5 stale card still comes after a priority-0 approval. Tap an item to open its card (or its lane). Lane tokens see only their lanes.
+
+### Read-Only Advisor Tokens
+
+An advisor token is for someone who should see everything and change nothing: a consultant, a bookkeeper, or an AI assistant you ask for advice. It reads every lane (cards, Today, standup, workers, lanes, agent types) and can comment on cards. Every other write is refused with `403`, through REST, MCP or OAuth.
+
+```bash
+agent-board token issue --advisor --label jlc-advisor
+```
+
+Or click **Workers → + Advisor Token** in the Web UI. An advisor token can never also be admin, human or tied to lanes: the board refuses to mint or edit one that way, and ignores those flags if `tokens.json` is edited by hand. Over MCP, an advisor sees only the read tools and `board_comment`.
+
+### Import a Sprint Plan
+
+Turn a Markdown plan into cards in one step. Each `##` heading is a lane and each bullet under it is a card:
+
+```markdown
+# Spring push
+
+## Sales
+- Call back the three warm leads from the trade show [p4]
+- Send the revised quote to Harbor Dental [gate]
+  Done when: the customer has the quote and the price matches the price sheet.
+
+## Books
+- Reconcile March card statements [for:claude]
+```
+
+```bash
+agent-board import sprint-plan plan.md --dry-run   # show what it would create
+agent-board import sprint-plan plan.md             # create lanes and cards
+```
+
+Tags in a bullet: a tier (`[gate]`, `[pair]`, `[notify]`, `[silent]`), a priority (`[p0]`–`[p5]` or `[priority:N]`) and an agent type (`[for:claude]`). Indented lines become the card body, and a `Done when:` or `Acceptance:` line becomes its acceptance check. Checked items (`- [x]`) are skipped. Without a tier tag, a card gets its lane's default tier.
+
+Importing is safe to repeat: each card remembers where it came from (the plan, lane and title), so a second run skips cards that already exist, even if they have since moved or finished. New lanes are created unless you pass `--no-create-lanes`. Admins can also `POST /api/import/sprint-plan` with `{"markdown": "..."}`. See [docs/examples/sprint-plan.md](docs/examples/sprint-plan.md) for a fuller example.
 
 ### Safe Task Claiming & Crash Recovery
 
@@ -202,6 +272,8 @@ Cards in a lane nobody has defined still work; the board warns you. Set `AGENT_B
 
 - **Safe SQLite backups:** Every schema update (`board/migrations.py`) automatically saves a hot SQLite `.backup()` copy (`board.db.bak-v<ver>-<ts>`) before changing tables.
 
+- **Backups you have tested:** `agent-board backup` writes a self-contained copy of the board (`0600`) with a manifest of its checksum and card count, keeps the newest 14 (`--keep`), and can hand each one to a copy command for offsite storage (`--copy-cmd 'rclone copy {file} drive:board'`; run directly, never through a shell). `agent-board drill` restores the newest backup into a scratch folder, runs SQLite's integrity check, and checks that every card on the live board that was created before the backup is in it. Both record their result, and **Today** and `agent-board doctor` show a failed run, or one that has not run in 2 days (backup) or 8 days (drill). The desk profile schedules both for you.
+
 - **One-command updater:** Run `agent-board update` (`update.sh`) to verify a clean git folder, back up the database, pull updates, run migrations, restart services, and verify health.
 
 - **Redacted diagnostics:** Run `agent-board doctor` to check Python, disk permissions (`0600`), local CLI tools, server health, and newer releases—without leaking secrets.
@@ -216,11 +288,15 @@ Cards in a lane nobody has defined still work; the board warns you. Set `AGENT_B
 
 - **Least-privilege lanes:** A worker token only sees and edits tasks in its assigned lanes. Only an `admin` token can view all lanes, pause workers, define lanes and agent types, run sweeps, or manage tokens.
 
-- **Only a human approves (`v0.4.0`):** Approving a `gate` or `review` card needs a token minted with `--human`. Admin rights alone are not enough, so an agent holding an admin token still cannot approve, claim or complete an unapproved `gate` card, or archive and restore one to `done`. Connections through MCP or OAuth are never treated as human, even when authorized with a human token. `pair` cards are the one place agents sign off, and only on each other's work: the builder's worker id and token can never approve it. Only a human can mint a human token or turn the flag on, and minting one locally needs an interactive terminal. The installer offers to mint yours, shows it once, and does not save it.
+- **Only a human approves (`v0.4.0`):** Approving a `gate` or `review` card needs a token minted with `--human`. Admin rights alone are not enough, so an agent holding an admin token still cannot approve, claim or complete an unapproved `gate` card, or archive and restore one to `done`. Connections through MCP or OAuth are never treated as human, even when authorized with a human token. `pair` cards are the one place agents sign off, and only on each other's work: the builder's worker id and token can never approve it. Only a human can mint a human token or turn the flag on. A person gets one by opening an **approver link** (below); creating a link needs a human approver signed in, or a person at the server's terminal.
 
 - **Proxy-safe local admin:** Starting the server with `--local-admin` only auto-signs in direct connections from `127.0.0.1` / `::1` when no proxy headers (`X-Forwarded-For` or `CF-Connecting-IP`) are present and no token was sent. Public requests and `/mcp` always require a token. Local admin is not human: agents on the same machine reach the same loopback port, so it cannot approve unless you also pass `--local-human` (only do that on a machine no agent runs on).
 
-- **Know the limit:** These checks live in the server. An agent running as the same OS user, with read access to the database file, can still edit it directly. For a hard boundary, run the board as its own user. See [SECURITY.md](SECURITY.md).
+- **Approver links instead of pasted tokens (`v0.5.0`):** An approver signed in to the Web UI clicks **Workers → + Invite Approver** and sends the link to their other phone or a co-owner. Opening it creates that person's human approver token in their own browser and signs them in, so the browser's password manager can save it. A link works once, expires (1 hour to 7 days, default 24 hours), can be cancelled, and is stored only as a hash, so a link left in an old message stops working once it is used. Admin tokens, agents, MCP and advisors cannot create one. For the very first approver, the installer prints a link, or run `agent-board token invite` in a terminal on the server.
+
+- **Advisors read, and only read (`v0.5.0`):** An advisor token sees every lane and can comment, nothing more. It can never be admin, human or lane-scoped, even if `tokens.json` is edited by hand.
+
+- **Know the limit:** These checks live in the server. An agent running as the same OS user, with read access to the database file, can still edit it directly. For a hard boundary, run the board as its own user: the desk profile (`install.sh --profile desk`) does this for you. See [SECURITY.md](SECURITY.md).
 
 - **Persistent OAuth 2.1 with instant revoke (`v0.3.1`):** Hosted MCP clients use OAuth 2.1 + PKCE with strict `redirect_uri` checks (`https://` or exact loopback). Access tokens (`abo_*`, 24h) and single-use rotating refresh tokens (`abr_*`, 90d) are hashed in SQLite WAL and stop working the instant you revoke the parent `abt_*` token.
 
@@ -232,6 +308,7 @@ Pass `--url` and `--token` (or set `AGENT_BOARD_URL` and `AGENT_BOARD_TOKEN`) to
 
 | Command | What It Does |
 | :--- | :--- |
+| `agent-board today [--visible 5]` | What needs a person right now, ranked: health, approvals, decisions, questions, uncovered work, stale cards |
 | `agent-board list [--status S] [--role R] [--include-archived]` | List tasks sorted by active priority (`running`, `review`, `blocked`, `ready`, `done`) |
 | `agent-board add TITLE [--role R] [--tier silent\|notify\|pair\|gate] [--priority 0..5]` | Add a new task card (supports `--body`, `--repo`, `--acceptance`, `--agent-type TYPE`, `--worker ID`, `--reviewer-type TYPE` for `pair`) |
 | `agent-board assign TASK_ID [--agent-type TYPE \| --worker ID \| --anyone]` | Leave a `ready`/`blocked` card for an agent type, one worker, or anyone in its lane |
@@ -251,9 +328,15 @@ Pass `--url` and `--token` (or set `AGENT_BOARD_URL` and `AGENT_BOARD_TOKEN`) to
 | `agent-board archive [TASK_ID \| --older-than N --apply]` | Archive a card or clean up `done` cards older than N days (dry-run by default) |
 | `agent-board unarchive TASK_ID [--to done\|ready]` | Restore an `archived` card to `done` or reopen it to `ready` |
 | `agent-board doctor` | Run health, file-permission, CLI, and update checks |
+| `agent-board demo business` | Load the Hillside Landscaping demo onto an empty board, for a [10-minute phone walkthrough](docs/demo-walkthrough.md) |
+| `agent-board import sprint-plan FILE [--dry-run] [--plan NAME] [--no-create-lanes]` | Turn a Markdown plan into lanes and cards; safe to run again |
+| `agent-board backup [--dest DIR] [--keep 14] [--copy-cmd CMD]` | Write a verified backup with a manifest, prune old ones, optionally copy it offsite |
+| `agent-board drill [--dest DIR]` | Restore the newest backup to a scratch folder and check it against the live board |
 | `agent-board migrate [--dry-run]` | Preview or apply database upgrades with automatic backup |
 | `agent-board update [--force]` | Back up SQLite, pull `origin/main`, migrate, restart services, run `doctor` |
-| `agent-board token {issue,list,update,revoke}` | Create (`--roles`, `--harness`, `--label`, `--admin`, `--human`), list, edit (`--human/--no-human` needs a human), or revoke tokens |
+| `agent-board token invite [--label NAME] [--hours 24] [--roles R] [--no-admin]` | Create a one-time approver link: opening it gives a person their human approver token in their browser. Needs a human approver token, or an interactive terminal on the server |
+| `agent-board token invites [--revoke ID]` | List approver links (pending, used, expired, cancelled), or cancel one |
+| `agent-board token {issue,list,update,revoke}` | Create (`--roles`, `--harness`, `--label`, `--admin`, `--human`, `--advisor`), list, edit (`--human/--no-human` needs a human), or revoke tokens |
 | `agent-board lane {list,add,update,remove}` | Define lanes (`--display-name`, `--description`, `--aliases`, `--color`, `--default-tier`) |
 | `agent-board agent-type {list,add,update,remove}` | Define agent types (`--name`, `--kind cli\|gui\|cloud`, `--adapter`, `--cmd`, `--description`) |
 | `agent-board worker-heartbeat --worker-id ID ...` | Send worker status and pick up any role/pause changes from the server |
@@ -273,6 +356,8 @@ Pass `--url` and `--token` (or set `AGENT_BOARD_URL` and `AGENT_BOARD_TOKEN`) to
 | `AGENT_BOARD_LOCAL_ADMIN` | `1` | Set to `0` (or `--no-local-admin`) to require a token even on `localhost` |
 | `AGENT_BOARD_LOCAL_HUMAN` | `0` | Set to `1` (or `--local-human`) to let loopback local admin approve. Only on a machine no agent runs on |
 | `AGENT_BOARD_STRICT_LANES` | `0` | Set to `1` to refuse cards in lanes nobody has defined (otherwise they get a warning) |
+| `AGENT_BOARD_BACKUP_DIR` | `~/.local/share/agent-board/backups` | Where `agent-board backup` writes and `drill` reads (desk profile: `/var/lib/agent-board/backups`) |
+| `AGENT_BOARD_BACKUP_COPY_CMD` | *(unset)* | Default `--copy-cmd` for backups. `{file}` is replaced by the backup's path; run without a shell |
 | `AGENT_BOARD_PAIR_MAX_ROUNDS` | `3` | Review rounds a `pair` card may end in "changes requested" before it is blocked for a person to decide |
 | `PAIR_REVIEWS` | `1` | Set to `0` so `agent-worker.sh` only builds and never reviews `pair` cards |
 | `AGENT_BOARD_URL` | *(from `worker.json`)* | Server URL used by the CLI, MCP bridge, and worker scripts |

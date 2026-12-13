@@ -29,6 +29,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from board import today as today_mod
 from board.migrations import run_migrations
 from board.webhooks import emit_event
 
@@ -1799,6 +1800,251 @@ class BoardStore:
                     "blocked": blocked,
                     "workers": workers_summary,
                 }
+            finally:
+                conn.close()
+
+    # ------------------------------------------------------------------
+    # Plan import (board/importer.py parses; this writes, in one transaction)
+    # ------------------------------------------------------------------
+    def import_plan(
+        self,
+        parsed: Dict[str, Any],
+        created_by: str = "import",
+        dry_run: bool = False,
+        create_lanes: bool = True,
+    ) -> Dict[str, Any]:
+        """Write a parsed plan: new lanes, then one ready card per new key.
+
+        A card whose ``import_key`` is already on the board, in any status, is
+        skipped, so importing the same plan twice creates nothing the second time.
+        The whole import is one transaction: it lands completely or not at all.
+        ``dry_run`` reports what would happen and changes nothing.
+        """
+        now = int(time.time())
+        created: List[Dict[str, Any]] = []
+        skipped: List[Dict[str, Any]] = []
+        lanes_created: List[str] = []
+        warnings: List[str] = list(parsed.get("warnings") or [])
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                plan_lanes = parsed.get("lanes") or []
+                missing = []
+                lane_map: Dict[str, str] = {}
+                for lane in plan_lanes:
+                    resolved = self._resolve_lane_conn(conn, lane["name"])
+                    exists = conn.execute("SELECT 1 FROM lanes WHERE lower(name)=?", (resolved.lower(),)).fetchone()
+                    if exists:
+                        lane_map[lane["name"]] = resolved
+                    elif lane.get("cards"):
+                        missing.append(lane)
+                if missing and not create_lanes:
+                    raise BoardError(
+                        "These lanes are not defined: "
+                        + ", ".join(m["name"] for m in missing)
+                        + ". Define them first, or import without --no-create-lanes.",
+                        400,
+                    )
+                for lane in missing:
+                    slug = self._clean_slug(lane["name"], "lane name")
+                    conn.execute(
+                        "INSERT INTO lanes(name, display_name, description, aliases_json, color, default_tier, "
+                        "default_prompt, min_mem_mb, created_at, updated_at) "
+                        "VALUES (?, ?, ?, '[]', '', 'notify', '', 512, ?, ?)",
+                        (slug, (lane.get("display_name") or slug)[:120], (lane.get("description") or "")[:500], now, now),
+                    )
+                    lane_map[lane["name"]] = slug
+                    lanes_created.append(slug)
+
+                for lane in plan_lanes:
+                    target = lane_map.get(lane["name"])
+                    if not target:
+                        continue
+                    lane_row = conn.execute("SELECT default_tier FROM lanes WHERE name=?", (target,)).fetchone()
+                    lane_tier = str(lane_row["default_tier"] or "notify") if lane_row else "notify"
+                    for c in lane.get("cards") or []:
+                        key = str(c["key"])
+                        prior = conn.execute(
+                            "SELECT id, status FROM tasks WHERE import_key=?", (key,)
+                        ).fetchone()
+                        if prior:
+                            skipped.append(
+                                {"title": c["title"], "lane": target, "task_id": prior["id"],
+                                 "reason": f"already imported ({prior['status']})"}
+                            )
+                            continue
+                        tier = (c.get("tier") or lane_tier).lower()
+                        if tier not in VALID_TIERS:
+                            tier = "notify"
+                        priority = c.get("priority")
+                        priority = 1 if priority is None else max(0, min(5, int(priority)))
+                        canon_h = None
+                        if c.get("agent_type"):
+                            try:
+                                canon_h, _w, a_warn = self._resolve_assignment_conn(conn, target, c["agent_type"], "")
+                                warnings.extend(f"'{c['title']}': {w}" for w in a_warn)
+                            except BoardError as exc:
+                                warnings.append(f"'{c['title']}': {exc} The card is open to any agent in the lane.")
+                                canon_h = None
+                        task_id = "t_" + secrets.token_hex(5)
+                        conn.execute(
+                            "INSERT INTO tasks(id, title, body, status, role, tier, priority, repo, acceptance, created_by, "
+                            "assigned_harness, created_at, updated_at, status_changed_at, import_key) "
+                            "VALUES (?, ?, ?, 'ready', ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?)",
+                            (task_id, c["title"], c.get("body") or "", target, tier, priority, c.get("acceptance") or "",
+                             created_by, canon_h, now, now, now, key),
+                        )
+                        self._log_event(
+                            conn, task_id, "created",
+                            {"role": target, "tier": tier, "priority": priority, "by": created_by,
+                             "assigned_harness": canon_h, "import_key": key, "plan": parsed.get("plan")},
+                        )
+                        created.append({"id": task_id, "title": c["title"], "lane": target, "tier": tier,
+                                        "priority": priority, "assigned_harness": canon_h})
+                if dry_run:
+                    conn.execute("ROLLBACK")
+                else:
+                    conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+        return {
+            "plan": parsed.get("plan"),
+            "dry_run": bool(dry_run),
+            "created": created,
+            "skipped": skipped,
+            "lanes_created": lanes_created,
+            "warnings": warnings,
+        }
+
+    # ------------------------------------------------------------------
+    # Today: the few things only a person can move, ranked (board/today.py)
+    # ------------------------------------------------------------------
+    def today(
+        self,
+        allowed_roles: Optional[List[str]] = None,
+        now: Optional[int] = None,
+        visible: int = today_mod.VISIBLE,
+    ) -> Dict[str, Any]:
+        """Read each source on its own and rank them with ``board.today.build``.
+
+        A source that fails to read becomes ``{"error": ...}``, which Today shows as
+        a "could not tell" item instead of a short list that looks complete.
+        """
+        now_ts = int(time.time()) if now is None else int(now)
+        role_clause = ""
+        role_params: List[Any] = []
+        scoped_out = False
+        if allowed_roles is not None and "*" not in allowed_roles:
+            if not allowed_roles:
+                scoped_out = True
+            else:
+                role_clause = f" AND role IN ({','.join('?' for _ in allowed_roles)})"
+                role_params = list(allowed_roles)
+
+        snapshots: Dict[str, Any] = {}
+        with self._lock:
+            conn = self._connect()
+            try:
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    self._sweep_expired_leases(conn)
+                    self._sweep_auto_archive(conn)
+                    conn.execute("COMMIT")
+                except sqlite3.Error:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+
+                try:
+                    if scoped_out:
+                        snapshots["cards"] = []
+                    else:
+                        rows = conn.execute(
+                            "SELECT * FROM tasks WHERE status IN ('ready', 'review', 'blocked')"
+                            f"{role_clause} ORDER BY priority DESC, created_at ASC LIMIT 1000",
+                            role_params,
+                        ).fetchall()
+                        snapshots["cards"] = self._enrich_tasks(conn, [dict(r) for r in rows], now=now_ts)
+                except (sqlite3.Error, ValueError, TypeError) as exc:
+                    snapshots["cards"] = {"error": str(exc)}
+
+                try:
+                    snapshots["workers"] = [
+                        {
+                            "id": str(w["id"]),
+                            "harness": str(w["harness"] or ""),
+                            "lanes": self._worker_lanes(w),
+                            "online": self._worker_online(w, now_ts),
+                            "paused": bool(w["paused"]),
+                        }
+                        for w in conn.execute("SELECT * FROM workers").fetchall()
+                    ]
+                except (sqlite3.Error, ValueError, TypeError) as exc:
+                    snapshots["workers"] = {"error": str(exc)}
+
+                try:
+                    snapshots["claims"] = [
+                        {"worker_id": r["worker_id"], "harness": r["harness"], "role": r["role"]}
+                        for r in conn.execute(
+                            "SELECT r.worker_id, r.harness, t.role FROM runs r JOIN tasks t ON t.id = r.task_id "
+                            "WHERE r.started_at >= ?",
+                            (now_ts - today_mod.COVER_WINDOW_SEC,),
+                        ).fetchall()
+                    ]
+                except (sqlite3.Error, ValueError, TypeError) as exc:
+                    snapshots["claims"] = {"error": str(exc)}
+
+                try:
+                    snapshots["health"] = [dict(r) for r in conn.execute("SELECT * FROM health_checks ORDER BY name").fetchall()]
+                except (sqlite3.Error, ValueError, TypeError) as exc:
+                    snapshots["health"] = {"error": str(exc)}
+            finally:
+                conn.close()
+        return today_mod.build(snapshots, now=now_ts, visible=visible)
+
+    def record_health_check(
+        self,
+        name: str,
+        ok: bool,
+        detail: str = "",
+        label: str = "",
+        max_age_sec: int = 0,
+        now: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Record the latest result of a board check (backup, restore drill)."""
+        key = self._clean_slug(name, "check name")
+        now_ts = int(time.time()) if now is None else int(now)
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                prev = conn.execute("SELECT last_ok_at FROM health_checks WHERE name=?", (key,)).fetchone()
+                last_ok = now_ts if ok else (prev["last_ok_at"] if prev else None)
+                conn.execute(
+                    "INSERT INTO health_checks(name, label, ok, detail, max_age_sec, checked_at, last_ok_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(name) DO UPDATE SET label=excluded.label, ok=excluded.ok, detail=excluded.detail, "
+                    "max_age_sec=excluded.max_age_sec, checked_at=excluded.checked_at, last_ok_at=excluded.last_ok_at",
+                    (key, label or key, 1 if ok else 0, (detail or "")[:1000], max(0, int(max_age_sec)), now_ts, last_ok),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+        return {"name": key, "ok": bool(ok), "detail": detail, "checked_at": now_ts, "last_ok_at": last_ok}
+
+    def list_health_checks(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                return [dict(r) for r in conn.execute("SELECT * FROM health_checks ORDER BY name").fetchall()]
             finally:
                 conn.close()
 

@@ -251,6 +251,39 @@
     .telemetry-pills .pill { font-size: 0.66rem; padding: 0.1rem 0.42rem; }
     .btn-show-more { inline-size: 100%; text-align: center; }
 
+    /* Today: the few things only a person can move */
+    .today {
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 0.65rem 0.75rem; display: grid; gap: 0.45rem;
+    }
+    .today-head { display: flex; align-items: baseline; gap: 0.55rem; flex-wrap: wrap; }
+    .today-head h2 { margin: 0; font-size: 1rem; }
+    .today-head .desc { font-size: 0.76rem; }
+    .today-head .chip { margin-inline-start: auto; }
+    .today-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.35rem; }
+    .today-item > button {
+      inline-size: 100%; box-sizing: border-box; text-align: start; font: inherit; color: var(--text);
+      display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0.15rem 0.5rem; align-items: center;
+      padding: 0.42rem 0.55rem; border: 1px solid var(--border); border-radius: 10px;
+      background: var(--surface-2); cursor: pointer;
+    }
+    .today-item > button:hover, .today-item > button:focus-visible { border-color: var(--accent); outline: none; }
+    .today-item .pill { font-size: 0.66rem; padding: 0.08rem 0.45rem; white-space: nowrap; }
+    .today-title { font-size: 0.85rem; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .today-why {
+      grid-column: 1 / -1; font-size: 0.75rem; color: var(--muted);
+      display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+    }
+    .today-item[data-tier="health"] > button { border-color: color-mix(in srgb, var(--danger) 55%, var(--border)); }
+    .today-item[data-tier="approval"] > button { border-color: color-mix(in srgb, var(--warn) 45%, var(--border)); }
+    .today-empty { margin: 0; font-size: 0.82rem; color: var(--ok); }
+    .today-error { margin: 0; font-size: 0.82rem; color: var(--danger); }
+
+    @media (max-width: 600px) {
+      #subtitle, #today-sub { display: none; }
+      .today { padding: 0.55rem 0.6rem; }
+    }
+
     @media (max-width: 959px) {
       .mobile-col-bar { display: flex; }
       .kanban, .kanban[data-cols="6"] { grid-template-columns: minmax(0, 1fr); }
@@ -286,7 +319,7 @@
     pre.codebox {
       margin: 0; padding: 0.8rem 0.9rem; border-radius: 8px;
       background: #050811; color: #e2e8f0; border: 1px solid var(--border);
-      font-family: var(--font-mono); font-size: 0.76rem; overflow-x: auto; white-space: pre-wrap;
+      font-family: var(--font-mono); font-size: 0.76rem; overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere;
     }
 
     dialog.modal {
@@ -331,6 +364,7 @@
     details.tip-box p, details.tip-box ul { margin: 0.45rem 0 0; color: var(--muted); }
     .docs-tabs { display: flex; flex-wrap: wrap; gap: 0.35rem; border-block-end: 1px solid var(--border); padding-block-end: 0.65rem; }
     .code-wrap { position: relative; }
+    .code-wrap pre.codebox { padding-inline-end: 4.6rem; }
     .copy-btn {
       position: absolute; inset-block-start: 0.4rem; inset-inline-end: 0.45rem;
       padding: 0.18rem 0.48rem; font-size: 0.7rem; opacity: 0.88;
@@ -385,6 +419,15 @@
 
     <!-- TAB 1: KANBAN BOARD -->
     <section id="panel-board" class="shell" style="gap:0.85rem">
+      <section class="today" id="today-panel" aria-labelledby="today-title">
+        <div class="today-head">
+          <h2 id="today-title">Today</h2>
+          <span class="desc" id="today-sub">What needs you, most important first.</span>
+          <span class="pill" id="advisor-pill" data-tone="pair" hidden title="This token reads every lane and can comment. It cannot change anything else.">Advisor · read-only</span>
+          <button type="button" class="chip" id="btn-today-more" hidden aria-expanded="false"></button>
+        </div>
+        <ol class="today-list" id="today-list"></ol>
+      </section>
       <div class="toolbar">
         <button type="button" class="btn btn-primary" id="btn-new-task">+ New Task</button>
         <button type="button" class="btn" id="btn-standup">Standup</button>
@@ -398,10 +441,11 @@
       <div class="welcome-box" id="welcome-box" hidden>
         <div>
           <strong>Welcome to Agent Board</strong>
-          <p style="margin:0.2rem 0 0;font-size:0.82rem;color:var(--muted)">Your board is empty. Load sample tasks and mock workers to explore the workflow immediately, or create your first real task.</p>
+          <p style="margin:0.2rem 0 0;font-size:0.82rem;color:var(--muted)">Your board is empty. Load the business demo to see a small company's week (approvals, a question, work in progress), load developer sample tasks, or create your first real task.</p>
         </div>
         <div class="toolbar">
-          <button type="button" class="btn btn-primary" id="btn-seed-demo">Load Sample Board</button>
+          <button type="button" class="btn btn-primary" id="btn-seed-business">Load Business Demo</button>
+          <button type="button" class="btn" id="btn-seed-demo">Load Sample Board</button>
           <button type="button" class="btn" id="btn-welcome-worker">Add a Worker</button>
         </div>
       </div>
@@ -510,7 +554,8 @@
         <div class="card-head">
           <h2>Issued Scoped Tokens</h2>
           <span class="mono" style="font-size:0.75rem;color:var(--muted)">Only SHA-256 hashes are stored on disk</span>
-          <button type="button" class="btn btn-sm" id="btn-add-human" hidden title="Mint an approver token for a person">+ Human Approver Token</button>
+          <button type="button" class="btn btn-sm" id="btn-add-human" hidden title="Send a person a one-time link to their own approver token">+ Invite Approver</button>
+          <button type="button" class="btn btn-sm" id="btn-add-advisor" hidden title="Mint a read-only token for an outside advisor">+ Advisor Token</button>
         </div>
         <div class="table-wrap">
           <table>
@@ -527,6 +572,17 @@
             </thead>
             <tbody id="tokens-tbody"></tbody>
           </table>
+        </div>
+        <div id="invites-wrap" hidden style="margin-block-start:0.85rem">
+          <h3 style="font-size:0.9rem;margin:0 0 0.4rem">Approver links</h3>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Name</th><th>State</th><th>Created by</th><th>Expires / used by</th><th>Action</th></tr>
+              </thead>
+              <tbody id="invites-tbody"></tbody>
+            </table>
+          </div>
         </div>
       </div>
     </section>
@@ -1041,7 +1097,7 @@
         <label style="display:flex;align-items:center;gap:0.45rem;font-size:0.82rem;cursor:pointer">
           <input type="checkbox" id="ap-remember"> Remember until this tab closes
         </label>
-        <p class="desc" style="margin:0">No approver token yet? Run <code>agent-board token issue --human --admin --label you</code> in a terminal on the board's machine.</p>
+        <p class="desc" style="margin:0">No approver token yet? Ask someone who approves on this board for an approver link (<strong>Workers → + Invite Approver</strong>). For the first one, run <code>agent-board token invite</code> on the board's machine.</p>
       </div>
       <div class="modal-foot">
         <span id="ap-status" class="mono" style="font-size:0.76rem;color:var(--muted)"></span>
@@ -1050,15 +1106,44 @@
     </form>
   </dialog>
 
+  <!-- CLAIM AN APPROVER LINK -->
+  <dialog id="invite-claim-dialog" class="modal" aria-labelledby="ic-title">
+    <form class="modal-inner" id="invite-claim-form">
+      <div class="modal-head">
+        <h3 id="ic-title">Create your approver token</h3>
+        <button type="button" class="btn btn-sm" data-close="invite-claim-dialog">Close</button>
+      </div>
+      <div class="modal-body">
+        <p class="desc" style="margin:0">You were invited to approve work on this board. This link works once: it creates a <strong>human approver token</strong> on this device. Use it only on your own phone or browser, and never give the token to an assistant or agent.</p>
+        <div class="field" id="ic-label-field">
+          <label for="ic-label">Name for this device</label>
+          <input id="ic-label" placeholder="e.g. jordan-phone" autocomplete="off">
+        </div>
+        <div id="ic-result" hidden style="display:grid;gap:0.45rem">
+          <p style="margin:0;font-size:0.82rem;color:var(--ok);font-weight:600">Your approver token. It is shown once: sign in with it and let your password manager save it, or copy it now.</p>
+          <div class="code-wrap">
+            <button type="button" class="btn copy-btn" data-copy="ic-token-out">Copy</button>
+            <pre class="codebox" id="ic-token-out"></pre>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <span id="ic-status" class="mono" style="font-size:0.76rem;color:var(--muted)"></span>
+        <button type="submit" class="btn btn-primary" id="ic-submit">Create My Token</button>
+        <button type="button" class="btn btn-primary" id="ic-signin" hidden>Sign In With It</button>
+      </div>
+    </form>
+  </dialog>
+
   <!-- MINT HUMAN APPROVER TOKEN MODAL -->
   <dialog id="human-token-dialog" class="modal" aria-labelledby="ht-title">
     <form class="modal-inner" id="human-token-form">
       <div class="modal-head">
-        <h3 id="ht-title">New human approver token</h3>
+        <h3 id="ht-title">Invite an approver</h3>
         <button type="button" class="btn btn-sm" data-close="human-token-dialog">Close</button>
       </div>
       <div class="modal-body">
-        <p class="desc" style="margin:0">For a person: their browser, phone or password manager. Never give it to an agent.</p>
+        <p class="desc" style="margin:0">For a person, never an agent. Send them a one-time link: opening it creates their own human approver token on their phone or browser, ready for their password manager. The link works once.</p>
         <div class="grid-2">
           <div class="field">
             <label for="ht-label">Person</label>
@@ -1072,6 +1157,22 @@
         <label style="display:flex;align-items:center;gap:0.45rem;font-size:0.82rem;cursor:pointer">
           <input type="checkbox" id="ht-admin"> Also admin (manage workers, lanes &amp; tokens)
         </label>
+        <div class="field">
+          <label for="ht-hours">Link expires in</label>
+          <select id="ht-hours">
+            <option value="1">1 hour</option>
+            <option value="24" selected>24 hours</option>
+            <option value="168">7 days</option>
+          </select>
+        </div>
+        <div id="ht-link-result" hidden style="display:grid;gap:0.45rem">
+          <p style="margin:0;font-size:0.82rem;color:var(--ok);font-weight:600">Send this link to them. It works once:</p>
+          <div class="code-wrap">
+            <button type="button" class="btn copy-btn" data-copy="ht-link-out">Copy</button>
+            <pre class="codebox" id="ht-link-out"></pre>
+          </div>
+          <button type="button" class="btn btn-sm" id="ht-share" hidden>Share…</button>
+        </div>
         <div id="ht-result" hidden style="display:grid;gap:0.45rem">
           <p style="margin:0;font-size:0.82rem;color:var(--ok);font-weight:600">Copy it now. It will not be shown again:</p>
           <div class="code-wrap">
@@ -1082,6 +1183,34 @@
       </div>
       <div class="modal-foot">
         <span id="ht-status" class="mono" style="font-size:0.76rem;color:var(--muted)"></span>
+        <button type="button" class="btn" id="ht-show-token" title="Mint the token here and copy it yourself">Show Token Instead</button>
+        <button type="submit" class="btn btn-primary">Create Link</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="advisor-token-dialog" class="modal" aria-labelledby="at-title">
+    <form class="modal-inner" id="advisor-token-form">
+      <div class="modal-head">
+        <h3 id="at-title">New advisor token</h3>
+        <button type="button" class="btn btn-sm" data-close="advisor-token-dialog">Close</button>
+      </div>
+      <div class="modal-body">
+        <p class="desc" style="margin:0">For an outside advisor. It reads every lane, Today and the standup, and it can comment on cards. It cannot create, claim, complete, approve or change anything.</p>
+        <div class="field">
+          <label for="at-label">Advisor</label>
+          <input id="at-label" required placeholder="e.g. jlc-advisor">
+        </div>
+        <div id="at-result" hidden style="display:grid;gap:0.45rem">
+          <p style="margin:0;font-size:0.82rem;color:var(--ok);font-weight:600">Copy it now. It will not be shown again:</p>
+          <div class="code-wrap">
+            <button type="button" class="btn copy-btn" data-copy="at-token-out">Copy</button>
+            <pre class="codebox" id="at-token-out"></pre>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <span id="at-status" class="mono" style="font-size:0.76rem;color:var(--muted)"></span>
         <button type="submit" class="btn btn-primary">Mint Token</button>
       </div>
     </form>
@@ -1138,6 +1267,11 @@
     let awTypeFilter = 'all';
     let isAdmin = false;
     let isHuman = false;
+    let inviteCode = '';
+    let isAdvisor = false;
+    let todayData = null;
+    let todayError = '';
+    let todayExpanded = false;
     let toastTimer = null;
     let activeMobileCol = null;
     let userPickedMobileCol = false;
@@ -1815,11 +1949,102 @@ Authorization: Bearer abt_<your-scoped-token>`;
         <td>${esc(t.label || '—')}</td>
         <td class="mono">${esc(t.harness)}</td>
         <td class="mono">${esc((t.roles || []).join(', '))}</td>
-        <td>${t.human ? '<span class="pill" data-tone="ok">human</span> ' : ''}${t.admin ? '<span class="pill" data-tone="warn">admin</span>' : (t.human ? '' : 'lane')}</td>
+        <td>${t.advisor ? '<span class="pill" data-tone="pair">advisor</span>' : `${t.human ? '<span class="pill" data-tone="ok">human</span> ' : ''}${t.admin ? '<span class="pill" data-tone="warn">admin</span>' : (t.human ? '' : 'lane')}`}</td>
         <td class="mono">${lastUsedHtml}</td>
         <td>${actions}</td>
       </tr>`;
       }).join('') || `<tr><td colspan="7" style="color:var(--muted)">No tokens issued yet.</td></tr>`;
+    }
+
+    function renderInvites(invites) {
+      const tbody = document.getElementById('invites-tbody');
+      const now = Math.floor(Date.now() / 1000);
+      tbody.innerHTML = (invites || []).map((i) => {
+        const tone = { pending: 'warn', used: 'ok', expired: '', revoked: '' }[i.state] || '';
+        const detail = i.state === 'pending'
+          ? `in ${fmtDur(Math.max(0, i.expires_at - now))}`
+          : (i.state === 'used' ? `<span class="mono">${esc(i.used_by || '')}…</span>` : '—');
+        const action = i.state === 'pending'
+          ? `<button type="button" class="btn btn-sm btn-danger" data-revoke-invite="${esc(i.id)}">Cancel</button>`
+          : '—';
+        return `<tr>
+          <td>${esc(i.label || '—')}</td>
+          <td><span class="pill" data-tone="${tone}">${esc(i.state)}</span></td>
+          <td>${esc(i.created_by || '—')}</td>
+          <td>${detail}</td>
+          <td>${action}</td>
+        </tr>`;
+      }).join('') || `<tr><td colspan="5" style="color:var(--muted)">No approver links yet.</td></tr>`;
+    }
+
+    function openInviteClaim() {
+      document.getElementById('ic-result').hidden = true;
+      document.getElementById('ic-label-field').hidden = false;
+      document.getElementById('ic-submit').hidden = false;
+      document.getElementById('ic-signin').hidden = true;
+      document.getElementById('ic-status').textContent = '';
+      document.getElementById('invite-claim-dialog').showModal();
+    }
+
+    const TODAY_LABELS = {
+      blind: ['Can\'t tell', 'danger'],
+      check_failed: ['Check failed', 'danger'],
+      check_overdue: ['Check overdue', 'danger'],
+      approve_start: ['Approve to start', 'warn'],
+      approve_result: ['Approve result', 'warn'],
+      decision: ['Decide', 'warn'],
+      input: ['Answer', 'warn'],
+    };
+
+    function todayLabel(it) {
+      if (TODAY_LABELS[it.kind]) return TODAY_LABELS[it.kind];
+      if (it.tier === 'uncovered') return ['Nobody on it', ''];
+      if (it.tier === 'stale') return ['Stale', ''];
+      return [it.tier, ''];
+    }
+
+    function renderToday() {
+      const list = document.getElementById('today-list');
+      const more = document.getElementById('btn-today-more');
+      const sub = document.getElementById('today-sub');
+      if (todayError) {
+        list.innerHTML = `<li><p class="today-error">Could not load Today (${esc(todayError)}). Until it loads, nobody can tell what needs you.</p></li>`;
+        more.hidden = true;
+        return;
+      }
+      if (!todayData) {
+        list.innerHTML = '';
+        more.hidden = true;
+        return;
+      }
+      const top = todayData.top || [];
+      const rest = todayData.more || [];
+      const items = todayExpanded ? top.concat(rest) : top;
+      sub.textContent = todayData.total
+        ? `${todayData.total} thing${todayData.total === 1 ? '' : 's'} need${todayData.total === 1 ? 's' : ''} a person, most important first.`
+        : 'What needs you, most important first.';
+      if (!items.length) {
+        list.innerHTML = `<li><p class="today-empty">${esc(todayData.message || 'Nothing needs you right now.')}</p></li>`;
+      } else {
+        list.innerHTML = items.map((it) => {
+          const [label, tone] = todayLabel(it);
+          const ids = it.task_ids || [];
+          const target = ids.length === 1
+            ? `data-today-task="${esc(ids[0])}"`
+            : (it.lane ? `data-today-lane="${esc(it.lane)}"` : (ids.length ? `data-today-task="${esc(ids[0])}"` : ''));
+          const action = it.action && it.action.label ? ` ${esc(it.action.label)}.` : '';
+          return `<li class="today-item" data-tier="${esc(it.tier)}" data-kind="${esc(it.kind)}">
+            <button type="button" ${target} title="${esc(it.action?.label || '')}">
+              <span class="pill"${tone ? ` data-tone="${tone}"` : ''}>${esc(label)}</span>
+              <span class="today-title">${esc(it.title)}</span>
+              <span class="today-why">${esc(it.why)}${action}</span>
+            </button>
+          </li>`;
+        }).join('');
+      }
+      more.hidden = !rest.length;
+      more.textContent = todayExpanded ? 'Show fewer' : `Show ${rest.length} more`;
+      more.setAttribute('aria-expanded', String(todayExpanded));
     }
 
     async function openTaskDetail(taskId) {
@@ -2083,7 +2308,11 @@ Authorization: Bearer abt_<your-scoped-token>`;
         const me = await api('GET', '/api/me');
         isAdmin = Boolean(me.identity?.admin);
         isHuman = Boolean(me.identity?.human);
+        isAdvisor = Boolean(me.identity?.advisor);
         document.getElementById('btn-add-human').hidden = !isHuman;
+        document.getElementById('btn-add-advisor').hidden = !isAdmin;
+        document.getElementById('advisor-pill').hidden = !isAdvisor;
+        document.getElementById('btn-new-task').hidden = isAdvisor;
         publicUrl = me.public_url || window.location.origin;
         archiveDays = me.archive_days ?? 7;
         const policyPill = document.getElementById('archive-policy-pill');
@@ -2104,12 +2333,16 @@ Authorization: Bearer abt_<your-scoped-token>`;
         }
 
         const tasksUrl = showArchived ? '/api/tasks?include_archived=1&limit=500' : '/api/tasks';
-        const [tRes, wRes, lRes, hRes] = await Promise.all([
+        const [tRes, wRes, lRes, hRes, todayRes] = await Promise.all([
           api('GET', tasksUrl),
           api('GET', '/api/workers'),
           api('GET', '/api/lanes').catch(() => ({ lanes: [] })),
           api('GET', '/api/harnesses').catch(() => ({ harnesses: [] })),
+          api('GET', '/api/today?visible=5').then((d) => ({ ok: d }), (err) => ({ err: err.message || String(err) })),
         ]);
+        todayData = todayRes.ok || null;
+        todayError = todayRes.err || '';
+        renderToday();
         currentTasks = tRes.tasks || [];
         renderLanes(lRes.lanes || []);
         renderHarnesses(hRes.harnesses || []);
@@ -2118,6 +2351,11 @@ Authorization: Bearer abt_<your-scoped-token>`;
         if (isAdmin) {
           const tokRes = await api('GET', '/api/tokens');
           renderTokens(tokRes.tokens || []);
+        }
+        document.getElementById('invites-wrap').hidden = !(isAdmin && isHuman);
+        if (isAdmin && isHuman) {
+          const invRes = await api('GET', '/api/invites');
+          renderInvites(invRes.invites || []);
         }
         return true;
       } catch (err) {
@@ -2150,6 +2388,17 @@ Authorization: Bearer abt_<your-scoped-token>`;
 
     document.getElementById('btn-help').addEventListener('click', () => {
       document.getElementById('help-dialog').showModal();
+    });
+
+    document.getElementById('btn-seed-business').addEventListener('click', async () => {
+      try {
+        await api('POST', '/api/demo/business', {});
+        showToast('Loaded the Hillside Landscaping demo');
+        await refreshAll();
+        document.getElementById('today-panel').scrollIntoView({ block: 'start' });
+      } catch (err) {
+        showToast(err.message);
+      }
     });
 
     document.getElementById('btn-seed-demo').addEventListener('click', async () => {
@@ -2271,19 +2520,91 @@ Authorization: Bearer abt_<your-scoped-token>`;
       await refreshAll();
     });
 
+    document.getElementById('today-list').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-today-task], button[data-today-lane]');
+      if (!btn) return;
+      if (btn.dataset.todayTask) {
+        openTaskDetail(btn.dataset.todayTask);
+        return;
+      }
+      const filter = document.getElementById('filter-role');
+      filter.value = btn.dataset.todayLane;
+      renderBoard();
+      document.getElementById('kanban-grid').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+
+    document.getElementById('btn-today-more').addEventListener('click', () => {
+      todayExpanded = !todayExpanded;
+      renderToday();
+    });
+
+    document.getElementById('btn-add-advisor').addEventListener('click', () => {
+      document.getElementById('at-result').hidden = true;
+      document.getElementById('at-status').textContent = '';
+      document.getElementById('advisor-token-dialog').showModal();
+    });
+
+    document.getElementById('advisor-token-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const label = document.getElementById('at-label').value.trim();
+      try {
+        const res = await api('POST', '/api/tokens', { label, advisor: true, harness: 'web-ui' });
+        document.getElementById('at-token-out').textContent = res.token;
+        document.getElementById('at-result').hidden = false;
+        document.getElementById('at-status').textContent = 'Advisor token minted.';
+        await refreshAll();
+      } catch (err) {
+        document.getElementById('at-status').textContent = err.message;
+      }
+    });
+
     document.getElementById('btn-add-human').addEventListener('click', () => {
       document.getElementById('ht-result').hidden = true;
+      document.getElementById('ht-link-result').hidden = true;
       document.getElementById('ht-status').textContent = '';
       document.getElementById('human-token-dialog').showModal();
     });
 
+    function humanDialogFields() {
+      const form = document.getElementById('human-token-form');
+      if (!form.reportValidity()) return null;
+      return {
+        label: document.getElementById('ht-label').value.trim(),
+        roles: document.getElementById('ht-roles').value.trim() || '*',
+        admin: document.getElementById('ht-admin').checked,
+      };
+    }
+
     document.getElementById('human-token-form').addEventListener('submit', async (e) => {
       e.preventDefault();
-      const label = document.getElementById('ht-label').value.trim();
-      const roles = document.getElementById('ht-roles').value.trim() || '*';
-      const admin = document.getElementById('ht-admin').checked;
+      const f = humanDialogFields();
+      if (!f) return;
       try {
-        const res = await api('POST', '/api/tokens', { label, roles, admin, human: true, harness: 'web-ui' });
+        const res = await api('POST', '/api/invites', { ...f, hours: Number(document.getElementById('ht-hours').value) });
+        document.getElementById('ht-result').hidden = true;
+        document.getElementById('ht-link-out').textContent = res.url;
+        document.getElementById('ht-link-result').hidden = false;
+        document.getElementById('ht-share').hidden = !navigator.share;
+        document.getElementById('ht-status').textContent = 'Approver link created.';
+        await refreshAll();
+      } catch (err) {
+        document.getElementById('ht-status').textContent = err.message;
+      }
+    });
+
+    document.getElementById('ht-share').addEventListener('click', async () => {
+      const url = document.getElementById('ht-link-out').textContent;
+      try {
+        await navigator.share({ title: 'Agent Board approver link', text: 'Your one-time link to approve work on our board', url });
+      } catch (_) { /* the person closed the share sheet */ }
+    });
+
+    document.getElementById('ht-show-token').addEventListener('click', async () => {
+      const f = humanDialogFields();
+      if (!f) return;
+      try {
+        const res = await api('POST', '/api/tokens', { ...f, human: true, harness: 'web-ui' });
+        document.getElementById('ht-link-result').hidden = true;
         document.getElementById('ht-token-out').textContent = res.token;
         document.getElementById('ht-result').hidden = false;
         document.getElementById('ht-status').textContent = 'Human approver token minted.';
@@ -2291,6 +2612,58 @@ Authorization: Bearer abt_<your-scoped-token>`;
       } catch (err) {
         document.getElementById('ht-status').textContent = err.message;
       }
+    });
+
+    document.getElementById('invites-tbody').addEventListener('click', async (e) => {
+      const btn = e.target.closest('[data-revoke-invite]');
+      if (!btn) return;
+      try {
+        await api('POST', `/api/invites/${encodeURIComponent(btn.dataset.revokeInvite)}/revoke`, {});
+        showToast('Approver link cancelled');
+        await refreshAll();
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    document.getElementById('invite-claim-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const status = document.getElementById('ic-status');
+      if (!inviteCode) {
+        status.textContent = 'This link was already used on this page.';
+        return;
+      }
+      status.textContent = 'Creating…';
+      try {
+        // No Authorization header: the one-time code is the credential.
+        const res = await fetch('/api/invites/redeem', {
+          method: 'POST',
+          headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code: inviteCode, label: document.getElementById('ic-label').value.trim() }),
+          cache: 'no-store',
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        inviteCode = '';
+        document.getElementById('ic-token-out').textContent = data.token;
+        document.getElementById('ic-result').hidden = false;
+        document.getElementById('ic-label-field').hidden = true;
+        document.getElementById('ic-submit').hidden = true;
+        document.getElementById('ic-signin').hidden = false;
+        status.textContent = '';
+      } catch (err) {
+        status.textContent = err.message;
+      }
+    });
+
+    document.getElementById('ic-signin').addEventListener('click', () => {
+      // Sign in through the normal login form, so the browser's password manager offers to save it.
+      document.getElementById('token-input').value = document.getElementById('ic-token-out').textContent;
+      document.getElementById('auth-remember').checked = true;
+      document.getElementById('invite-claim-dialog').close();
+      document.getElementById('auth-banner').hidden = false;
+      document.getElementById('auth-form').requestSubmit();
+      showToast('Signed in as an approver');
     });
 
     document.getElementById('new-task-form').addEventListener('submit', async (e) => {
@@ -2744,6 +3117,15 @@ Authorization: Bearer abt_<your-scoped-token>`;
 
     populateAgentSelect();
     updateSetupSnippets();
+    {
+      const m = location.hash.match(/^#invite=(abi_[A-Za-z0-9_-]+)$/);
+      if (m) {
+        inviteCode = m[1];
+        // Take the code out of the address bar so it is not bookmarked or shared by accident.
+        history.replaceState(null, '', location.pathname + location.search);
+        openInviteClaim();
+      }
+    }
     refreshAll();
     setInterval(refreshAll, 10000);
   </script>

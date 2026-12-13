@@ -30,7 +30,16 @@ from urllib.parse import urlencode, urlparse
 
 from board import __version__
 from board.store import BoardError, BoardStore
-from board.tokens import authorized_for_role, get_token_by_prefix, resolve_token, token_prefix_active, touch_token_usage
+from board.tokens import (
+    authorized_for_role,
+    authorized_to_read,
+    get_token_by_prefix,
+    is_advisor,
+    reads_all_lanes,
+    resolve_token,
+    token_prefix_active,
+    touch_token_usage,
+)
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
 CODE_TTL_SEC = 300
@@ -307,7 +316,22 @@ def handle_oauth_token_post(
     }
 
 
+# Tools an advisor token may call: reads, plus commenting. Everything else is refused.
+ADVISOR_TOOLS = frozenset({"board_list", "board_show", "board_today", "board_workers", "board_lanes", "board_comment"})
+
 MCP_TOOLS: List[Dict[str, Any]] = [
+    {
+        "name": "board_today",
+        "description": (
+            "What needs a person on this board right now: at most five items, ranked. Gate cards waiting on a "
+            "human approval come first, then decisions agents asked for, cards blocked on a person, lanes nobody "
+            "is taking, and stale cards. Use it to tell the owner what needs them; you cannot approve anything."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"visible": {"type": "integer", "default": 5, "minimum": 1, "maximum": 50}},
+        },
+    },
     {
         "name": "board_list",
         "description": "List tasks on the agent board, optionally filtered by status or role.",
@@ -582,14 +606,24 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
     identity = _as_agent_identity(identity, via=identity.get("via") or "mcp")
     author = identity.get("label") or identity.get("harness") or "mcp-agent"
     harness = identity.get("harness") or "mcp"
-    is_admin = bool(identity.get("admin"))
-    allowed_roles = None if is_admin else list(identity.get("roles") or [])
+    is_admin = bool(identity.get("admin")) and not is_advisor(identity)
+    allowed_roles = None if reads_all_lanes(identity) else list(identity.get("roles") or [])
+
+    if is_advisor(identity) and name not in ADVISOR_TOOLS:
+        raise BoardError(
+            "Advisor tokens are read-only. They can read every lane and comment on cards, nothing else.",
+            403,
+        )
+
+    if name == "board_today":
+        visible = _mcp_int(args.get("visible"), 5, "visible")
+        return store.today(allowed_roles=allowed_roles, visible=max(1, min(visible, 50)))
 
     if name == "board_list":
         req_role = args.get("role")
         if req_role:
             resolved_req = store.resolve_lane(str(req_role))
-            if not (authorized_for_role(identity, str(req_role)) or authorized_for_role(identity, resolved_req)):
+            if not (authorized_to_read(identity, str(req_role)) or authorized_to_read(identity, resolved_req)):
                 raise BoardError(f"Token not authorized for role '{req_role}'.", 403)
         return store.list_tasks(
             status=args.get("status"),
@@ -601,7 +635,7 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
 
     if name == "board_show":
         detail = store.get_task_detail(str(args["task_id"]))
-        if not authorized_for_role(identity, detail["task"]["role"]):
+        if not authorized_to_read(identity, detail["task"]["role"]):
             raise BoardError("Token not authorized to view this task's role.", 403)
         return detail
 
@@ -692,7 +726,7 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
 
     if name == "board_comment":
         detail = store.get_task_detail(str(args["task_id"]))
-        if not authorized_for_role(identity, detail["task"]["role"]):
+        if not authorized_to_read(identity, detail["task"]["role"]):
             raise BoardError("Token not authorized for this task's role.", 403)
         return store.add_comment(str(args["task_id"]), author=author, body=str(args["body"]))
 
@@ -783,7 +817,10 @@ def handle_mcp_jsonrpc(req: Dict[str, Any], identity: Dict[str, Any], store: Boa
         }
 
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}
+        tools = MCP_TOOLS
+        if is_advisor(identity):
+            tools = [t for t in MCP_TOOLS if t["name"] in ADVISOR_TOOLS]
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}}
 
     if method == "tools/call":
         tool_name = str(params.get("name") or "")

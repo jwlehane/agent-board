@@ -3,9 +3,30 @@
 #
 # Usage:
 #   bash install.sh [--host 127.0.0.1] [--port 8731] [--public-url https://board.example.com]
+#
+# For a client's server, use the desk profile instead: the board runs as its own
+# system user with loopback admin off, hardened system units, and a nightly backup
+# plus weekly restore drill (see scripts/install-desk.sh):
+#   sudo bash install.sh --profile desk [--public-url https://board.example.com]
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+PROFILE=""
+PASS_ARGS=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --profile) PROFILE="$2"; shift 2 ;;
+    --profile=*) PROFILE="${1#--profile=}"; shift ;;
+    *) PASS_ARGS+=("$1"); shift ;;
+  esac
+done
+case "$PROFILE" in
+  "" | personal) ;;
+  desk) exec bash "$REPO_DIR/scripts/install-desk.sh" ${PASS_ARGS[@]+"${PASS_ARGS[@]}"} ;;
+  *) echo "Unknown profile '$PROFILE' (use: personal, desk)" >&2; exit 2 ;;
+esac
+set -- ${PASS_ARGS[@]+"${PASS_ARGS[@]}"}
 HOST="${AGENT_BOARD_HOST:-127.0.0.1}"
 PORT="${AGENT_BOARD_PORT:-8731}"
 PUBLIC_URL="${AGENT_BOARD_PUBLIC_URL:-}"
@@ -47,24 +68,26 @@ if [[ ! -f "$TOKENS_FILE" ]]; then
   echo "✓ Minted initial admin token (saved 0600 to $ADMIN_TOKEN_FILE)"
   echo "  This admin token manages the board but cannot approve gate cards."
 
-  # Approvals need a human approver token. It is printed once and never saved,
-  # so an agent that can read the config dir still cannot approve its own work.
+  # Approvals need a human approver token. The installer prints a one-time link
+  # instead of the token: opening it creates the token in your browser. Only the
+  # link's hash is stored, so an agent that can read the config dir still cannot
+  # approve its own work, and a link left in scrollback stops working once used.
   if [[ -t 0 && -t 1 ]]; then
-    read -r -p "Mint your own human approver token now? [y/N] " MINT_HUMAN || MINT_HUMAN=""
+    read -r -p "Create your approver link now? [y/N] " MINT_HUMAN || MINT_HUMAN=""
     if [[ "$MINT_HUMAN" =~ ^[Yy] ]]; then
-      if HUMAN_TOK="$(PYTHONPATH="$REPO_DIR" "$PYTHON_BIN" -m board.tokens issue --roles '*' --harness web-ui --label owner --admin --human --path "$TOKENS_FILE")"; then
+      if INVITE_CODE="$(PYTHONPATH="$REPO_DIR" "$PYTHON_BIN" -m board.tokens invite --label owner --path "$TOKENS_FILE")"; then
         echo ""
-        echo "  Your human approver token (shown once, not saved; put it in your password manager):"
-        echo "    $HUMAN_TOK"
+        echo "  Open this link in your browser once the board is running (works once, expires in 24 hours):"
+        echo "    http://${HOST}:${PORT}/#invite=${INVITE_CODE}"
         echo ""
       else
-        echo "  Skipped. Mint one later with: agent-board token issue --human --admin --roles '*' --label owner"
+        echo "  Skipped. Create one later with: agent-board token invite"
       fi
     else
-      echo "  To approve gate cards later, run in a terminal: agent-board token issue --human --admin --roles '*' --label owner"
+      echo "  To approve gate cards later, run in a terminal: agent-board token invite"
     fi
   else
-    echo "  To approve gate cards, run in a terminal: agent-board token issue --human --admin --roles '*' --label owner"
+    echo "  To approve gate cards, run in a terminal: agent-board token invite"
   fi
 fi
 
