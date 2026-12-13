@@ -140,6 +140,36 @@ def touch_token_usage(
                 break
 
 
+def _record_to_identity(rec: Dict[str, Any]) -> Dict[str, Any]:
+    roles = list(rec.get("roles") or [])
+    default_role = next((r for r in roles if r != "*"), "general")
+    return {
+        "prefix": rec.get("prefix", ""),
+        "roles": roles,
+        "role": default_role,
+        "harness": rec.get("harness", "generic"),
+        "admin": bool(rec.get("admin", False)),
+        "label": rec.get("label", ""),
+    }
+
+
+def _public_token_record(rec: Dict[str, Any], path: Path | str | None, now: int) -> Dict[str, Any]:
+    item = {k: v for k, v in rec.items() if k != "sha256"}
+    disk_lu = item.get("last_used_at")
+    cached_lu = _LAST_USED_CACHE.get(_cache_key(path, str(item.get("prefix", ""))))
+    if disk_lu is not None and cached_lu is not None:
+        last_used: Optional[int] = max(int(disk_lu), int(cached_lu))
+    elif disk_lu is not None:
+        last_used = int(disk_lu)
+    elif cached_lu is not None:
+        last_used = int(cached_lu)
+    else:
+        last_used = None
+    item["last_used_at"] = last_used
+    item["last_used_age_sec"] = max(0, now - last_used) if last_used is not None else None
+    return item
+
+
 def resolve_token(
     token: Optional[str],
     path: Path | str | None = None,
@@ -161,37 +191,71 @@ def resolve_token(
             pref = rec.get("prefix", "")
             if record_usage and pref:
                 touch_token_usage(pref, path)
-            return {
-                "prefix": pref,
-                "roles": list(rec.get("roles") or []),
-                "role": (rec.get("roles") or ["general"])[0],
-                "harness": rec.get("harness", "generic"),
-                "admin": bool(rec.get("admin", False)),
-                "label": rec.get("label", ""),
-            }
+            return _record_to_identity(rec)
     return None
+
+
+def get_token_by_prefix(prefix: str, path: Path | str | None = None) -> Optional[Dict[str, Any]]:
+    """Return live identity dict for an exact token prefix, or None if missing/revoked."""
+    pref = (prefix or "").strip()
+    if not pref:
+        return None
+    with _REGISTRY_LOCK:
+        reg = load_registry(path)
+        for rec in reg["tokens"]:
+            if str(rec.get("prefix", "")) == pref:
+                return _record_to_identity(rec)
+    return None
+
+
+def update_token(
+    prefix: str,
+    roles: Optional[List[str] | str] = None,
+    admin: Optional[bool] = None,
+    label: Optional[str] = None,
+    harness: Optional[str] = None,
+    path: Path | str | None = None,
+) -> Optional[Dict[str, Any]]:
+    """Update roles, admin flag, label, or harness of an existing token in place."""
+    pref = (prefix or "").strip()
+    if len(pref) < 6:
+        return None
+    now = int(time.time())
+    with _REGISTRY_LOCK:
+        reg = load_registry(path)
+        target = next((r for r in reg["tokens"] if str(r.get("prefix", "")) == pref), None)
+        if target is None:
+            matches = [r for r in reg["tokens"] if str(r.get("prefix", "")).startswith(pref)]
+            if len(matches) > 1:
+                raise ValueError("Ambiguous token prefix.")
+            target = matches[0] if matches else None
+        if target is None:
+            return None
+
+        if roles is not None:
+            if isinstance(roles, str):
+                role_list = [r.strip() for r in roles.split(",") if r.strip()]
+            else:
+                role_list = [str(r).strip() for r in roles if str(r).strip()]
+            if not role_list:
+                raise ValueError("At least one role is required.")
+            target["roles"] = role_list
+        if admin is not None:
+            target["admin"] = bool(admin)
+        if label is not None:
+            target["label"] = str(label)
+        if harness is not None and str(harness).strip():
+            target["harness"] = str(harness).strip()
+
+        save_registry(reg, path)
+        return _public_token_record(target, path, now)
 
 
 def list_tokens(path: Path | str | None = None) -> List[Dict[str, Any]]:
     now = int(time.time())
     with _REGISTRY_LOCK:
         reg = load_registry(path)
-        out: List[Dict[str, Any]] = []
-        for rec in reg["tokens"]:
-            item = {k: v for k, v in rec.items() if k != "sha256"}
-            disk_lu = item.get("last_used_at")
-            cached_lu = _LAST_USED_CACHE.get(_cache_key(path, str(item.get("prefix", ""))))
-            if disk_lu is not None and cached_lu is not None:
-                last_used: Optional[int] = max(int(disk_lu), int(cached_lu))
-            elif disk_lu is not None:
-                last_used = int(disk_lu)
-            elif cached_lu is not None:
-                last_used = int(cached_lu)
-            else:
-                last_used = None
-            item["last_used_at"] = last_used
-            item["last_used_age_sec"] = max(0, now - last_used) if last_used is not None else None
-            out.append(item)
+        out = [_public_token_record(rec, path, now) for rec in reg["tokens"]]
     out.sort(
         key=lambda r: (
             0 if r.get("last_used_at") is not None else 1,

@@ -650,6 +650,35 @@
     </form>
   </dialog>
 
+  <!-- EDIT TOKEN PERMISSIONS MODAL -->
+  <dialog id="edit-token-dialog" class="modal" aria-labelledby="et-title">
+    <form class="modal-inner" id="edit-token-form">
+      <div class="modal-head">
+        <h3 id="et-title">Edit Token Permissions</h3>
+        <button type="button" class="btn btn-sm" data-close="edit-token-dialog">Close</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="et-prefix">
+        <div class="field">
+          <label for="et-label">Label</label>
+          <input id="et-label" placeholder="e.g. claude-duet">
+        </div>
+        <div class="field">
+          <label for="et-roles">Roles / Lanes (comma-separated, or <code>*</code> for all lanes)</label>
+          <input id="et-roles" required placeholder="e.g. backend, general or *">
+        </div>
+        <label style="display:flex;align-items:center;gap:0.45rem;font-size:0.84rem;cursor:pointer">
+          <input type="checkbox" id="et-admin"> Admin privileges (approve gate tasks, manage workers &amp; tokens)
+        </label>
+        <p style="margin:0;font-size:0.78rem;color:var(--muted)">Updated rights take effect immediately on both bearer tokens and active OAuth 2.1 sessions without reconnecting.</p>
+      </div>
+      <div class="modal-foot">
+        <span id="et-status" class="mono" style="font-size:0.76rem;color:var(--muted)"></span>
+        <button type="submit" class="btn btn-primary">Save Permissions</button>
+      </div>
+    </form>
+  </dialog>
+
   <!-- STANDUP DIGEST MODAL -->
   <dialog id="standup-dialog" class="modal" aria-labelledby="st-title">
     <div class="modal-inner">
@@ -759,6 +788,7 @@
     let publicUrl = window.location.origin;
     let currentTasks = [];
     let currentWorkers = [];
+    let currentTokens = [];
     let workerTypeFilter = 'all';
     let awTypeFilter = 'all';
     let isAdmin = false;
@@ -998,10 +1028,17 @@ Authorization: Bearer abt_<your-scoped-token>`;
         }
         return (b.created_at || 0) - (a.created_at || 0);
       });
+      currentTokens = sorted;
       tbody.innerHTML = sorted.map((t) => {
         const lastUsedHtml = t.last_used_age_sec != null
           ? `${fmtDur(t.last_used_age_sec)} ago`
           : '<span style="color:var(--muted)">Never</span>';
+        const actions = isAdmin
+          ? `<div style="display:flex;gap:0.3rem;flex-wrap:wrap">
+               <button type="button" class="btn btn-sm" data-edit-token="${esc(t.prefix)}">Edit</button>
+               <button type="button" class="btn btn-sm btn-danger" data-revoke-prefix="${esc(t.prefix)}">Revoke</button>
+             </div>`
+          : '—';
         return `<tr>
         <td class="mono">${esc(t.prefix)}…</td>
         <td>${esc(t.label || '—')}</td>
@@ -1009,7 +1046,7 @@ Authorization: Bearer abt_<your-scoped-token>`;
         <td class="mono">${esc((t.roles || []).join(', '))}</td>
         <td>${t.admin ? '<span class="pill" data-tone="warn">admin</span>' : 'lane'}</td>
         <td class="mono">${lastUsedHtml}</td>
-        <td><button type="button" class="btn btn-sm btn-danger" data-revoke-prefix="${esc(t.prefix)}">Revoke</button></td>
+        <td>${actions}</td>
       </tr>`;
       }).join('') || `<tr><td colspan="7" style="color:var(--muted)">No tokens issued yet.</td></tr>`;
     }
@@ -1404,6 +1441,19 @@ Authorization: Bearer abt_<your-scoped-token>`;
     });
 
     document.getElementById('tokens-tbody').addEventListener('click', async (e) => {
+      const editBtn = e.target.closest('[data-edit-token]');
+      if (editBtn) {
+        const tok = currentTokens.find((x) => x.prefix === editBtn.dataset.editToken);
+        if (!tok) return;
+        document.getElementById('et-prefix').value = tok.prefix;
+        document.getElementById('et-title').textContent = `Edit Token: ${tok.prefix}…`;
+        document.getElementById('et-label').value = tok.label || '';
+        document.getElementById('et-roles').value = (tok.roles || []).join(', ');
+        document.getElementById('et-admin').checked = Boolean(tok.admin);
+        document.getElementById('et-status').textContent = '';
+        document.getElementById('edit-token-dialog').showModal();
+        return;
+      }
       const btn = e.target.closest('[data-revoke-prefix]');
       if (!btn) return;
       try {
@@ -1412,6 +1462,22 @@ Authorization: Bearer abt_<your-scoped-token>`;
         await refreshAll();
       } catch (err) {
         showToast(err.message);
+      }
+    });
+
+    document.getElementById('edit-token-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const prefix = document.getElementById('et-prefix').value;
+      const label = document.getElementById('et-label').value.trim();
+      const roles = document.getElementById('et-roles').value.split(',').map((s) => s.trim()).filter(Boolean);
+      const admin = document.getElementById('et-admin').checked;
+      try {
+        await api('PATCH', `/api/tokens/${encodeURIComponent(prefix)}`, { label, roles, admin });
+        document.getElementById('edit-token-dialog').close();
+        showToast(`Updated permissions for ${prefix}…`);
+        await refreshAll();
+      } catch (err) {
+        document.getElementById('et-status').textContent = err.message;
       }
     });
 

@@ -33,7 +33,7 @@ from urllib.request import Request, urlopen
 from board import __version__
 from board.migrations import run_migrations
 from board.store import SCHEMA_PATH, BoardError, BoardStore, default_archive_days, default_db_path
-from board.tokens import default_tokens_path, issue_token, list_tokens, revoke_token
+from board.tokens import default_tokens_path, issue_token, list_tokens, revoke_token, update_token
 from board.updater import check_for_update
 
 
@@ -306,6 +306,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     t_iss.add_argument("--label", default="")
     t_iss.add_argument("--admin", action="store_true")
     tok_sub.add_parser("list")
+    t_upd = tok_sub.add_parser("update")
+    t_upd.add_argument("prefix")
+    t_upd.add_argument("--roles", default=None)
+    t_upd.add_argument("--harness", default=None)
+    t_upd.add_argument("--label", default=None)
+    t_adm = t_upd.add_mutually_exclusive_group()
+    t_adm.add_argument("--admin", dest="admin", action="store_true", default=None)
+    t_adm.add_argument("--no-admin", dest="admin", action="store_false")
     t_rev = tok_sub.add_parser("revoke")
     t_rev.add_argument("prefix")
 
@@ -537,6 +545,18 @@ def main(argv: Optional[List[str]] = None) -> int:
                 elif args.tok_cmd == "list":
                     res = client._req("GET", "/api/tokens")
                     _print_out(res.get("tokens", []), args.as_json)
+                elif args.tok_cmd == "update":
+                    payload: Dict[str, Any] = {}
+                    if args.roles is not None:
+                        payload["roles"] = args.roles
+                    if args.harness is not None:
+                        payload["harness"] = args.harness
+                    if args.label is not None:
+                        payload["label"] = args.label
+                    if args.admin is not None:
+                        payload["admin"] = args.admin
+                    res = client._req("PATCH", f"/api/tokens/{quote(args.prefix, safe='')}", payload)
+                    _print_out(res.get("token", res), args.as_json)
                 elif args.tok_cmd == "revoke":
                     _print_out(client._req("DELETE", f"/api/tokens/{quote(args.prefix, safe='')}"), args.as_json)
         else:
@@ -624,6 +644,20 @@ def main(argv: Optional[List[str]] = None) -> int:
                         _print_issued_token(res["token"], args.url, args.roles, args.harness, args.label)
                 elif args.tok_cmd == "list":
                     _print_out(list_tokens(), args.as_json)
+                elif args.tok_cmd == "update":
+                    try:
+                        updated = update_token(
+                            args.prefix,
+                            roles=args.roles,
+                            admin=args.admin,
+                            label=args.label,
+                            harness=args.harness,
+                        )
+                    except ValueError as exc:
+                        raise BoardError(str(exc), 400) from exc
+                    if updated is None:
+                        raise BoardError(f"Token '{args.prefix}' not found.", 404)
+                    _print_out(updated, args.as_json)
                 elif args.tok_cmd == "revoke":
                     n_rev = revoke_token(args.prefix)
                     if n_rev:

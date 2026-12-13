@@ -30,7 +30,7 @@ from urllib.parse import urlencode, urlparse
 
 from board import __version__
 from board.store import BoardError, BoardStore
-from board.tokens import authorized_for_role, resolve_token, token_prefix_active, touch_token_usage
+from board.tokens import authorized_for_role, get_token_by_prefix, resolve_token, token_prefix_active, touch_token_usage
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
 CODE_TTL_SEC = 300
@@ -77,13 +77,15 @@ def resolve_mcp_identity(
         if not rec:
             return None
         parent_prefix = rec.get("parent_prefix") or rec["identity"].get("prefix", "")
-        if parent_prefix and tokens_path is not None and not token_prefix_active(parent_prefix, tokens_path):
-            if store is not None:
-                store.revoke_oauth_by_parent_prefix(parent_prefix)
-            _OAUTH_TOKENS.pop(tok, None)
-            return None
         if parent_prefix and tokens_path is not None:
+            live_ident = get_token_by_prefix(parent_prefix, tokens_path)
+            if live_ident is None:
+                if store is not None:
+                    store.revoke_oauth_by_parent_prefix(parent_prefix)
+                _OAUTH_TOKENS.pop(tok, None)
+                return None
             touch_token_usage(parent_prefix, tokens_path)
+            return live_ident
         return dict(rec["identity"])
     return resolve_token(tok, tokens_path)
 

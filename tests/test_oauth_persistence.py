@@ -233,6 +233,44 @@ class TestOAuthPersistence(unittest.TestCase):
                 prefixes = [t["prefix"] for t in tok_list]
                 self.assertLess(prefixes.index(lane_prefix), prefixes.index(unused_prefix))
 
+                # Non-admin token cannot PATCH /api/tokens/<prefix>
+                st_forbid, _ = _http(
+                    f"{base2}/api/tokens/{lane_prefix}",
+                    "PATCH",
+                    {"roles": ["*"]},
+                    token=lane_tok,
+                )
+                self.assertEqual(st_forbid, 403)
+
+                # Admin updates parent token to all lanes non-admin; active OAuth session sees it immediately without reconnect
+                st_patch, patch_res = _http(
+                    f"{base2}/api/tokens/{lane_prefix}",
+                    "PATCH",
+                    {"roles": ["*"], "admin": False},
+                    token=admin_tok,
+                )
+                self.assertEqual(st_patch, 200)
+                self.assertEqual(patch_res["token"]["roles"], ["*"])
+                self.assertFalse(patch_res["token"]["admin"])
+
+                st_mcp_fe, mcp_fe = _http(
+                    f"{base2}/mcp",
+                    "POST",
+                    {"jsonrpc": "2.0", "id": 20, "method": "tools/call", "params": {"name": "board_create", "arguments": {"title": "Cross-lane after PATCH", "role": "frontend"}}},
+                    token=access2,
+                )
+                self.assertEqual(st_mcp_fe, 200)
+                self.assertFalse(mcp_fe["result"]["isError"])
+
+                # Still non-admin even with wildcard roles: PATCH /api/tokens must stay 403
+                st_forbid_wild, _ = _http(
+                    f"{base2}/api/tokens/{unused_prefix}",
+                    "PATCH",
+                    {"admin": True},
+                    token=lane_tok,
+                )
+                self.assertEqual(st_forbid_wild, 403)
+
                 # 4. Revoking parent abt_* token immediately invalidates both access2 and refresh2
                 st_rev, _ = _http(f"{base2}/api/tokens/{lane_prefix}", "DELETE", token=admin_tok)
                 self.assertEqual(st_rev, 200)

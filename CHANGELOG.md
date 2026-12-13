@@ -2,6 +2,14 @@
 
 All notable changes to `agent-board` are documented in this file.
 
+## v0.3.3 — 2026-12-12
+
+### Added
+- **Admin-Only In-Place Token Permission Editing & Live OAuth Resolution:**
+  - Added `update_token()` and `get_token_by_prefix()` in `board/tokens.py` (with wildcard `roles: ["*"]` defaulting `identity["role"]` to `"general"` instead of literal `"*"`).
+  - Added admin-only `PATCH /api/tokens/<prefix>` endpoint in `board/server.py`, `agent-board token update <prefix>` in `board/cli.py`, and an **Edit** modal in the Web UI's **Issued Scoped Tokens** table (`board/web/index.html`).
+  - Updated OAuth 2.1 `abo_*` access token validation (`board/mcp.py`) to resolve live roles and admin flags from `tokens.json` by `parent_prefix`, so permission updates take effect immediately on active cloud/mobile MCP connectors without reconnecting.
+
 ## v0.3.2 — 2026-12-12
 
 ### Added

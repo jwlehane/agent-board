@@ -42,7 +42,7 @@ from board.mcp import (
     resolve_mcp_identity,
 )
 from board.store import BoardError, BoardStore, default_archive_days, default_db_path
-from board.tokens import authorized_for_role, default_tokens_path, issue_token, list_tokens, revoke_token
+from board.tokens import authorized_for_role, default_tokens_path, issue_token, list_tokens, revoke_token, update_token
 from board.updater import check_for_update
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
@@ -631,6 +631,55 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.CREATED, res)
                 return
 
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})
+        except BoardError as exc:
+            self._send_json(exc.status_code, {"error": str(exc)})
+        except Exception as exc:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+
+    def do_PATCH(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path
+        try:
+            ident = self._require_auth(allow_local_ui=True)
+            if not ident or not self._require_admin(ident):
+                return
+            parts = path.strip("/").split("/")
+            if path.startswith("/api/tokens/") and len(parts) == 3:
+                prefix = unquote(parts[2])
+                body = self._read_json()
+                roles_val: Any = None
+                if "roles" in body:
+                    raw_roles = body["roles"]
+                    if isinstance(raw_roles, str):
+                        if not [r.strip() for r in raw_roles.split(",") if r.strip()]:
+                            raise BoardError("roles must be a non-empty string or list.", 400)
+                        roles_val = raw_roles
+                    elif isinstance(raw_roles, list):
+                        clean_roles = [str(r).strip() for r in raw_roles if str(r).strip()]
+                        if not clean_roles:
+                            raise BoardError("roles must be a non-empty string or list.", 400)
+                        roles_val = clean_roles
+                    else:
+                        raise BoardError("roles must be a non-empty string or list.", 400)
+                admin_val = _parse_bool(body["admin"], "admin") if "admin" in body else None
+                label_val = str(body["label"]) if "label" in body else None
+                harness_val = str(body["harness"]) if "harness" in body else None
+                try:
+                    updated = update_token(
+                        prefix,
+                        roles=roles_val,
+                        admin=admin_val,
+                        label=label_val,
+                        harness=harness_val,
+                        path=self.server.tokens_path,
+                    )
+                except ValueError as exc:
+                    raise BoardError(str(exc), 400)
+                if updated is None:
+                    raise BoardError(f"Token '{prefix}' not found.", 404)
+                self._send_json(HTTPStatus.OK, {"ok": True, "token": updated})
+                return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})
         except BoardError as exc:
             self._send_json(exc.status_code, {"error": str(exc)})

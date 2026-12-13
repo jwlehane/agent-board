@@ -14,12 +14,14 @@ sys.path.insert(0, str(REPO_DIR))
 from board.store import BoardError, BoardStore  # noqa: E402
 from board.tokens import (  # noqa: E402
     authorized_for_role,
+    get_token_by_prefix,
     issue_token,
     list_tokens,
     load_registry,
     resolve_token,
     revoke_token,
     touch_token_usage,
+    update_token,
 )
 
 
@@ -160,6 +162,31 @@ class TestStoreAndTokens(unittest.TestCase):
             self.assertIsNotNone(disk_by_pref[recent_pref]["last_used_at"])
             self.assertIsNotNone(disk_by_pref[older_pref]["last_used_at"])
             self.assertIsNone(disk_by_pref[unused_pref]["last_used_at"])
+
+    def test_update_token_roles_and_wildcard_default_role(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tok_path = Path(tmp) / "tokens.json"
+            issued = issue_token(["backend"], harness="claude", label="duet", admin=False, path=tok_path)
+            pref = issued["record"]["prefix"]
+
+            updated = update_token(pref, roles=["*"], admin=False, label="duet-all", path=tok_path)
+            self.assertIsNotNone(updated)
+            assert updated is not None
+            self.assertEqual(updated["roles"], ["*"])
+            self.assertFalse(updated["admin"])
+            self.assertEqual(updated["label"], "duet-all")
+
+            ident = get_token_by_prefix(pref, tok_path)
+            self.assertIsNotNone(ident)
+            assert ident is not None
+            self.assertEqual(ident["roles"], ["*"])
+            self.assertEqual(ident["role"], "general")
+            self.assertTrue(authorized_for_role(ident, "frontend"))
+            self.assertTrue(authorized_for_role(ident, "chromebox"))
+            self.assertFalse(ident["admin"])
+
+            with self.assertRaises(ValueError):
+                update_token(pref, roles=[], path=tok_path)
 
 
 if __name__ == "__main__":
