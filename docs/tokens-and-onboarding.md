@@ -16,6 +16,7 @@
 ### Security Guarantees
 - **Hashed Token Registry:** Raw `abt_*` secrets are shown **once** at mint time and never written to the server registry. `tokens.json` (`0600`) stores only SHA-256 digests and non-secret prefixes (`abt_xxxxxxxx`), verified in constant time via `hmac.compare_digest`.
 - **Per-Lane Isolation:** Scoped lane tokens cannot inspect other lanes, approve `gate`-tier tasks, pause/reconfigure workers, or mint/revoke tokens.
+- **One Token per Agent:** `pair` cards tell builder and reviewer apart by token. Two agents sharing a token count as one agent and cannot review each other's work.
 - **Human-Only Approval (`v0.4.0`):** Only tokens minted `--human` can approve. A lane-scoped human token approves only within its lanes. MCP and OAuth sessions are never human, even when authorized with a human token, so connect agents with ordinary scoped tokens.
 - **Persistent OAuth 2.1 & Cascading Revocation (`v0.3.1`):** Hosted MCP clients (such as Claude Web / Mobile / Duet) exchange the consent flow into SHA-256 hashed `abo_*` access tokens (24h) and single-use rotating `abr_*` refresh tokens (90d) persisted in SQLite WAL (`oauth_clients`, `oauth_tokens`). Revoking the parent `abt_*` token immediately invalidates all downstream OAuth sessions.
 

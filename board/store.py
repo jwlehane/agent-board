@@ -34,7 +34,22 @@ from board.webhooks import emit_event
 
 SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
 VALID_STATUSES = frozenset({"ready", "running", "review", "blocked", "done", "archived"})
-VALID_TIERS = frozenset({"gate", "notify", "silent"})
+VALID_TIERS = frozenset({"gate", "pair", "notify", "silent"})
+# Tiers whose cards cannot reach ``done`` on the say-so of the agent that did the work.
+SIGNOFF_TIERS = ("gate", "pair")
+REVIEWER_OTHER_TYPE = "other-type"
+PAIR_MAX_ROUNDS_ENV = "AGENT_BOARD_PAIR_MAX_ROUNDS"
+DEFAULT_PAIR_MAX_ROUNDS = 3
+REVIEW_VERDICTS = {
+    "approve": "approve",
+    "approved": "approve",
+    "agree": "approve",
+    "changes": "changes",
+    "request_changes": "changes",
+    "request-changes": "changes",
+    "reject": "changes",
+    "release": "release",
+}
 VALID_BLOCK_KINDS = frozenset({"dependency", "needs_input", "capability", "transient"})
 VALID_AGENT_TYPES = frozenset({"cli", "gui", "cloud"})
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
@@ -43,6 +58,25 @@ WORKER_OFFLINE_SEC = 180  # worker marked offline if no heartbeat in 3 minutes
 DEFAULT_ARCHIVE_DAYS = 7
 MAX_WORKER_ID_LEN = 128
 STRICT_LANES_ENV = "AGENT_BOARD_STRICT_LANES"
+
+
+def pair_max_rounds() -> int:
+    """Review rounds that may end in 'changes requested' before a person is asked to decide."""
+    try:
+        return max(1, int(os.environ.get(PAIR_MAX_ROUNDS_ENV, str(DEFAULT_PAIR_MAX_ROUNDS))))
+    except ValueError:
+        return DEFAULT_PAIR_MAX_ROUNDS
+
+
+def token_principal(prefix: Optional[str]) -> str:
+    """The token prefix that identifies an agent for pair review, or '' when there is none.
+
+    Only issued ``abt_`` tokens count (OAuth sessions resolve to their parent's prefix).
+    Loopback, stdio and local-CLI identities return '', so for them the builder/reviewer
+    check falls back to worker ids, which callers assert themselves.
+    """
+    p = (prefix or "").strip()
+    return p if p.startswith("abt_") else ""
 
 
 def strict_lanes_enabled() -> bool:
@@ -133,7 +167,25 @@ class BoardStore:
                 "lease_expired",
                 {"worker_id": r["worker_id"], "harness": r["harness"]},
             )
-        return len(rows)
+        review_rows = conn.execute(
+            "SELECT id, reviewer_worker FROM tasks WHERE status='review' AND tier='pair' "
+            "AND COALESCE(reviewer_worker, '') != '' AND review_lease_expires_at IS NOT NULL AND review_lease_expires_at < ?",
+            (now,),
+        ).fetchall()
+        for r in review_rows:
+            tid = r["id"]
+            conn.execute(
+                "UPDATE tasks SET reviewer_worker=NULL, reviewer_harness=NULL, reviewer_principal=NULL, "
+                "review_lease_expires_at=NULL, updated_at=? WHERE id=?",
+                (now, tid),
+            )
+            conn.execute(
+                "UPDATE runs SET ended_at=?, outcome='expired', notes='Review lease expired' "
+                "WHERE task_id=? AND worker_id=? AND ended_at IS NULL",
+                (now, tid, r["reviewer_worker"]),
+            )
+            self._log_event(conn, tid, "review_lease_expired", {"reviewer": r["reviewer_worker"]})
+        return len(rows) + len(review_rows)
 
     def _sweep_auto_archive(self, conn: sqlite3.Connection) -> int:
         if self.archive_days <= 0:
@@ -327,8 +379,14 @@ class BoardStore:
         created_by: str = "human",
         assigned_harness: str = "",
         assigned_worker: str = "",
+        reviewer_type: str = "",
     ) -> Dict[str, Any]:
         """Create a ready card.
+
+        ``tier='pair'`` makes a two-agent card: the agent that builds it hands it off,
+        and a different agent must agree it is done. ``reviewer_type`` narrows who may
+        review: a harness id (only that agent type), ``other-type`` (any type except
+        the builder's), or empty (any agent other than the builder).
 
         ``assigned_harness`` targets an agent type (a harness id such as ``claude`` or
         ``agy``): the card stays unassigned to any particular worker, and the first
@@ -358,10 +416,12 @@ class BoardStore:
                     conn, resolved_role, assigned_harness, assigned_worker
                 )
                 warnings.extend(assign_warnings)
+                canon_rt, rt_warnings = self._resolve_reviewer_type_conn(conn, resolved_role, tier, reviewer_type)
+                warnings.extend(rt_warnings)
                 conn.execute(
                     "INSERT INTO tasks(id, title, body, status, role, tier, priority, repo, acceptance, created_by, "
-                    "assigned_harness, assigned_worker, created_at, updated_at, status_changed_at) "
-                    "VALUES (?, ?, ?, 'ready', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "assigned_harness, assigned_worker, reviewer_type, created_at, updated_at, status_changed_at) "
+                    "VALUES (?, ?, ?, 'ready', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         task_id,
                         title,
@@ -374,6 +434,7 @@ class BoardStore:
                         created_by,
                         canon_h,
                         canon_w,
+                        canon_rt or None,
                         now,
                         now,
                         now,
@@ -390,6 +451,7 @@ class BoardStore:
                         "by": created_by,
                         "assigned_harness": canon_h,
                         "assigned_worker": canon_w,
+                        "reviewer_type": canon_rt,
                     },
                 )
                 conn.execute("COMMIT")
@@ -503,6 +565,8 @@ class BoardStore:
         harness: str,
         worker_id: str = "",
         lease_sec: int = DEFAULT_LEASE_SEC,
+        include_reviews: bool = False,
+        principal: str = "",
     ) -> Optional[Dict[str, Any]]:
         """Atomically claim the highest-priority ready task matching ordered roles.
 
@@ -510,6 +574,12 @@ class BoardStore:
         a card assigned to a worker only to that worker id. At equal priority, cards
         aimed at this worker come first, then cards aimed at its agent type, then
         open cards. Unapproved gate cards are never claimable, whoever asks.
+
+        With ``include_reviews``, a pair-tier card waiting in ``review`` can be
+        claimed as a review by an agent other than its builder. Within a lane, a
+        review wins over a ready card of equal or lower priority: finishing work
+        comes before starting more. The returned dict's ``claim_kind`` is
+        ``build`` or ``review``.
         """
         role_order = [r.strip() for r in roles if r and r.strip()]
         if not role_order:
@@ -545,6 +615,7 @@ class BoardStore:
                         resolved_order.append(rname)
 
                 chosen = None
+                review_pick = None
                 for rname in resolved_order:
                     if rname == "*":
                         sql = "SELECT * FROM tasks WHERE status='ready' " + filters + order
@@ -552,8 +623,17 @@ class BoardStore:
                     else:
                         sql = "SELECT * FROM tasks WHERE status='ready' AND role=? " + filters + order
                         chosen = conn.execute(sql, (rname, claimer_harness, claimer_worker)).fetchone()
+                    if include_reviews:
+                        review_pick = self._next_review_conn(conn, rname, claimer_worker, claimer_harness, principal, now)
+                        if review_pick is not None and (chosen is None or review_pick["priority"] >= chosen["priority"]):
+                            chosen = None
+                            break
+                        review_pick = None
                     if chosen:
                         break
+
+                if review_pick is not None:
+                    return self._claim_review_conn(conn, review_pick, worker_id or harness, harness, principal, lease_exp, now)
 
                 if not chosen:
                     conn.execute("COMMIT")
@@ -567,8 +647,9 @@ class BoardStore:
                 run_id = int(cur.lastrowid)
                 conn.execute(
                     "UPDATE tasks SET status='running', harness=?, worker_id=?, started_at=?, heartbeat_at=?, "
-                    "lease_expires_at=?, updated_at=?, status_changed_at=?, block_kind=NULL, block_reason=NULL WHERE id=?",
-                    (harness, worker_id or harness, now, now, lease_exp, now, now, tid),
+                    "lease_expires_at=?, updated_at=?, status_changed_at=?, block_kind=NULL, block_reason=NULL, "
+                    "claim_principal=? WHERE id=?",
+                    (harness, worker_id or harness, now, now, lease_exp, now, now, token_principal(principal) or None, tid),
                 )
                 self._log_event(
                     conn,
@@ -589,6 +670,7 @@ class BoardStore:
                     conn, [dict(conn.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone())], now=now
                 )[0]
                 task_dict["run_id"] = run_id
+                task_dict["claim_kind"] = "build"
                 return task_dict
             except Exception:
                 conn.execute("ROLLBACK")
@@ -611,6 +693,15 @@ class BoardStore:
                 row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
                 if not row:
                     raise BoardError(f"Task '{task_id}' not found.", 404)
+                if row["status"] == "review" and row["tier"] == "pair" and row["reviewer_worker"]:
+                    conn.execute(
+                        "UPDATE tasks SET review_lease_expires_at=?, updated_at=? WHERE id=?",
+                        (lease_exp, now, task_id),
+                    )
+                    if run_id is not None:
+                        conn.execute("UPDATE runs SET heartbeat_at=? WHERE id=? AND task_id=?", (now, int(run_id), task_id))
+                    conn.execute("COMMIT")
+                    return {"ok": True, "task_id": task_id, "heartbeat_at": now, "lease_expires_at": lease_exp, "claim_kind": "review"}
                 if row["status"] != "running":
                     raise BoardError(f"Task '{task_id}' is '{row['status']}', not 'running'.", 409)
                 conn.execute(
@@ -664,7 +755,13 @@ class BoardStore:
         verification_method: str = "",
         artifacts: str = "",
         run_id: Optional[int] = None,
+        principal: str = "",
     ) -> Dict[str, Any]:
+        """Submit findings and move the card to ``review``.
+
+        On a pair card this records the builder (worker, agent type and token), so a
+        different agent has to review it, and clears any earlier reviewer.
+        """
         if not (observation or "").strip() or not (conclusion or "").strip():
             raise BoardError("Handoff requires both 'observation' and 'conclusion'.")
         now = int(time.time())
@@ -696,6 +793,18 @@ class BoardStore:
                     "UPDATE tasks SET status='review', lease_expires_at=NULL, updated_at=?, status_changed_at=? WHERE id=?",
                     (now, now, task_id),
                 )
+                if row["tier"] == "pair":
+                    conn.execute(
+                        "UPDATE tasks SET builder_worker=?, builder_harness=?, builder_principal=?, "
+                        "reviewer_worker=NULL, reviewer_harness=NULL, reviewer_principal=NULL, "
+                        "review_lease_expires_at=NULL WHERE id=?",
+                        (
+                            row["worker_id"] or author,
+                            row["harness"] or harness,
+                            token_principal(principal) or None,
+                            task_id,
+                        ),
+                    )
                 if run_id is not None:
                     conn.execute(
                         "UPDATE runs SET ended_at=?, outcome='review', notes=? WHERE id=? AND task_id=?",
@@ -704,7 +813,10 @@ class BoardStore:
                 self._log_event(conn, task_id, "handoff", {"author": author, "harness": harness}, run_id)
                 conn.execute("COMMIT")
                 emit_event("task.review", {"task_id": task_id, "title": row["title"], "role": row["role"], "author": author, "harness": harness})
-                return {"ok": True, "handoff_id": int(cur.lastrowid), "task_id": task_id, "status": "review"}
+                res_ho: Dict[str, Any] = {"ok": True, "handoff_id": int(cur.lastrowid), "task_id": task_id, "status": "review"}
+                if row["tier"] == "pair":
+                    res_ho["next"] = "A different agent must review this card and agree it is done."
+                return res_ho
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
@@ -731,6 +843,12 @@ class BoardStore:
                     raise BoardError(
                         "Gate-tier task needs a human approval before it can be completed. "
                         "Submit a handoff for review instead.",
+                        403,
+                    )
+                if row["tier"] == "pair" and not row["approved_by"]:
+                    raise BoardError(
+                        "Pair-tier task needs a second agent to agree it is done. Submit a handoff; "
+                        "a different agent then reviews it.",
                         403,
                     )
                 conn.execute(
@@ -821,6 +939,7 @@ class BoardStore:
                     raise BoardError(f"Task '{task_id}' not found.", 404)
                 conn.execute(
                     "UPDATE tasks SET status='ready', block_kind=NULL, block_reason=NULL, lease_expires_at=NULL, "
+                    "reviewer_worker=NULL, reviewer_harness=NULL, reviewer_principal=NULL, review_lease_expires_at=NULL, "
                     "updated_at=?, status_changed_at=? WHERE id=?",
                     (now, now, task_id),
                 )
@@ -864,7 +983,7 @@ class BoardStore:
                 )
                 conn.execute(
                     "INSERT INTO comments(task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
-                    (task_id, approver, f"[Approved] {note or 'Approved by admin.'}", now),
+                    (task_id, approver, f"[Approved] {note or 'Approved by a human.'}", now),
                 )
                 self._log_event(conn, task_id, "approved", {"approver": approver, "status": new_status})
                 conn.execute("COMMIT")
@@ -879,6 +998,346 @@ class BoardStore:
                     },
                 )
                 return {"ok": True, "task_id": task_id, "status": new_status, "approved_by": approver}
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    # ------------------------------------------------------------------
+    # Pair tier: a builder agent and a different reviewer agent must agree
+    # ------------------------------------------------------------------
+    def _resolve_reviewer_type_conn(
+        self, conn: sqlite3.Connection, lane: str, tier: str, reviewer_type: Optional[str]
+    ) -> tuple[str, List[str]]:
+        """Validate who may review a card. Returns (canonical reviewer_type, warnings)."""
+        rt = (reviewer_type or "").strip().lower()
+        if rt and tier != "pair":
+            raise BoardError("reviewer_type only applies to pair-tier cards.", 400)
+        if tier != "pair":
+            return "", []
+        now = int(time.time())
+        online = [
+            r
+            for r in conn.execute("SELECT * FROM workers WHERE paused=0").fetchall()
+            if self._worker_online(r, now) and ("*" in self._worker_lanes(r) or lane.lower() in self._worker_lanes(r))
+        ]
+        warnings: List[str] = []
+        if rt in ("", "any"):
+            if len(online) < 2:
+                warnings.append(
+                    f"Pair cards need two different agents, and {len(online)} worker(s) covering lane '{lane}' "
+                    "are online. The card waits in review until a second agent can check it."
+                )
+            return "", warnings
+        if rt in (REVIEWER_OTHER_TYPE, "other", "different", "different-type"):
+            types = {str(r["harness"] or "").lower() for r in online}
+            if len(types) < 2:
+                warnings.append(
+                    f"This card needs a reviewer of a different agent type, and only {len(types)} agent type(s) "
+                    f"covering lane '{lane}' are online."
+                )
+            return REVIEWER_OTHER_TYPE, warnings
+        row = conn.execute("SELECT id FROM harnesses WHERE lower(id)=?", (rt,)).fetchone()
+        if not row:
+            known = [str(r["id"]) for r in conn.execute("SELECT id FROM harnesses ORDER BY id").fetchall()]
+            raise BoardError(
+                f"Unknown reviewer agent type '{rt}'. Use '{REVIEWER_OTHER_TYPE}', leave it empty for any other "
+                f"agent, or one of: {', '.join(known) or '(none)'}.",
+                400,
+            )
+        canon = str(row["id"])
+        if not any(str(r["harness"] or "").lower() == canon.lower() for r in online):
+            warnings.append(f"No '{canon}' worker covering lane '{lane}' is online to review it; it waits in review.")
+        return canon, warnings
+
+    @staticmethod
+    def _review_block_reason(row: sqlite3.Row, worker_id: str, harness: str, principal: str) -> Optional[str]:
+        """Why this agent may not review this pair card, or None if it may."""
+        worker = (worker_id or "").strip().lower()
+        if not worker:
+            return "A reviewer needs a worker id."
+        builders = {str(row[k]).strip().lower() for k in ("builder_worker", "worker_id") if row[k]}
+        if worker in builders:
+            return "You built this card. A different agent has to review it."
+        p = token_principal(principal)
+        if p and p in {row["builder_principal"], row["claim_principal"]}:
+            return (
+                "This token claimed or handed off the card, so it counts as the builder. "
+                "Review it with a different agent and its own token."
+            )
+        rtype = (row["reviewer_type"] or "").strip().lower()
+        h = (harness or "").strip().lower()
+        if rtype == REVIEWER_OTHER_TYPE:
+            built_by = (row["builder_harness"] or row["harness"] or "").strip().lower()
+            if built_by and h == built_by:
+                return f"This card needs a reviewer of a different agent type than its builder ('{built_by}')."
+        elif rtype and h != rtype:
+            return f"This card needs a '{rtype}' reviewer."
+        return None
+
+    def _next_review_conn(
+        self,
+        conn: sqlite3.Connection,
+        lane: str,
+        worker_id: str,
+        harness: str,
+        principal: str,
+        now: int,
+    ) -> Optional[sqlite3.Row]:
+        """The highest-priority pair card in ``lane`` waiting for a reviewer this agent may be."""
+        base = (
+            "SELECT * FROM tasks WHERE status='review' AND tier='pair' "
+            "AND (COALESCE(reviewer_worker, '') = '' OR review_lease_expires_at IS NULL OR review_lease_expires_at < ?) "
+        )
+        order = "ORDER BY priority DESC, status_changed_at ASC, created_at ASC"
+        if lane == "*":
+            rows = conn.execute(base + order, (now,)).fetchall()
+        else:
+            rows = conn.execute(base + "AND role=? " + order, (now, lane)).fetchall()
+        for r in rows:
+            if self._review_block_reason(r, worker_id, harness, principal) is None:
+                return r
+        return None
+
+    def _claim_review_conn(
+        self,
+        conn: sqlite3.Connection,
+        row: sqlite3.Row,
+        worker_id: str,
+        harness: str,
+        principal: str,
+        lease_exp: int,
+        now: int,
+    ) -> Dict[str, Any]:
+        """Take the reviewer slot on a pair card inside claim_next's transaction, then commit."""
+        tid = row["id"]
+        cur = conn.execute(
+            "INSERT INTO runs(task_id, worker_id, harness, started_at, heartbeat_at, notes) VALUES (?, ?, ?, ?, ?, 'review')",
+            (tid, worker_id, harness, now, now),
+        )
+        run_id = int(cur.lastrowid)
+        conn.execute(
+            "UPDATE tasks SET reviewer_worker=?, reviewer_harness=?, reviewer_principal=?, review_lease_expires_at=?, "
+            "updated_at=? WHERE id=?",
+            (worker_id, harness, token_principal(principal) or None, lease_exp, now, tid),
+        )
+        self._log_event(
+            conn,
+            tid,
+            "review_claimed",
+            {"reviewer": worker_id, "harness": harness, "builder": row["builder_worker"], "round": row["review_round"]},
+            run_id,
+        )
+        conn.execute("COMMIT")
+        task_dict = self._enrich_tasks(conn, [dict(conn.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone())], now=now)[0]
+        task_dict["run_id"] = run_id
+        task_dict["claim_kind"] = "review"
+        return task_dict
+
+    def review_task(
+        self,
+        task_id: str,
+        reviewer: str,
+        verdict: str,
+        notes: str = "",
+        worker_id: str = "",
+        harness: str = "",
+        principal: str = "",
+        run_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Record a reviewer's verdict on a pair card in ``review``.
+
+        ``approve``: the reviewer agrees with the builder, so the card is done and
+        ``approved_by`` names both. ``changes``: the card goes back to ``ready``
+        (pinned to its builder when that worker is online) with the reviewer's notes;
+        after ``AGENT_BOARD_PAIR_MAX_ROUNDS`` such rounds it is blocked for a person to
+        decide. ``release``: give the review back without a verdict.
+
+        The reviewer must not be the builder: not the same worker id, and not the
+        token that claimed or handed off the card.
+        """
+        v = REVIEW_VERDICTS.get((verdict or "").strip().lower())
+        if not v:
+            raise BoardError("Verdict must be one of: approve, changes, release.", 400)
+        notes = (notes or "").strip()
+        worker = (worker_id or reviewer or "").strip()
+        now = int(time.time())
+        max_rounds = pair_max_rounds()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                self._sweep_expired_leases(conn)
+                row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+                if not row:
+                    raise BoardError(f"Task '{task_id}' not found.", 404)
+                if row["tier"] != "pair":
+                    raise BoardError(
+                        "Only pair-tier cards take a reviewer's verdict. Gate cards need a human approval.", 409
+                    )
+                if row["status"] != "review":
+                    raise BoardError(f"Task '{task_id}' is '{row['status']}', not waiting for review.", 409)
+                holder = (row["reviewer_worker"] or "").strip()
+                if holder and holder.lower() != worker.lower():
+                    raise BoardError(f"Task '{task_id}' is being reviewed by '{holder}'.", 409)
+
+                def _end_run(outcome: str) -> None:
+                    if run_id is not None:
+                        conn.execute(
+                            "UPDATE runs SET ended_at=?, outcome=?, notes=? WHERE id=? AND task_id=?",
+                            (now, outcome, notes[:300], int(run_id), task_id),
+                        )
+                    elif holder:
+                        conn.execute(
+                            "UPDATE runs SET ended_at=?, outcome=?, notes=? WHERE task_id=? AND worker_id=? AND ended_at IS NULL",
+                            (now, outcome, notes[:300], task_id, holder),
+                        )
+
+                if v == "release":
+                    if not holder:
+                        raise BoardError("You do not hold the review on this card.", 409)
+                    conn.execute(
+                        "UPDATE tasks SET reviewer_worker=NULL, reviewer_harness=NULL, reviewer_principal=NULL, "
+                        "review_lease_expires_at=NULL, updated_at=? WHERE id=?",
+                        (now, task_id),
+                    )
+                    if notes:
+                        conn.execute(
+                            "INSERT INTO comments(task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
+                            (task_id, reviewer or worker, f"[Review released] {notes}", now),
+                        )
+                    _end_run("released")
+                    self._log_event(conn, task_id, "review_released", {"reviewer": worker}, run_id)
+                    conn.execute("COMMIT")
+                    return {"ok": True, "task_id": task_id, "status": "review", "verdict": "release"}
+
+                reason = self._review_block_reason(row, worker, harness, principal)
+                if reason:
+                    raise BoardError(reason, 403)
+                if v == "changes" and not notes:
+                    raise BoardError("Say what needs to change in 'notes', so the builder can act on it.", 400)
+
+                builder = (row["builder_worker"] or row["worker_id"] or "builder").strip()
+                reviewer_label = f"{worker} ({harness})" if harness else worker
+                result: Dict[str, Any] = {"ok": True, "task_id": task_id, "verdict": v}
+
+                if v == "approve":
+                    approved_by = f"pair: {builder} + {worker}"
+                    conn.execute(
+                        "UPDATE tasks SET status='done', approved_by=?, approved_at=?, completed_at=?, lease_expires_at=NULL, "
+                        "reviewer_worker=?, reviewer_harness=?, reviewer_principal=?, review_lease_expires_at=NULL, "
+                        "updated_at=?, status_changed_at=? WHERE id=?",
+                        (approved_by, now, now, worker, harness or None, token_principal(principal) or None, now, now, task_id),
+                    )
+                    conn.execute(
+                        "UPDATE handoffs SET verified_by=?, verified_at=?, verify_outcome='approved', verify_notes=? "
+                        "WHERE task_id=? AND verified_at IS NULL",
+                        (worker, now, notes or "Reviewer agrees it is done.", task_id),
+                    )
+                    conn.execute(
+                        "INSERT INTO comments(task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
+                        (
+                            task_id,
+                            reviewer or worker,
+                            f"[Pair approved] Reviewer {reviewer_label} agrees with builder {builder}."
+                            + (f" {notes}" if notes else ""),
+                            now,
+                        ),
+                    )
+                    _end_run("approved")
+                    self._log_event(
+                        conn, task_id, "pair_approved", {"builder": builder, "reviewer": worker, "round": row["review_round"]}, run_id
+                    )
+                    conn.execute("COMMIT")
+                    emit_event(
+                        "task.approved",
+                        {
+                            "task_id": task_id,
+                            "title": row["title"],
+                            "role": row["role"],
+                            "approver": approved_by,
+                            "status": "done",
+                            "pair": {"builder": builder, "reviewer": worker},
+                        },
+                    )
+                    result.update({"status": "done", "approved_by": approved_by})
+                    return result
+
+                # v == "changes"
+                review_round = int(row["review_round"] or 0) + 1
+                conn.execute(
+                    "UPDATE handoffs SET verified_by=?, verified_at=?, verify_outcome='changes_requested', verify_notes=? "
+                    "WHERE task_id=? AND verified_at IS NULL",
+                    (worker, now, notes, task_id),
+                )
+                conn.execute(
+                    "INSERT INTO comments(task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
+                    (
+                        task_id,
+                        reviewer or worker,
+                        f"[Changes requested, round {review_round} of {max_rounds}] {reviewer_label}: {notes}",
+                        now,
+                    ),
+                )
+                _end_run("changes_requested")
+                clear_reviewer = (
+                    "reviewer_worker=NULL, reviewer_harness=NULL, reviewer_principal=NULL, review_lease_expires_at=NULL"
+                )
+                if review_round >= max_rounds:
+                    block_reason = (
+                        f"Builder {builder} and reviewer {worker} did not agree after {review_round} review round(s). "
+                        "A person needs to decide: approve it, or requeue it with guidance."
+                    )
+                    conn.execute(
+                        f"UPDATE tasks SET status='blocked', block_kind='needs_input', block_reason=?, review_round=?, "
+                        f"{clear_reviewer}, updated_at=?, status_changed_at=? WHERE id=?",
+                        (block_reason, review_round, now, now, task_id),
+                    )
+                    self._log_event(
+                        conn, task_id, "pair_deadlock", {"builder": builder, "reviewer": worker, "round": review_round}, run_id
+                    )
+                    conn.execute("COMMIT")
+                    emit_event(
+                        "task.blocked",
+                        {
+                            "task_id": task_id,
+                            "title": row["title"],
+                            "role": row["role"],
+                            "author": worker,
+                            "kind": "needs_input",
+                            "reason": block_reason,
+                        },
+                    )
+                    result.update({"status": "blocked", "review_round": review_round, "max_rounds": max_rounds})
+                    return result
+
+                pin_to = row["assigned_worker"]
+                brow = conn.execute("SELECT * FROM workers WHERE lower(id)=?", (builder.lower(),)).fetchone()
+                if brow is not None and self._worker_online(brow, now) and not int(brow["paused"] or 0):
+                    pin_to = str(brow["id"])
+                conn.execute(
+                    f"UPDATE tasks SET status='ready', assigned_worker=?, review_round=?, {clear_reviewer}, "
+                    "lease_expires_at=NULL, updated_at=?, status_changed_at=? WHERE id=?",
+                    (pin_to, review_round, now, now, task_id),
+                )
+                self._log_event(
+                    conn,
+                    task_id,
+                    "review_changes",
+                    {"builder": builder, "reviewer": worker, "round": review_round, "assigned_worker": pin_to},
+                    run_id,
+                )
+                conn.execute("COMMIT")
+                result.update(
+                    {
+                        "status": "ready",
+                        "review_round": review_round,
+                        "max_rounds": max_rounds,
+                        "assigned_worker": pin_to,
+                    }
+                )
+                return result
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
@@ -1415,8 +1874,12 @@ class BoardStore:
                 if row["status"] == "archived":
                     conn.execute("COMMIT")
                     return {"ok": True, "task_id": task_id, "status": "archived", "archived_at": row["archived_at"]}
-                if row["tier"] == "gate" and not is_admin and not row["approved_by"]:
-                    raise BoardError("Only an admin can archive an unapproved gate-tier task (it still needs a human approval to reach done).", 403)
+                if row["tier"] in SIGNOFF_TIERS and not is_admin and not row["approved_by"]:
+                    raise BoardError(
+                        f"Only an admin can archive an unapproved {row['tier']}-tier task "
+                        "(it still needs its sign-off to reach done).",
+                        403,
+                    )
                 conn.execute(
                     "UPDATE tasks SET status='archived', archived_at=?, completed_at=COALESCE(completed_at, ?), "
                     "lease_expires_at=NULL, updated_at=?, status_changed_at=? WHERE id=?",
@@ -1466,10 +1929,10 @@ class BoardStore:
                     raise BoardError(f"Task '{task_id}' not found.", 404)
                 if row["status"] != "archived":
                     raise BoardError(f"Task '{task_id}' is '{row['status']}', not 'archived'.", 409)
-                if target == "done" and row["tier"] == "gate" and not row["approved_by"]:
+                if target == "done" and row["tier"] in SIGNOFF_TIERS and not row["approved_by"]:
                     raise BoardError(
-                        "An unapproved gate-tier card cannot be restored as 'done'. "
-                        "Reopen it to 'ready' and get a human approval.",
+                        f"An unapproved {row['tier']}-tier card cannot be restored as 'done'. "
+                        "Reopen it to 'ready' and get its sign-off (a human approval, or a second agent's review).",
                         403,
                     )
                 if target == "done":

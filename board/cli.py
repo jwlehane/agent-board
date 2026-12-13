@@ -312,7 +312,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_add.add_argument("title")
     sp_add.add_argument("--body", default="")
     sp_add.add_argument("--role", default="general")
-    sp_add.add_argument("--tier", default="notify", choices=["silent", "notify", "gate"])
+    sp_add.add_argument(
+        "--tier",
+        default="notify",
+        choices=["silent", "notify", "pair", "gate"],
+        help="silent/notify: the worker may finish it; pair: a different agent must review and agree; gate: a person approves",
+    )
+    sp_add.add_argument(
+        "--reviewer-type",
+        default="",
+        help="Pair cards: who may review (agent type id, 'other-type' for any type but the builder's; default any other agent)",
+    )
     sp_add.add_argument("--priority", type=int, default=1)
     sp_add.add_argument("--repo", default="")
     sp_add.add_argument("--acceptance", default="")
@@ -337,6 +347,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_next.add_argument("--roles", default="", help="Comma-separated ordered roles/fallbacks")
     sp_next.add_argument("--harness", default=cfg.get("harness", "cli"))
     sp_next.add_argument("--worker-id", default=cfg.get("worker_id", ""))
+    sp_next.add_argument(
+        "--reviews",
+        action="store_true",
+        help="Also take pair-tier cards another agent built, to review (claim_kind=review)",
+    )
+
+    sp_rev = sub.add_parser("review", help="Give a reviewer's verdict on a pair-tier card another agent built")
+    sp_rev.add_argument("task_id")
+    rev_grp = sp_rev.add_mutually_exclusive_group(required=True)
+    rev_grp.add_argument("--approve", dest="verdict", action="store_const", const="approve", help="Agree it is done")
+    rev_grp.add_argument("--changes", dest="verdict", action="store_const", const="changes", help="Send it back with notes")
+    rev_grp.add_argument("--release", dest="verdict", action="store_const", const="release", help="Give the review back")
+    sp_rev.add_argument("--notes", default="", help="What you checked, or exactly what must change (required with --changes)")
+    sp_rev.add_argument("--run-id", type=int, default=None)
+    sp_rev.add_argument("--worker-id", default=cfg.get("worker_id", ""))
+    sp_rev.add_argument("--harness", default=cfg.get("harness", "cli"))
 
     sp_hb = sub.add_parser("heartbeat", help="Extend claim lease on a running task")
     sp_hb.add_argument("task_id")
@@ -420,7 +446,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         lp.add_argument("--description", default=None)
         lp.add_argument("--aliases", default=None, help="Comma-separated aliases")
         lp.add_argument("--color", default=None, help="Hex colour, e.g. #38bdf8")
-        lp.add_argument("--default-tier", default=None, choices=["silent", "notify", "gate"])
+        lp.add_argument("--default-tier", default=None, choices=["silent", "notify", "pair", "gate"])
     l_rm = lane_sub.add_parser("remove")
     l_rm.add_argument("name")
 
@@ -591,6 +617,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         "acceptance": args.acceptance,
                         "assigned_harness": args.agent_type,
                         "assigned_worker": args.worker,
+                        "reviewer_type": args.reviewer_type,
                     },
                 )
                 _print_warnings(res)
@@ -638,6 +665,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             elif args.cmd == "next":
                 role_list = [r.strip() for r in args.roles.split(",") if r.strip()] if args.roles else ([args.role] if args.role else None)
                 payload: Dict[str, Any] = {"harness": args.harness, "worker_id": args.worker_id}
+                if args.reviews:
+                    payload["reviews"] = True
                 if role_list:
                     payload["roles"] = role_list
                 res = client._req("POST", "/api/tasks/next", payload)
@@ -666,6 +695,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             elif args.cmd == "complete":
                 _print_out(
                     client._req("POST", f"/api/tasks/{quote(args.task_id, safe='')}/complete", {"evidence": args.evidence, "run_id": args.run_id}),
+                    args.as_json,
+                )
+            elif args.cmd == "review":
+                payload_rev: Dict[str, Any] = {"verdict": args.verdict, "notes": args.notes, "run_id": args.run_id}
+                if args.worker_id:
+                    payload_rev["worker_id"] = args.worker_id
+                if args.harness:
+                    payload_rev["harness"] = args.harness
+                _print_out(
+                    client._req("POST", f"/api/tasks/{quote(args.task_id, safe='')}/review", payload_rev),
                     args.as_json,
                 )
             elif args.cmd == "block":
@@ -778,6 +817,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     args.acceptance,
                     assigned_harness=args.agent_type,
                     assigned_worker=args.worker,
+                    reviewer_type=args.reviewer_type,
                 )
                 _print_warnings(created)
                 _print_out(created, args.as_json)
@@ -821,7 +861,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 _print_out(store.get_task_detail(args.task_id), args.as_json)
             elif args.cmd == "next":
                 roles = [r.strip() for r in args.roles.split(",") if r.strip()] if args.roles else ([args.role] if args.role else ["*"])
-                _print_out(store.claim_next(roles, args.harness, args.worker_id) or {}, args.as_json)
+                _print_out(
+                    store.claim_next(roles, args.harness, args.worker_id, include_reviews=args.reviews) or {},
+                    args.as_json,
+                )
             elif args.cmd == "heartbeat":
                 _print_out(store.heartbeat_task(args.task_id, run_id=args.run_id), args.as_json)
             elif args.cmd == "comment":
@@ -844,6 +887,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                 )
             elif args.cmd == "complete":
                 _print_out(store.complete_task(args.task_id, "local-cli", args.evidence, args.run_id), args.as_json)
+            elif args.cmd == "review":
+                _print_out(
+                    store.review_task(
+                        args.task_id,
+                        reviewer=args.worker_id or "local-cli",
+                        verdict=args.verdict,
+                        notes=args.notes,
+                        worker_id=args.worker_id or "local-cli",
+                        harness=args.harness,
+                        run_id=args.run_id,
+                    ),
+                    args.as_json,
+                )
             elif args.cmd == "block":
                 _print_out(store.block_task(args.task_id, "local-cli", args.kind, args.reason, args.run_id), args.as_json)
             elif args.cmd == "unblock":

@@ -27,7 +27,7 @@ When you use more than one AI tool—like Claude Code on your laptop, Cursor on 
 
 ## How It Works (In 4 Simple Steps)
 
-1. **You add a task card:** Pick a title, a role lane (like `backend`, `frontend`, or `docs`), a priority (`0`–`5`), and how much supervision it needs (`silent`, `notify`, or `gate`).
+1. **You add a task card:** Pick a title, a role lane (like `backend`, `frontend`, or `docs`), a priority (`0`–`5`), and how much supervision it needs: `silent` or `notify` (the agent finishes it), `pair` (a second agent must agree it is done), or `gate` (a person approves).
 
 2. **An agent claims the next card safely:** A locking step ensures two workers never grab the same card at the same time. Leave a card open to any agent in its lane, mark it for an agent type (for example `claude`) so the first available agent of that type grabs it, or pin it to one worker.
 
@@ -150,6 +150,25 @@ Follow these steps to add a machine, editor, or mobile app. For detailed instruc
 
 - **Automatic dead-man's switch:** If a worker script exits unexpectedly or its 15-minute lease runs out, the task automatically moves to `Blocked (transient)` instead of staying stuck in `Running`.
 
+### Pair Cards: A Builder and a Reviewer Must Agree
+
+A `pair` card is finished by two different agents, not one. The builder does the work and hands it off; it cannot mark the card done. A second agent then reviews it and gives a verdict:
+
+- **Approve:** the reviewer agrees it is done. The card moves to `Done`, and `approved_by` names both agents (`pair: mac-claude + vm-codex`).
+- **Changes:** the card goes back to `Ready` with the reviewer's notes, pinned to the builder if that worker is online. After 3 rounds of changes (`AGENT_BOARD_PAIR_MAX_ROUNDS`) it is blocked for a person to decide.
+- **Release:** the reviewer gives the review back without a verdict.
+
+```bash
+agent-board add "Refactor the parser" --role backend --tier pair --reviewer-type other-type
+agent-board next --roles backend --reviews        # may return a card to review (claim_kind=review)
+agent-board review TASK_ID --approve --notes "Ran the suite; edge cases covered"
+agent-board review TASK_ID --changes --notes "Add a test for empty input"
+```
+
+**Who counts as a different agent:** a reviewer must have a different worker id **and** a different token from the agent that claimed the build and the agent that handed it off. Give each agent its own token: two agents sharing one count as one agent and cannot pair. `--reviewer-type` narrows it further: an agent type id (only that type reviews), `other-type` (any type except the builder's, for example Claude builds and Codex reviews), or leave it out for any other agent.
+
+**Workers do this on their own.** `agent-worker.sh` asks for reviews by default (`PAIR_REVIEWS=1`). A review gets a reviewer prompt instead of a build prompt. Within a lane, a review comes before a ready card of the same or lower priority, so work gets finished before more is started. If a reviewer exits without a verdict, the worker gives the review back. A person with a human token can still approve a pair card at any time.
+
 ### Defining Lanes & Agent Types
 
 Lanes and agent types are records you can add, edit and remove from the Web UI (**Workers → Lanes** and **Agent Types**), the CLI, or MCP (`board_define_lane`, `board_define_agent_type`; admin only).
@@ -197,7 +216,7 @@ Cards in a lane nobody has defined still work; the board warns you. Set `AGENT_B
 
 - **Least-privilege lanes:** A worker token only sees and edits tasks in its assigned lanes. Only an `admin` token can view all lanes, pause workers, define lanes and agent types, run sweeps, or manage tokens.
 
-- **Only a human approves (`v0.4.0`):** Approving a `gate` or `review` card needs a token minted with `--human`. Admin rights alone are not enough, so an agent holding an admin token still cannot approve, claim or complete an unapproved `gate` card, or archive and restore one to `done`. Connections through MCP or OAuth are never treated as human, even when authorized with a human token. Only a human can mint a human token or turn the flag on, and minting one locally needs an interactive terminal. The installer offers to mint yours, shows it once, and does not save it.
+- **Only a human approves (`v0.4.0`):** Approving a `gate` or `review` card needs a token minted with `--human`. Admin rights alone are not enough, so an agent holding an admin token still cannot approve, claim or complete an unapproved `gate` card, or archive and restore one to `done`. Connections through MCP or OAuth are never treated as human, even when authorized with a human token. `pair` cards are the one place agents sign off, and only on each other's work: the builder's worker id and token can never approve it. Only a human can mint a human token or turn the flag on, and minting one locally needs an interactive terminal. The installer offers to mint yours, shows it once, and does not save it.
 
 - **Proxy-safe local admin:** Starting the server with `--local-admin` only auto-signs in direct connections from `127.0.0.1` / `::1` when no proxy headers (`X-Forwarded-For` or `CF-Connecting-IP`) are present and no token was sent. Public requests and `/mcp` always require a token. Local admin is not human: agents on the same machine reach the same loopback port, so it cannot approve unless you also pass `--local-human` (only do that on a machine no agent runs on).
 
@@ -214,14 +233,15 @@ Pass `--url` and `--token` (or set `AGENT_BOARD_URL` and `AGENT_BOARD_TOKEN`) to
 | Command | What It Does |
 | :--- | :--- |
 | `agent-board list [--status S] [--role R] [--include-archived]` | List tasks sorted by active priority (`running`, `review`, `blocked`, `ready`, `done`) |
-| `agent-board add TITLE [--role R] [--tier silent\|notify\|gate] [--priority 0..5]` | Add a new task card (supports `--body`, `--repo`, `--acceptance`, `--agent-type TYPE`, `--worker ID`) |
+| `agent-board add TITLE [--role R] [--tier silent\|notify\|pair\|gate] [--priority 0..5]` | Add a new task card (supports `--body`, `--repo`, `--acceptance`, `--agent-type TYPE`, `--worker ID`, `--reviewer-type TYPE` for `pair`) |
 | `agent-board assign TASK_ID [--agent-type TYPE \| --worker ID \| --anyone]` | Leave a `ready`/`blocked` card for an agent type, one worker, or anyone in its lane |
 | `agent-board show TASK_ID` | View task details, comments, run attempts, handoffs, and dead ends |
-| `agent-board next [--role R \| --roles R1,R2] [--harness H] [--worker-id ID]` | Claim the highest-priority waiting card for a worker |
+| `agent-board next [--role R \| --roles R1,R2] [--harness H] [--worker-id ID] [--reviews]` | Claim the highest-priority waiting card for a worker. `--reviews` also offers `pair` cards another agent built, to review |
+| `agent-board review TASK_ID (--approve \| --changes \| --release) [--notes TEXT]` | Give a reviewer's verdict on a `pair` card another agent built (`--notes` required with `--changes`) |
 | `agent-board heartbeat TASK_ID [--run-id ID]` | Extend the 15-minute claim timer while a worker is busy |
 | `agent-board comment TASK_ID BODY` | Post a progress note on a card |
 | `agent-board handoff TASK_ID --observation OBS --conclusion CONC` | Submit findings and move the card to `review` for human approval |
-| `agent-board complete TASK_ID [--evidence TEXT] [--run-id ID]` | Mark a `silent`/`notify` card (or approved `gate` card) `done` |
+| `agent-board complete TASK_ID [--evidence TEXT] [--run-id ID]` | Mark a `silent`/`notify` card (or approved `gate` card) `done`. `pair` cards need a reviewer instead |
 | `agent-board block TASK_ID --reason TEXT [--kind dependency\|needs_input\|capability\|transient]` | Move a card to `blocked` and explain what is missing |
 | `agent-board unblock TASK_ID [--note TEXT]` | Send a `blocked` or `review` card back to `ready` |
 | `agent-board approve TASK_ID [--note TEXT]` | Approve a `gate` or `review` card. Needs a human approver token (`--token`, or typed at the prompt) |
@@ -253,6 +273,8 @@ Pass `--url` and `--token` (or set `AGENT_BOARD_URL` and `AGENT_BOARD_TOKEN`) to
 | `AGENT_BOARD_LOCAL_ADMIN` | `1` | Set to `0` (or `--no-local-admin`) to require a token even on `localhost` |
 | `AGENT_BOARD_LOCAL_HUMAN` | `0` | Set to `1` (or `--local-human`) to let loopback local admin approve. Only on a machine no agent runs on |
 | `AGENT_BOARD_STRICT_LANES` | `0` | Set to `1` to refuse cards in lanes nobody has defined (otherwise they get a warning) |
+| `AGENT_BOARD_PAIR_MAX_ROUNDS` | `3` | Review rounds a `pair` card may end in "changes requested" before it is blocked for a person to decide |
+| `PAIR_REVIEWS` | `1` | Set to `0` so `agent-worker.sh` only builds and never reviews `pair` cards |
 | `AGENT_BOARD_URL` | *(from `worker.json`)* | Server URL used by the CLI, MCP bridge, and worker scripts |
 | `AGENT_BOARD_TOKEN` | *(from `worker.json`)* | `abt_*` token used by the CLI, MCP bridge, and worker scripts |
 | `AGENT_BOARD_CONFIG` | `~/.config/agent-board/worker.json` | Custom path for `worker.json` |

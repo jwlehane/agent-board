@@ -92,6 +92,7 @@
     .pill[data-tone="ok"] { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, var(--border)); }
     .pill[data-tone="warn"] { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, var(--border)); }
     .pill[data-tone="danger"] { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, var(--border)); }
+    .pill[data-tone="pair"] { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
     .dot { inline-size: 7px; block-size: 7px; border-radius: 50%; background: currentColor; }
 
     .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; }
@@ -632,8 +633,13 @@
             <select id="nt-tier" name="tier">
               <option value="notify">notify (standard autonomous)</option>
               <option value="silent">silent (low-noise autonomous)</option>
+              <option value="pair">pair (a builder agent and a different reviewer agent must agree)</option>
               <option value="gate">gate (requires a human approval)</option>
             </select>
+          </div>
+          <div class="field" id="nt-reviewer-field" style="display:none">
+            <label for="nt-reviewer-type">Reviewer</label>
+            <select id="nt-reviewer-type" name="reviewer_type"></select>
           </div>
           <div class="field">
             <label for="nt-priority">Priority (0–5)</label>
@@ -863,6 +869,7 @@
             <li><strong>Atomic Claiming:</strong> Workers claim tasks via <code>POST /api/tasks/next</code> under a SQLite write lock so parallel machines never collide.</li>
             <li><strong>Lease Heartbeats &amp; Dead-Man's Switch:</strong> Running tasks hold a 15-minute renewable lease. If a laptop sleeps or a worker crashes, expired leases automatically transition to <code>blocked (transient)</code>.</li>
             <li><strong>Gate Tier (<code>tier=gate</code>):</strong> High-impact tasks cannot be claimed or completed by anyone, admins included, until a person with a human approver token approves them from the Board UI or CLI.</li>
+            <li><strong>Pair Tier (<code>tier=pair</code>):</strong> Two agents must agree. The builder hands the card off; a different agent (a different worker with its own token, and optionally a set agent type) reviews it and either approves, which finishes the card, or asks for changes, which sends it back to the builder. After three rounds of changes it goes to a person.</li>
           </ul>
         </div>
         <div id="doc-agents" hidden>
@@ -928,6 +935,7 @@
             <select id="ln-tier">
               <option value="notify">notify</option>
               <option value="silent">silent</option>
+              <option value="pair">pair</option>
               <option value="gate">gate</option>
             </select>
           </div>
@@ -1321,6 +1329,56 @@
       dl.innerHTML = opts.join('');
     }
 
+    function needsSignoff(tier) {
+      return tier === 'gate' || tier === 'pair';
+    }
+
+    function tierToneOf(tier) {
+      if (tier === 'gate') return 'warn';
+      if (tier === 'pair') return 'pair';
+      return 'ok';
+    }
+
+    function describeReviewer(rt) {
+      if (!rt) return 'any agent other than the builder may review';
+      if (rt === 'other-type') return 'reviewer must be a different agent type than the builder';
+      return `reviewer must be a ${rt} agent`;
+    }
+
+    function pairChip(t) {
+      if (t.tier !== 'pair') return '';
+      const round = Number(t.review_round || 0);
+      const roundHtml = round ? `<span class="pill" data-tone="warn" title="Reviewer asked for changes ${round} time(s)">round ${round + 1}</span>` : '';
+      if (t.status !== 'review') return roundHtml;
+      if (t.reviewer_worker) {
+        return `<span class="pill" data-tone="pair" title="Being reviewed">reviewing: ${esc(t.reviewer_worker)}</span>${roundHtml}`;
+      }
+      return `<span class="pill" data-tone="warn" title="${esc(describeReviewer(t.reviewer_type))}">needs reviewer</span>${roundHtml}`;
+    }
+
+    function reviewerOptions(selected) {
+      const opts = [
+        `<option value=""${selected ? '' : ' selected'}>Any agent other than the builder</option>`,
+        `<option value="other-type"${selected === 'other-type' ? ' selected' : ''}>A different agent type than the builder</option>`,
+      ];
+      for (const h of getHarnessCatalog()) {
+        const sel = h.id === selected ? ' selected' : '';
+        const avail = h.online ? ` · ${h.online} online` : '';
+        opts.push(`<option value="${esc(h.id)}"${sel}>Only ${esc(h.id)} agents${esc(avail)}</option>`);
+      }
+      return opts.join('');
+    }
+
+    function syncReviewerField() {
+      const isPair = document.getElementById('nt-tier').value === 'pair';
+      const field = document.getElementById('nt-reviewer-field');
+      field.style.display = isPair ? '' : 'none';
+      if (isPair) {
+        const sel = document.getElementById('nt-reviewer-type');
+        sel.innerHTML = reviewerOptions(sel.value);
+      }
+    }
+
     function describeAssignment(t) {
       if (t.assigned_worker) return `worker ${t.assigned_worker}`;
       if (t.assigned_harness) return `any available ${t.assigned_harness} agent`;
@@ -1456,7 +1514,7 @@ Authorization: Bearer abt_<your-scoped-token>`;
         const colLimit = status === 'done' ? doneLimit : (status === 'archived' ? archiveLimit : items.length);
         const visibleItems = items.slice(0, colLimit);
         const cards = visibleItems.map((t) => {
-          const tierTone = t.tier === 'gate' ? 'warn' : 'ok';
+          const tierTone = tierToneOf(t.tier);
           const laneColor = laneColors[t.role] || '';
           const safeColor = /^#[0-9a-fA-F]{3,8}$/.test(laneColor) ? laneColor : '';
           const swatch = safeColor ? `<span class="lane-swatch" style="background:${safeColor}"></span>` : '';
@@ -1504,6 +1562,7 @@ Authorization: Bearer abt_<your-scoped-token>`;
               <span class="pill" data-tone="${tierTone}">${esc(t.tier)}</span>
               <span>p${esc(t.priority)}</span>
               ${assignmentChip(t)}
+              ${pairChip(t)}
               ${t.harness ? `<span>@${esc(t.harness)}</span>` : ''}
             </div>
             ${previewHtml}
@@ -1638,7 +1697,7 @@ Authorization: Bearer abt_<your-scoped-token>`;
           <td>${swatch}<strong>${esc(ln.name)}</strong>${ln.display_name && ln.display_name !== ln.name ? `<br><span style="font-size:0.72rem;color:var(--muted)">${esc(ln.display_name)}</span>` : ''}</td>
           <td>${coverage}</td>
           <td>${aliasesHtml}</td>
-          <td><span class="pill" data-tone="${ln.default_tier === 'gate' ? 'warn' : 'ok'}">${esc(ln.default_tier)}</span></td>
+          <td><span class="pill" data-tone="${tierToneOf(ln.default_tier)}">${esc(ln.default_tier)}</span></td>
           <td class="mono">${esc(ln.min_mem_mb ?? 512)} MiB</td>
           <td style="font-size:0.78rem;color:var(--muted)">${esc(ln.description || '—')}</td>
           <td>${actions}</td>
@@ -1866,13 +1925,20 @@ Authorization: Bearer abt_<your-scoped-token>`;
         <div class="task-meta">
           <span class="pill">${esc(t.status)}</span>
           <span class="pill">${esc(t.role)}</span>
-          <span class="pill" data-tone="${t.tier === 'gate' ? 'warn' : 'ok'}">${esc(t.tier)}</span>
+          <span class="pill" data-tone="${tierToneOf(t.tier)}">${esc(t.tier)}</span>
           <span>priority ${esc(t.priority)}</span>
           ${t.repo ? `<span>repo: ${esc(t.repo)}</span>` : ''}
           ${t.worker_id ? `<span>worker: ${esc(t.worker_id)}</span>` : ''}
           ${t.approved_by ? `<span class="pill" data-tone="ok">approved by ${esc(t.approved_by)}</span>` : ''}
         </div>
         <div class="timing-strip">${timingParts.join('')}</div>
+        ${t.tier === 'pair' ? `<div style="display:flex;flex-wrap:wrap;align-items:center;gap:0.45rem;font-size:0.82rem">
+          <strong>Pair:</strong>
+          <span>builder ${esc(t.builder_worker || (t.status === 'running' ? t.worker_id : '') || 'not yet')}${t.builder_harness ? ` (${esc(t.builder_harness)})` : ''}</span>
+          <span>· reviewer ${esc(t.reviewer_worker || (t.status === 'review' ? 'waiting for one' : 'not yet'))}${t.reviewer_harness ? ` (${esc(t.reviewer_harness)})` : ''}</span>
+          <span>· ${esc(describeReviewer(t.reviewer_type))}</span>
+          ${Number(t.review_round || 0) ? `<span class="pill" data-tone="warn">changes requested ${esc(t.review_round)}×</span>` : ''}
+        </div>` : ''}
         <div style="display:flex;flex-wrap:wrap;align-items:center;gap:0.45rem;font-size:0.82rem">
           <strong>For:</strong> <span>${esc(describeAssignment(t))}</span>
           ${(t.status === 'ready' || t.status === 'blocked') ? `
@@ -1896,18 +1962,22 @@ Authorization: Bearer abt_<your-scoped-token>`;
 
       const actions = [];
       if (t.status === 'review' || (t.tier === 'gate' && !t.approved_by && t.status !== 'archived')) {
-        const lbl = isHuman ? 'Approve' : 'Approve (human token)';
-        actions.push(`<button type="button" class="btn btn-primary" id="td-approve" title="Approvals need a human approver">${lbl}</button>`);
+        const base = t.tier === 'pair' ? 'Approve as human' : 'Approve';
+        const lbl = isHuman ? base : `${base} (human token)`;
+        const tip = t.tier === 'pair'
+          ? 'A second agent normally reviews pair cards; a human approval overrides that'
+          : 'Approvals need a human approver';
+        actions.push(`<button type="button" class="btn btn-primary" id="td-approve" title="${esc(tip)}">${lbl}</button>`);
       }
       if (t.status === 'blocked' || t.status === 'review') {
         actions.push(`<button type="button" class="btn" id="td-unblock">Requeue to Ready</button>`);
       }
       if (t.status === 'archived') {
-        if (t.tier !== 'gate' || t.approved_by) {
+        if (!needsSignoff(t.tier) || t.approved_by) {
           actions.push(`<button type="button" class="btn" id="td-unarchive-done">Restore to Done</button>`);
         }
         actions.push(`<button type="button" class="btn" id="td-unarchive-ready">Reopen to Ready</button>`);
-      } else if (t.tier !== 'gate' || isAdmin || t.approved_by) {
+      } else if (!needsSignoff(t.tier) || isAdmin || t.approved_by) {
         actions.push(`<button type="button" class="btn" id="td-archive">Archive</button>`);
       }
       document.getElementById('td-foot').innerHTML = `<span class="mono" style="font-size:0.74rem;color:var(--muted)">Created by ${esc(t.created_by)}</span><div style="display:flex;gap:0.5rem;flex-wrap:wrap">${actions.join('')}</div>`;
@@ -2174,8 +2244,11 @@ Authorization: Bearer abt_<your-scoped-token>`;
     document.getElementById('btn-new-task').addEventListener('click', () => {
       document.getElementById('nt-status').textContent = '';
       populateAssignmentSelects();
+      syncReviewerField();
       document.getElementById('new-task-dialog').showModal();
     });
+
+    document.getElementById('nt-tier').addEventListener('change', syncReviewerField);
 
     document.getElementById('nt-agent-type').addEventListener('change', (e) => {
       document.getElementById('nt-worker').innerHTML = workerOptions(e.target.value, '');
@@ -2234,8 +2307,10 @@ Authorization: Bearer abt_<your-scoped-token>`;
           acceptance: fd.get('acceptance'),
           assigned_harness: fd.get('assigned_harness') || '',
           assigned_worker: fd.get('assigned_worker') || '',
+          reviewer_type: fd.get('tier') === 'pair' ? (fd.get('reviewer_type') || '') : '',
         });
         e.target.reset();
+        syncReviewerField();
         document.getElementById('new-task-dialog').close();
         if (res.warnings && res.warnings.length) showToast(res.warnings[0]);
         await refreshAll();

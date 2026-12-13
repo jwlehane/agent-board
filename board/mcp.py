@@ -346,7 +346,22 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                     "description": "Concise Markdown using sections: ## Summary, ## Details / Constraints, ## Decision / Action Needed.",
                 },
                 "role": {"type": "string", "default": "general"},
-                "tier": {"type": "string", "enum": ["silent", "notify", "gate"], "default": "notify"},
+                "tier": {
+                    "type": "string",
+                    "enum": ["silent", "notify", "pair", "gate"],
+                    "default": "notify",
+                    "description": (
+                        "silent/notify: the agent that does the work may finish it. pair: a different agent must "
+                        "review it and agree it is done. gate: a person must approve it."
+                    ),
+                },
+                "reviewer_type": {
+                    "type": "string",
+                    "description": (
+                        "Pair cards only. Who may review: an agent type id (e.g. 'codex'), 'other-type' (any type "
+                        "except the builder's), or omit for any agent other than the builder."
+                    ),
+                },
                 "priority": {"type": "integer", "minimum": 0, "maximum": 5, "default": 1},
                 "acceptance": {"type": "string"},
                 "agent_type": {
@@ -398,7 +413,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 "display_name": {"type": "string"},
                 "description": {"type": "string"},
                 "aliases": {"type": "array", "items": {"type": "string"}},
-                "default_tier": {"type": "string", "enum": ["silent", "notify", "gate"], "default": "notify"},
+                "default_tier": {"type": "string", "enum": ["silent", "notify", "pair", "gate"], "default": "notify"},
             },
             "required": ["name"],
         },
@@ -422,13 +437,16 @@ MCP_TOOLS: List[Dict[str, Any]] = [
         "description": (
             "Atomically claim the next ready task matching your authorized roles. Cards assigned to your agent type "
             "or to your worker id come first; cards assigned to other types or workers are skipped. "
-            "Unapproved gate-tier cards are never claimable."
+            "Unapproved gate-tier cards are never claimable. With include_reviews, you may instead get a pair-tier "
+            "card another agent built, to review: the result's claim_kind is 'review', and you finish it with "
+            "board_review rather than board_complete."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "role": {"type": "string"},
                 "worker_id": {"type": "string"},
+                "include_reviews": {"type": "boolean", "default": False},
             },
         },
     },
@@ -466,10 +484,33 @@ MCP_TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "board_review",
+        "description": (
+            "Give your verdict on a pair-tier card that a different agent built and handed off. Check the work "
+            "yourself first (read the handoff, run the tests, read the diff). 'approve' means you agree it is done "
+            "and the card closes; 'changes' sends it back to the builder with your notes; 'release' gives the "
+            "review back without a verdict. You cannot review a card you built."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "verdict": {"type": "string", "enum": ["approve", "changes", "release"]},
+                "notes": {
+                    "type": "string",
+                    "description": "What you checked and why it is done, or exactly what must change. Required for 'changes'.",
+                },
+                "worker_id": {"type": "string"},
+            },
+            "required": ["task_id", "verdict"],
+        },
+    },
+    {
         "name": "board_complete",
         "description": (
-            "Mark a non-gate (or human-approved gate) task as done with evidence. Approval itself is a human action "
-            "in the board's web UI and is not available over MCP."
+            "Mark a silent or notify task (or a human-approved gate task) as done with evidence. Pair-tier tasks "
+            "need a second agent's review instead: hand them off. Approval itself is a human action in the board's "
+            "web UI and is not available over MCP."
         ),
         "inputSchema": {
             "type": "object",
@@ -579,6 +620,7 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
             created_by=author,
             assigned_harness=str(args.get("agent_type") or ""),
             assigned_worker=str(args.get("assigned_worker") or ""),
+            reviewer_type=str(args.get("reviewer_type") or ""),
         )
 
     if name == "board_assign":
@@ -625,8 +667,28 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
                 resolved_r = store.resolve_lane(r)
                 if not (authorized_for_role(identity, r) or authorized_for_role(identity, resolved_r)):
                     raise BoardError(f"Token not authorized to claim role '{r}'.", 403)
-        card = store.claim_next(roles=roles, harness=harness, worker_id=str(args.get("worker_id") or author))
+        card = store.claim_next(
+            roles=roles,
+            harness=harness,
+            worker_id=str(args.get("worker_id") or author),
+            include_reviews=bool(args.get("include_reviews", False)),
+            principal=str(identity.get("prefix") or ""),
+        )
         return card or {"claimed": False, "message": "No ready tasks available for your role(s)."}
+
+    if name == "board_review":
+        detail = store.get_task_detail(str(args["task_id"]))
+        if not authorized_for_role(identity, detail["task"]["role"]):
+            raise BoardError("Token not authorized for this task's role.", 403)
+        return store.review_task(
+            str(args["task_id"]),
+            reviewer=author,
+            verdict=str(args.get("verdict") or ""),
+            notes=str(args.get("notes") or ""),
+            worker_id=str(args.get("worker_id") or author),
+            harness=harness,
+            principal=str(identity.get("prefix") or ""),
+        )
 
     if name == "board_comment":
         detail = store.get_task_detail(str(args["task_id"]))
@@ -648,6 +710,7 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
             caveats=str(args.get("caveats") or ""),
             verification_method=str(args.get("verification_method") or ""),
             artifacts=str(args.get("artifacts") or ""),
+            principal=str(identity.get("prefix") or ""),
         )
 
     if name == "board_complete":

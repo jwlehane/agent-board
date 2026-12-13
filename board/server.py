@@ -424,6 +424,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     created_by=str(body.get("created_by") or author),
                     assigned_harness=str(body.get("assigned_harness") or ""),
                     assigned_worker=str(body.get("assigned_worker") or ""),
+                    reviewer_type=str(body.get("reviewer_type") or ""),
                 )
                 self._send_json(HTTPStatus.CREATED, {"task": task, "warnings": task.get("warnings", [])})
                 return
@@ -442,11 +443,14 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                         if not (authorized_for_role(ident, r) or authorized_for_role(ident, resolved_r)):
                             raise BoardError(f"Token not authorized to claim role '{r}'.", 403)
                 lease_sec = _parse_int(body["lease_sec"], "lease_sec", minimum=1) if "lease_sec" in body else 900
+                include_reviews = _parse_bool(body["reviews"], "reviews") if "reviews" in body else False
                 card = self.server.store.claim_next(
                     roles=roles,
                     harness=harness,
                     worker_id=str(body.get("worker_id") or author),
                     lease_sec=lease_sec,
+                    include_reviews=include_reviews,
+                    principal=str(ident.get("prefix") or ""),
                 )
                 self._send_json(HTTPStatus.OK, {"task": card})
                 return
@@ -476,6 +480,18 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                             caveats=str(body.get("caveats") or ""),
                             verification_method=str(body.get("verification_method") or ""),
                             artifacts=str(body.get("artifacts") or ""),
+                            run_id=run_id,
+                            principal=str(ident.get("prefix") or ""),
+                        )
+                    elif verb == "review":
+                        res = self.server.store.review_task(
+                            task_id,
+                            reviewer=author,
+                            verdict=str(body.get("verdict") or ""),
+                            notes=str(body.get("notes") or ""),
+                            worker_id=str(body.get("worker_id") or author),
+                            harness=harness,
+                            principal=str(ident.get("prefix") or ""),
                             run_id=run_id,
                         )
                     elif verb == "complete":

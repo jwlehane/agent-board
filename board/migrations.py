@@ -214,6 +214,28 @@ def _m7_task_assignment_columns(conn: sqlite3.Connection, _schema_path: Path = D
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_assigned_harness ON tasks(assigned_harness)")
 
 
+PAIR_COLUMNS: Tuple[Tuple[str, str], ...] = (
+    ("reviewer_type", "TEXT"),
+    ("claim_principal", "TEXT"),
+    ("builder_worker", "TEXT"),
+    ("builder_harness", "TEXT"),
+    ("builder_principal", "TEXT"),
+    ("reviewer_worker", "TEXT"),
+    ("reviewer_harness", "TEXT"),
+    ("reviewer_principal", "TEXT"),
+    ("review_lease_expires_at", "INTEGER"),
+    ("review_round", "INTEGER NOT NULL DEFAULT 0"),
+)
+
+
+def _m8_pair_review_columns(conn: sqlite3.Connection, _schema_path: Path = DEFAULT_SCHEMA_PATH) -> None:
+    """Add the builder / reviewer columns used by the two-agent ``pair`` tier."""
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+    for name, decl in PAIR_COLUMNS:
+        if name not in cols:
+            conn.execute(f"ALTER TABLE tasks ADD COLUMN {name} {decl}")
+
+
 MIGRATIONS: List[Tuple[int, str, Callable[..., None]]] = [
     (1, "baseline_schema", _m1_baseline),
     (2, "workers_agent_type_column", _m2_workers_agent_type),
@@ -222,6 +244,7 @@ MIGRATIONS: List[Tuple[int, str, Callable[..., None]]] = [
     (5, "tasks_timing_columns", _m5_tasks_timing_columns),
     (6, "lanes_harnesses_and_worker_meta", _m6_lanes_harnesses_and_worker_meta),
     (7, "task_assignment_columns", _m7_task_assignment_columns),
+    (8, "pair_review_columns", _m8_pair_review_columns),
 ]
 
 

@@ -18,14 +18,14 @@ CREATE TABLE IF NOT EXISTS tasks (
     assigned_worker  TEXT,                            -- optional specific worker id: only this worker may claim
     harness          TEXT,                            -- worker harness that claimed it
     worker_id        TEXT,                            -- worker instance that claimed it
-    tier             TEXT NOT NULL DEFAULT 'notify',  -- gate | notify | silent
+    tier             TEXT NOT NULL DEFAULT 'notify',  -- gate | pair | notify | silent
     priority         INTEGER NOT NULL DEFAULT 1,      -- 0 (low) .. 5 (critical)
     repo             TEXT,                            -- optional target repo hint
     branch_name      TEXT,
     acceptance       TEXT,                            -- optional acceptance criteria
     block_kind       TEXT,                            -- dependency | needs_input | capability | transient
     block_reason     TEXT,
-    approved_by      TEXT,                            -- human/admin approval for gate-tier tasks
+    approved_by      TEXT,                            -- human approval (gate) or builder+reviewer agreement (pair)
     approved_at      INTEGER,
     created_by       TEXT NOT NULL DEFAULT 'human',
     created_at       INTEGER NOT NULL,
@@ -35,7 +35,18 @@ CREATE TABLE IF NOT EXISTS tasks (
     completed_at     INTEGER,
     archived_at      INTEGER,
     heartbeat_at     INTEGER,
-    lease_expires_at INTEGER
+    lease_expires_at INTEGER,
+    -- pair tier: a builder agent hands off, a different reviewer agent must agree
+    reviewer_type    TEXT,                            -- '' any other agent | harness id | 'other-type'
+    claim_principal  TEXT,                            -- token prefix that claimed the build
+    builder_worker   TEXT,
+    builder_harness  TEXT,
+    builder_principal TEXT,                           -- token prefix that handed off
+    reviewer_worker  TEXT,
+    reviewer_harness TEXT,
+    reviewer_principal TEXT,
+    review_lease_expires_at INTEGER,
+    review_round     INTEGER NOT NULL DEFAULT 0       -- count of 'changes requested' verdicts
 );
 
 CREATE TABLE IF NOT EXISTS comments (

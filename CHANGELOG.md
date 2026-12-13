@@ -14,6 +14,12 @@ All notable changes to `agent-board` are documented in this file.
 - `SECURITY.md` gains a threat model: an agent running as the same OS user can still edit the database file, so run the board as its own user for a hard boundary.
 
 ### Added
+- **`pair` tier: a builder and a different reviewer agent must agree** (migration `v8`). The builder hands off and cannot complete the card. Another agent reviews it and approves (the card is done, and `approved_by` names both agents), asks for changes (the card goes back to `ready`, pinned to the builder when online), or releases the review. After `AGENT_BOARD_PAIR_MAX_ROUNDS` (default 3) rounds of changes, the card is blocked for a person.
+  - A reviewer must differ from the builder by worker id and by token (the token that claimed the build and the one that handed off). An optional `reviewer_type` requires a given agent type, or `other-type` for any type except the builder's.
+  - Reviews are claimable work: `next --reviews` / REST `reviews: true` / MCP `include_reviews` may return a card with `claim_kind: "review"` and a renewable review lease. A review comes before a ready card of equal or lower priority in the same lane.
+  - CLI `add --tier pair --reviewer-type`, `review TASK --approve|--changes|--release --notes`; REST `POST /api/tasks/<id>/review`; MCP `board_review`.
+  - `agent-worker.sh` reviews by default (`PAIR_REVIEWS=0` to opt out), uses a reviewer prompt for review claims, and gives back a review its agent left without a verdict.
+  - Web UI: `pair` tier and reviewer picker on new cards, "needs reviewer" / "reviewing" chips, and builder, reviewer and round in the card detail.
 - **Cards for an agent type or one worker** (migration `v7`: `tasks.assigned_harness`, `tasks.assigned_worker`). Any available worker of the type may claim a type card; only the named worker may claim a pinned card. Matching is case-insensitive and sits on top of the lane filter. At equal priority, pinned cards beat type cards and type cards beat open cards.
   - CLI: `add --agent-type/--worker`, `assign TASK --agent-type/--worker/--anyone`. REST: `assigned_harness`/`assigned_worker` on `POST /api/tasks`, `POST /api/tasks/<id>/assign`. MCP: `board_create` takes `agent_type`/`assigned_worker`; new `board_assign`.
   - Creating or reassigning a card returns `warnings` when no worker of the type is online, the worker is offline or unregistered, or no online worker covers the lane. Unknown types are `400`; a worker of a different type is `409`.
