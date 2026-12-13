@@ -7,7 +7,7 @@ Use it to show a prospective client what their mornings would look like. Every s
 ## Before You Start (Once, About 2 Minutes)
 
 1. Run a board the client can reach from a phone. A desk install (`sudo bash install.sh --profile desk`) behind HTTPS is the real thing. For a demo on your own laptop, `python3 -m board.server --host <your-tailscale-ip> --db /tmp/demo.db` is enough: only devices on your Tailscale network can reach it.
-2. Sign in on the phone with a **human approver** token (the desk installer prints one; or run `agent-board token issue --human --admin --roles '*' --label demo-owner` on a terminal). Tick **Remember on this browser**.
+2. Open your **approver link** on the phone: the desk installer prints one, or create one with `agent-board token invite --label demo-phone` (or **Workers → + Invite Approver** from a browser already signed in as an approver). Tap **Create My Token**, then **Sign In With It**.
 3. The board is empty, so it offers **Load Business Demo**. Tap it.
 
 Load it shortly before you show it. The demo moves the clock back three days so waits look real, but the agents are not really running: after about 2 hours the quote "in progress" times out and shows up as stalled. To start again, point the server at a fresh database file.

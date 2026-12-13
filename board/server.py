@@ -52,12 +52,16 @@ from board.store import BoardError, BoardStore, default_archive_days, default_db
 from board.tokens import (
     authorized_for_role,
     authorized_to_read,
+    create_invite,
     default_tokens_path,
     is_advisor,
     is_human,
     issue_token,
+    list_invites,
     list_tokens,
     reads_all_lanes,
+    redeem_invite,
+    revoke_invite,
     revoke_token,
     update_token,
 )
@@ -233,7 +237,8 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 {
                     "error": (
                         f"{action} requires a human approver token. Admin tokens, MCP and OAuth connections "
-                        "cannot approve. Mint one from a terminal with: agent-board token issue --human"
+                        "cannot approve. Ask an approver for an invite link, or run on the server: "
+                        "agent-board token invite"
                     ),
                     "needs_human": True,
                 },
@@ -379,6 +384,13 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {"tokens": list_tokens(self.server.tokens_path)})
                 return
 
+            if path == "/api/invites":
+                ident = self._require_auth(allow_local_ui=True)
+                if not ident or not self._require_admin(ident):
+                    return
+                self._send_json(HTTPStatus.OK, {"invites": list_invites(self.server.tokens_path)})
+                return
+
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})
         except BoardError as exc:
             self._send_json(exc.status_code, {"error": str(exc)})
@@ -424,6 +436,18 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     self._send_bytes(HTTPStatus.ACCEPTED, "application/json; charset=utf-8", b"")
                 else:
                     self._send_json(HTTPStatus.OK, resp)
+                return
+
+            # An approver link: the one-time code in the body is the credential, so this
+            # runs before sign-in. It only ever mints the token the invite describes.
+            if path == "/api/invites/redeem":
+                body = self._read_json()
+                try:
+                    res = redeem_invite(str(body.get("code") or ""), label=str(body.get("label") or ""),
+                                        path=self.server.tokens_path)
+                except ValueError as exc:
+                    raise BoardError(str(exc), 400) from exc
+                self._send_json(HTTPStatus.CREATED, res)
                 return
 
             # REST API endpoints
@@ -864,6 +888,36 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     raise BoardError(str(exc), 400) from exc
                 self._send_json(HTTPStatus.CREATED, res)
+                return
+
+            if path == "/api/invites":
+                # Same people who may mint a human token directly: a human approver with admin.
+                if not self._require_admin(ident) or not self._require_human(ident, "Creating an approver link"):
+                    return
+                is_inv_admin = _parse_bool(body["admin"], "admin") if "admin" in body else True
+                try:
+                    hours = float(body.get("hours", 24))
+                except (TypeError, ValueError) as exc:
+                    raise BoardError("'hours' must be a number.", 400) from exc
+                res = create_invite(
+                    roles=body.get("roles") or "*",
+                    label=str(body.get("label") or ""),
+                    admin=is_inv_admin,
+                    ttl_sec=int(hours * 3600),
+                    created_by=str(ident.get("label") or ident.get("prefix") or ""),
+                    path=self.server.tokens_path,
+                )
+                res["url"] = f"{self._base_url()}/#invite={res['code']}"
+                self._send_json(HTTPStatus.CREATED, res)
+                return
+
+            inv_parts = path.strip("/").split("/")
+            if len(inv_parts) == 4 and inv_parts[:2] == ["api", "invites"] and inv_parts[3] == "revoke":
+                if not self._require_admin(ident) or not self._require_human(ident, "Cancelling an approver link"):
+                    return
+                if not revoke_invite(inv_parts[2], path=self.server.tokens_path):
+                    raise BoardError(f"No pending approver link '{inv_parts[2]}'.", 404)
+                self._send_json(HTTPStatus.OK, {"revoked": True, "id": inv_parts[2]})
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})

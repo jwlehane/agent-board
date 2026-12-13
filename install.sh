@@ -68,24 +68,26 @@ if [[ ! -f "$TOKENS_FILE" ]]; then
   echo "✓ Minted initial admin token (saved 0600 to $ADMIN_TOKEN_FILE)"
   echo "  This admin token manages the board but cannot approve gate cards."
 
-  # Approvals need a human approver token. It is printed once and never saved,
-  # so an agent that can read the config dir still cannot approve its own work.
+  # Approvals need a human approver token. The installer prints a one-time link
+  # instead of the token: opening it creates the token in your browser. Only the
+  # link's hash is stored, so an agent that can read the config dir still cannot
+  # approve its own work, and a link left in scrollback stops working once used.
   if [[ -t 0 && -t 1 ]]; then
-    read -r -p "Mint your own human approver token now? [y/N] " MINT_HUMAN || MINT_HUMAN=""
+    read -r -p "Create your approver link now? [y/N] " MINT_HUMAN || MINT_HUMAN=""
     if [[ "$MINT_HUMAN" =~ ^[Yy] ]]; then
-      if HUMAN_TOK="$(PYTHONPATH="$REPO_DIR" "$PYTHON_BIN" -m board.tokens issue --roles '*' --harness web-ui --label owner --admin --human --path "$TOKENS_FILE")"; then
+      if INVITE_CODE="$(PYTHONPATH="$REPO_DIR" "$PYTHON_BIN" -m board.tokens invite --label owner --path "$TOKENS_FILE")"; then
         echo ""
-        echo "  Your human approver token (shown once, not saved; put it in your password manager):"
-        echo "    $HUMAN_TOK"
+        echo "  Open this link in your browser once the board is running (works once, expires in 24 hours):"
+        echo "    http://${HOST}:${PORT}/#invite=${INVITE_CODE}"
         echo ""
       else
-        echo "  Skipped. Mint one later with: agent-board token issue --human --admin --roles '*' --label owner"
+        echo "  Skipped. Create one later with: agent-board token invite"
       fi
     else
-      echo "  To approve gate cards later, run in a terminal: agent-board token issue --human --admin --roles '*' --label owner"
+      echo "  To approve gate cards later, run in a terminal: agent-board token invite"
     fi
   else
-    echo "  To approve gate cards, run in a terminal: agent-board token issue --human --admin --roles '*' --label owner"
+    echo "  To approve gate cards, run in a terminal: agent-board token invite"
   fi
 fi
 

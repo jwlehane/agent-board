@@ -118,7 +118,7 @@ What it sets up, beyond a plain install:
 - **Its own system user** (`agent-board`). The database and tokens live in `/var/lib/agent-board` (`0750`, database `0600`), so an agent running as someone's login cannot open them. This closes the "same OS user" limit in [SECURITY.md](SECURITY.md).
 - **No loopback admin.** Every request needs a token, even from the server itself.
 - **Hardened systemd units** (read-only system, private `/tmp`, no new privileges), plus a **nightly backup** at 02:30 and a **weekly restore drill** on Sunday at 03:30. A failed or overdue backup or drill shows up at the top of **Today**.
-- **The owner's human approver token** is minted on your terminal, shown once and never saved. No admin token is written to disk.
+- **The owner's approver link.** The installer prints a one-time link instead of a token. Open it on your phone and it creates your human approver token there, ready for your password manager. No admin token is written to disk.
 - **A wrapper** at `/usr/local/bin/agent-board` that runs the CLI as the service user, so `sudo agent-board today` works.
 
 It finishes by taking the first backup and running the first drill, and exits with an error if either fails. Re-running it upgrades the code in place and keeps the data. Put the board behind HTTPS (Cloudflare Tunnel, Tailscale Funnel or a reverse proxy) before you share `--public-url`.
@@ -288,9 +288,11 @@ Cards in a lane nobody has defined still work; the board warns you. Set `AGENT_B
 
 - **Least-privilege lanes:** A worker token only sees and edits tasks in its assigned lanes. Only an `admin` token can view all lanes, pause workers, define lanes and agent types, run sweeps, or manage tokens.
 
-- **Only a human approves (`v0.4.0`):** Approving a `gate` or `review` card needs a token minted with `--human`. Admin rights alone are not enough, so an agent holding an admin token still cannot approve, claim or complete an unapproved `gate` card, or archive and restore one to `done`. Connections through MCP or OAuth are never treated as human, even when authorized with a human token. `pair` cards are the one place agents sign off, and only on each other's work: the builder's worker id and token can never approve it. Only a human can mint a human token or turn the flag on, and minting one locally needs an interactive terminal. The installer offers to mint yours, shows it once, and does not save it.
+- **Only a human approves (`v0.4.0`):** Approving a `gate` or `review` card needs a token minted with `--human`. Admin rights alone are not enough, so an agent holding an admin token still cannot approve, claim or complete an unapproved `gate` card, or archive and restore one to `done`. Connections through MCP or OAuth are never treated as human, even when authorized with a human token. `pair` cards are the one place agents sign off, and only on each other's work: the builder's worker id and token can never approve it. Only a human can mint a human token or turn the flag on. A person gets one by opening an **approver link** (below); creating a link needs a human approver signed in, or a person at the server's terminal.
 
 - **Proxy-safe local admin:** Starting the server with `--local-admin` only auto-signs in direct connections from `127.0.0.1` / `::1` when no proxy headers (`X-Forwarded-For` or `CF-Connecting-IP`) are present and no token was sent. Public requests and `/mcp` always require a token. Local admin is not human: agents on the same machine reach the same loopback port, so it cannot approve unless you also pass `--local-human` (only do that on a machine no agent runs on).
+
+- **Approver links instead of pasted tokens (`v0.5.0`):** An approver signed in to the Web UI clicks **Workers → + Invite Approver** and sends the link to their other phone or a co-owner. Opening it creates that person's human approver token in their own browser and signs them in, so the browser's password manager can save it. A link works once, expires (1 hour to 7 days, default 24 hours), can be cancelled, and is stored only as a hash, so a link left in an old message stops working once it is used. Admin tokens, agents, MCP and advisors cannot create one. For the very first approver, the installer prints a link, or run `agent-board token invite` in a terminal on the server.
 
 - **Advisors read, and only read (`v0.5.0`):** An advisor token sees every lane and can comment, nothing more. It can never be admin, human or lane-scoped, even if `tokens.json` is edited by hand.
 
@@ -332,6 +334,8 @@ Pass `--url` and `--token` (or set `AGENT_BOARD_URL` and `AGENT_BOARD_TOKEN`) to
 | `agent-board drill [--dest DIR]` | Restore the newest backup to a scratch folder and check it against the live board |
 | `agent-board migrate [--dry-run]` | Preview or apply database upgrades with automatic backup |
 | `agent-board update [--force]` | Back up SQLite, pull `origin/main`, migrate, restart services, run `doctor` |
+| `agent-board token invite [--label NAME] [--hours 24] [--roles R] [--no-admin]` | Create a one-time approver link: opening it gives a person their human approver token in their browser. Needs a human approver token, or an interactive terminal on the server |
+| `agent-board token invites [--revoke ID]` | List approver links (pending, used, expired, cancelled), or cancel one |
 | `agent-board token {issue,list,update,revoke}` | Create (`--roles`, `--harness`, `--label`, `--admin`, `--human`, `--advisor`), list, edit (`--human/--no-human` needs a human), or revoke tokens |
 | `agent-board lane {list,add,update,remove}` | Define lanes (`--display-name`, `--description`, `--aliases`, `--color`, `--default-tier`) |
 | `agent-board agent-type {list,add,update,remove}` | Define agent types (`--name`, `--kind cli\|gui\|cloud`, `--adapter`, `--cmd`, `--description`) |

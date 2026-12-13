@@ -40,12 +40,16 @@ from board.importer import parse_sprint_plan
 from board.migrations import run_migrations
 from board.store import SCHEMA_PATH, BoardError, BoardStore, default_archive_days, default_db_path
 from board.tokens import (
+    DEFAULT_INVITE_TTL_SEC,
     confirm_human_issuance,
+    create_invite,
     default_tokens_path,
     is_human,
     issue_token,
+    list_invites,
     list_tokens,
     resolve_token,
+    revoke_invite,
     revoke_token,
     update_token,
 )
@@ -248,7 +252,7 @@ def _local_human_approver(token: str) -> Dict[str, Any]:
     if not is_human(ident):
         raise BoardError(
             "Approving needs a human approver token. Pass it with --token (or type it when prompted). "
-            "Mint one from a terminal with: agent-board token issue --human",
+            "Get one by opening an approver link: run 'agent-board token invite' in a terminal on the server.",
             403,
         )
     return ident  # type: ignore[return-value]
@@ -308,6 +312,48 @@ def _print_out(data: Any, as_json: bool) -> None:
                 print(json.dumps(item))
     else:
         print(json.dumps(data, indent=2))
+
+
+def _local_board_url() -> str:
+    public = (os.environ.get("AGENT_BOARD_PUBLIC_URL") or "").strip().rstrip("/")
+    if public:
+        return public
+    host = (os.environ.get("AGENT_BOARD_HOST") or "127.0.0.1").strip()
+    if host in ("0.0.0.0", "::", ""):
+        host = "127.0.0.1"
+    return f"http://{host}:{os.environ.get('AGENT_BOARD_PORT') or 8731}"
+
+
+def _print_invite(res: Dict[str, Any], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(res, indent=2))
+        return
+    rec = res.get("record") or {}
+    hours = max(1, round((int(rec.get("expires_at") or 0) - int(rec.get("created_at") or 0)) / 3600))
+    scope = "all lanes" if "*" in (rec.get("roles") or []) else ", ".join(rec.get("roles") or [])
+    print(f"Approver link for '{rec.get('label') or 'approver'}' ({scope}; works once; expires in {hours}h):")
+    print(f"  {res['url']}")
+    print("Open it on the phone or browser this person will approve from. It creates their human approver")
+    print("token right there, and the browser offers to save it in a password manager.")
+    print(f"If that is not the board's address, open the board and add #invite={res['code']} to the end of it.")
+
+
+def _print_invites(invites: List[Dict[str, Any]], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(invites, indent=2))
+        return
+    if not invites:
+        print("No approver links.")
+        return
+    now = int(time.time())
+    for inv in invites:
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(int(inv.get("created_at") or 0)))
+        extra = ""
+        if inv["state"] == "pending":
+            extra = f" expires in {max(0, int(inv['expires_at']) - now) // 3600}h"
+        elif inv["state"] == "used":
+            extra = f" -> {inv.get('used_by')}"
+        print(f"{inv['id']}  {inv['state']:<8} {inv.get('label') or '-':<16} by {inv.get('created_by') or '-'} {when}{extra}")
 
 
 def _print_issued_token(
@@ -578,6 +624,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         action="store_true",
         help="Read-only advisor token: reads every lane and can comment, nothing else.",
     )
+    t_inv = tok_sub.add_parser(
+        "invite", help="Create a one-time link that gives a person a human approver token in their browser"
+    )
+    t_inv.add_argument("--label", default="owner", help="Name for the new token (default: owner)")
+    t_inv.add_argument("--roles", default="*", help="Lanes the approver covers (default: all)")
+    t_inv.add_argument("--no-admin", dest="admin", action="store_false",
+                       help="Approver without board-management rights")
+    t_inv.add_argument("--hours", type=float, default=DEFAULT_INVITE_TTL_SEC / 3600,
+                       help="Hours until the link expires (default 24, max 168)")
+    t_invs = tok_sub.add_parser("invites", help="List approver links, or cancel one with --revoke ID")
+    t_invs.add_argument("--revoke", default=None, metavar="ID", help="Cancel a pending link")
     tok_sub.add_parser("list")
     t_upd = tok_sub.add_parser("update")
     t_upd.add_argument("prefix")
@@ -958,6 +1015,18 @@ def main(argv: Optional[List[str]] = None) -> int:
                         print(json.dumps(res, indent=2))
                     else:
                         _print_issued_token(res["token"], args.url, args.roles, args.harness, args.label, args.advisor)
+                elif args.tok_cmd == "invite":
+                    res = client._req(
+                        "POST", "/api/invites",
+                        {"label": args.label, "roles": args.roles, "admin": args.admin, "hours": args.hours},
+                    )
+                    _print_invite(res, args.as_json)
+                elif args.tok_cmd == "invites":
+                    if args.revoke:
+                        _print_out(client._req("POST", f"/api/invites/{quote(args.revoke, safe='')}/revoke", {}),
+                                   args.as_json)
+                    else:
+                        _print_invites(client._req("GET", "/api/invites").get("invites", []), args.as_json)
                 elif args.tok_cmd == "list":
                     res = client._req("GET", "/api/tokens")
                     _print_out(res.get("tokens", []), args.as_json)
@@ -1157,6 +1226,21 @@ def main(argv: Optional[List[str]] = None) -> int:
                         print(json.dumps(res, indent=2))
                     else:
                         _print_issued_token(res["token"], args.url, args.roles, args.harness, args.label, args.advisor)
+                elif args.tok_cmd == "invite":
+                    # Same rule as minting a human token locally: a person at a terminal.
+                    if not confirm_human_issuance():
+                        raise BoardError("Approver link not created.", 403)
+                    res = create_invite(args.roles, label=args.label, admin=args.admin,
+                                        ttl_sec=int(args.hours * 3600), created_by="terminal")
+                    res["url"] = f"{_local_board_url()}/#invite={res['code']}"
+                    _print_invite(res, args.as_json)
+                elif args.tok_cmd == "invites":
+                    if args.revoke:
+                        if not revoke_invite(args.revoke):
+                            raise BoardError(f"No pending approver link '{args.revoke}'.", 404)
+                        _print_out({"revoked": True, "id": args.revoke}, args.as_json)
+                    else:
+                        _print_invites(list_invites(), args.as_json)
                 elif args.tok_cmd == "list":
                     _print_out(list_tokens(), args.as_json)
                 elif args.tok_cmd == "update":

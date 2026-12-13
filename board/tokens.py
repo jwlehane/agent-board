@@ -15,6 +15,13 @@ Two independent capabilities ride on a token:
   route around a gate. Identities reached through MCP or OAuth are never human,
   whatever token they came from (see ``board/mcp.py``).
 
+A human token can also be claimed through a one-time **invite link** (``abi_*``
+codes, see ``create_invite``). A human approver signed in to the web page, or a
+person at the server's terminal, creates the link; whoever opens it gets a new
+human token in their own browser. The link works once, expires, and is stored
+only as a hash. It is how a person gets an approver token without a command
+line, and how an owner adds a second phone or a co-owner.
+
 A third kind of token stands apart from both:
 
 - ``advisor``: an outside advisor's read-only view of every lane. It can read
@@ -47,6 +54,12 @@ from typing import Any, Dict, List, Optional
 _REGISTRY_LOCK = threading.Lock()
 _LAST_USED_CACHE: Dict[tuple[str, str], int] = {}
 _LAST_USED_FLUSH_SEC = 30
+
+INVITE_PREFIX = "abi_"
+DEFAULT_INVITE_TTL_SEC = 24 * 3600
+MIN_INVITE_TTL_SEC = 10 * 60
+MAX_INVITE_TTL_SEC = 7 * 24 * 3600
+_INVITE_KEEP_SEC = 30 * 24 * 3600  # finished invites stay listed this long
 
 
 def default_tokens_path() -> Path:
@@ -123,10 +136,20 @@ def issue_token(
     elif not role_list:
         role_list = ["admin"] if admin else ["general"]
 
+    raw_token, rec = _new_token_record(role_list, harness, label, admin, human, advisor)
+    with _REGISTRY_LOCK:
+        reg = load_registry(path)
+        reg["tokens"].append(rec)
+        save_registry(reg, path)
+    return {"token": raw_token, "record": {k: v for k, v in rec.items() if k != "sha256"}}
+
+
+def _new_token_record(
+    role_list: List[str], harness: str, label: str, admin: bool, human: bool, advisor: bool
+) -> tuple[str, Dict[str, Any]]:
     raw_token = "abt_" + secrets.token_hex(24)
-    prefix = raw_token[:12]
     rec = {
-        "prefix": prefix,
+        "prefix": raw_token[:12],
         "sha256": _hash_token(raw_token),
         "roles": role_list,
         "harness": harness or "generic",
@@ -137,11 +160,133 @@ def issue_token(
         "created_at": int(time.time()),
         "last_used_at": None,
     }
+    return raw_token, rec
+
+
+def _invite_state(inv: Dict[str, Any], now: int) -> str:
+    if inv.get("used_at"):
+        return "used"
+    if inv.get("revoked_at"):
+        return "revoked"
+    if now >= int(inv.get("expires_at") or 0):
+        return "expired"
+    return "pending"
+
+
+def _public_invite(inv: Dict[str, Any], now: int) -> Dict[str, Any]:
+    item = {k: v for k, v in inv.items() if k != "sha256"}
+    item["state"] = _invite_state(inv, now)
+    return item
+
+
+def create_invite(
+    roles: List[str] | str = "*",
+    label: str = "",
+    admin: bool = True,
+    ttl_sec: int = DEFAULT_INVITE_TTL_SEC,
+    created_by: str = "",
+    path: Path | str | None = None,
+    now: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Create a one-time link code that mints a human approver token when opened.
+
+    Callers decide who may create one: the server allows only a human approver
+    with admin rights (the same people who may mint a human token directly), and
+    the local CLI asks for an interactive terminal first. The raw ``abi_`` code is
+    returned once; only its SHA-256 is stored.
+    """
+    now = int(now if now is not None else time.time())
+    if isinstance(roles, str):
+        role_list = [r.strip() for r in roles.split(",") if r.strip()]
+    else:
+        role_list = [str(r).strip() for r in roles if str(r).strip()]
+    role_list = role_list or ["*"]
+    ttl = max(MIN_INVITE_TTL_SEC, min(MAX_INVITE_TTL_SEC, int(ttl_sec)))
+    code = INVITE_PREFIX + secrets.token_urlsafe(24)
+    inv = {
+        "id": "inv_" + secrets.token_hex(4),
+        "sha256": _hash_token(code),
+        "label": (label or "").strip()[:80],
+        "roles": role_list,
+        "admin": bool(admin),
+        "created_by": (created_by or "").strip()[:80],
+        "created_at": now,
+        "expires_at": now + ttl,
+        "used_at": None,
+        "used_by": None,
+        "revoked_at": None,
+    }
     with _REGISTRY_LOCK:
         reg = load_registry(path)
-        reg["tokens"].append(rec)
+        kept = [
+            i for i in reg.get("invites") or []
+            if _invite_state(i, now) == "pending"
+            or now - int(i.get("used_at") or i.get("revoked_at") or i.get("expires_at") or 0) < _INVITE_KEEP_SEC
+        ]
+        kept.append(inv)
+        reg["invites"] = kept
         save_registry(reg, path)
-    return {"token": raw_token, "record": {k: v for k, v in rec.items() if k != "sha256"}}
+    return {"code": code, "record": _public_invite(inv, now)}
+
+
+def list_invites(path: Path | str | None = None, now: Optional[int] = None) -> List[Dict[str, Any]]:
+    """Every invite still on record, newest first, without its hash."""
+    now = int(now if now is not None else time.time())
+    reg = load_registry(path)
+    out = [_public_invite(i, now) for i in reg.get("invites") or []]
+    out.sort(key=lambda i: int(i.get("created_at") or 0), reverse=True)
+    return out
+
+
+def revoke_invite(invite_id: str, path: Path | str | None = None, now: Optional[int] = None) -> bool:
+    """Cancel a pending invite. Returns False if there is no pending invite with that id."""
+    now = int(now if now is not None else time.time())
+    with _REGISTRY_LOCK:
+        reg = load_registry(path)
+        for inv in reg.get("invites") or []:
+            if inv.get("id") == invite_id and _invite_state(inv, now) == "pending":
+                inv["revoked_at"] = now
+                save_registry(reg, path)
+                return True
+    return False
+
+
+def redeem_invite(
+    code: str,
+    label: str = "",
+    path: Path | str | None = None,
+    now: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Spend an invite code: mint its human token and mark the invite used, in one write.
+
+    Raises ``ValueError`` with a plain reason when the code is unknown, used,
+    revoked or expired. A code works once, even if two requests race.
+    """
+    now = int(now if now is not None else time.time())
+    code = (code or "").strip()
+    if not code.startswith(INVITE_PREFIX):
+        raise ValueError("That is not an approver link code.")
+    digest = _hash_token(code)
+    with _REGISTRY_LOCK:
+        reg = load_registry(path)
+        match = None
+        for inv in reg.get("invites") or []:
+            if hmac.compare_digest(str(inv.get("sha256") or ""), digest):
+                match = inv
+        if match is None:
+            raise ValueError("This approver link is not valid. Ask for a new one.")
+        state = _invite_state(match, now)
+        if state != "pending":
+            raise ValueError(f"This approver link was already {state}. Ask for a new one.")
+        name = (label or "").strip()[:80] or match.get("label") or "approver"
+        raw_token, rec = _new_token_record(list(match.get("roles") or ["*"]), "web-ui", name,
+                                           bool(match.get("admin")), True, False)
+        rec["created_via"] = match["id"]
+        reg["tokens"].append(rec)
+        match["used_at"] = now
+        match["used_by"] = rec["prefix"]
+        save_registry(reg, path)
+    return {"token": raw_token, "record": {k: v for k, v in rec.items() if k != "sha256"}, "invite": _public_invite(match, now)}
 
 
 def touch_token_usage(
@@ -444,6 +589,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     ai.add_argument("--path", default=None, help="Path to tokens.json")
 
+    av = sub.add_parser("invite", help="Create a one-time link that gives a person a human approver token (interactive terminal)")
+    av.add_argument("--label", default="owner", help="Suggested name for the token (default: owner)")
+    av.add_argument("--roles", default="*", help="Lanes the token may approve in (default: all)")
+    av.add_argument("--no-admin", dest="admin", action="store_false", help="Approver without board-management rights")
+    av.add_argument("--hours", type=float, default=24, help="Hours until the link expires (default 24, max 168)")
+    av.add_argument("--path", default=None, help="Path to tokens.json")
+
     al = sub.add_parser("list", help="List issued tokens (prefixes only, no secrets)")
     al.add_argument("--path", default=None)
 
@@ -463,6 +615,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
         print(res["token"])
+        return 0
+    if args.cmd == "invite":
+        if not confirm_human_issuance():
+            return 1
+        res = create_invite(args.roles, label=args.label, admin=args.admin, ttl_sec=int(args.hours * 3600),
+                            created_by="terminal", path=args.path)
+        print(res["code"])
         return 0
     if args.cmd == "list":
         for rec in list_tokens(args.path):

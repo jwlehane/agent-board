@@ -8,7 +8,7 @@
 
 | Token Class | Mint Flag(s) | Typical Scope | Storage & Hygiene |
 | :--- | :--- | :--- | :--- |
-| **Human Approver (`owner`)** | `--human --admin --roles '*' --label <person>` (interactive terminal, or the Web UI when you are already signed in as a human) | Everything an admin can do, plus approving `gate` and `review` cards | A person's password manager only. Never in `worker.json`, an MCP config, or `.env`. The installer offers to mint one and does not save it |
+| **Human Approver (`owner`)** | Open an approver link: **Workers → + Invite Approver** in the Web UI (when signed in as an approver), or `agent-board token invite` on the server's terminal for the first one. (`token issue --human --admin --roles '*'` still works on a terminal.) | Everything an admin can do, plus approving `gate` and `review` cards | A person's password manager only. Never in `worker.json`, an MCP config, or `.env`. The installer offers to mint one and does not save it |
 | **Web Admin (`web-admin`)** | `--admin --harness web-ui --label web-admin` | Full board, sweeps, worker, lane and agent-type controls, token management across desktop & mobile browsers. Cannot approve; the UI asks for a human approver token when you click **Approve** | Stored once in your password manager under `board.yourdomain.com` + browser `localStorage` (**Remember on this browser**) |
 | **CLI / Automation Admin** | `--admin --harness cli --label <host>-cli` | Host automation scripts, standup digests, scheduled sweeps, CLI administration | Stored locally on the host with `chmod 600` (`~/.config/agent-board/cli.token`) |
 | **Advisor (`v0.5.0`)** | `--advisor --label <name>` (or **Workers → + Advisor Token** in the Web UI) | Reads every lane (cards, Today, standup, workers, lanes, agent types) and comments on cards. Nothing else: every other write is `403`. Never admin, human or lane-scoped | Give it to a consultant, bookkeeper or AI assistant you want advice from. Safe in an MCP config: the worst it can do is comment |
@@ -26,7 +26,9 @@
 
 ## 2. Getting a Token onto Another Device (Phone, Tablet, or Second Host)
 
-Avoid pasting secrets into unencrypted chat logs or shared clipboards. Choose one of these four methods:
+**For a person's approver token, send an approver link (`v0.5.0`).** Signed in as an approver, open **Workers → + Invite Approver**, name the person or device, pick how long the link lasts, and tap **Create Link** (on a phone, **Share…** opens the share sheet). They open it, tap **Create My Token**, then **Sign In With It**: the token is created in their own browser and their password manager offers to save it. The link works once, so a copy left in a chat is useless after it is used. Cancel unused links under **Approver links**. From a terminal: `agent-board token invite --label jordan-phone`.
+
+For agent and worker tokens, avoid pasting secrets into unencrypted chat logs or shared clipboards. Choose one of these four methods:
 
 ### A. Password Manager Sync (Recommended for Web UI)
 The Web UI sign-in bar is a standard `<form>` with `autocomplete="current-password"`:

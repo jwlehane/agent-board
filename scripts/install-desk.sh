@@ -7,8 +7,8 @@
 #   - Loopback admin is off: every request needs a token, even from this machine.
 #   - systemd system units with filesystem hardening, plus a nightly backup and a
 #     weekly restore drill. Both record their result, and Today shows a failure.
-#   - The owner's human approver token is minted on this terminal, shown once and
-#     never saved. No admin token is written to disk.
+#   - The owner gets a one-time approver link on this terminal. Opening it creates
+#     their human approver token in their browser. No admin token is written to disk.
 #
 # Usage (as root, from a checkout of agent-board):
 #   sudo bash install.sh --profile desk [--public-url https://board.example.com]
@@ -269,22 +269,29 @@ as_service() {
 chmod 0600 "$DATA_DIR"/board.db* 2>/dev/null || true
 echo "✓ Database ready at $DATA_DIR/board.db"
 
-# 8. The owner's human approver token: minted here, shown once, never saved.
+# 8. The owner's approver link: a one-time link, made here on the terminal, that
+#    creates the owner's human approver token in their own browser. Only its hash
+#    is stored, it works once, and it expires in 24 hours.
 if [[ "$HUMAN_TOKEN" -eq 1 && ! -s "$DATA_DIR/tokens.json" ]]; then
+  BOARD_URL="${PUBLIC_URL:-http://${HOST}:${PORT}}"
   if [[ -t 0 && -t 1 ]]; then
     echo ""
-    echo "Next: your human approver token. Only a person can approve gate cards, and this token is how."
-    echo "Keep it in your password manager. Never paste it into an assistant or an agent's config."
-    if TOK="$(cd "$APP_DIR" && as_service "$PYTHON_BIN" -m board.tokens issue --human --admin --roles '*' --harness web-ui --label owner --path "$DATA_DIR/tokens.json")"; then
+    echo "Next: your approver link. Only a person can approve gate cards; this link gives you the token that does."
+    echo "Open it on your own phone or browser. Never paste it into an assistant or an agent's config."
+    if CODE="$(cd "$APP_DIR" && as_service "$PYTHON_BIN" -m board.tokens invite --label owner --path "$DATA_DIR/tokens.json")"; then
       echo ""
-      echo "  Your human approver token (shown once, not saved):"
-      echo "    $TOK"
+      echo "  Your approver link (works once, expires in 24 hours):"
+      echo "    ${BOARD_URL}/#invite=${CODE}"
+      if [[ -z "$PUBLIC_URL" ]]; then
+        echo "  That address only works from this machine. If you reach the board another way, open it"
+        echo "  there and add #invite=${CODE} to the end of the address."
+      fi
       echo ""
     else
-      echo "  Skipped. Later, run in a terminal: sudo agent-board token issue --human --admin --roles '*' --label owner"
+      echo "  Skipped. Later, run in a terminal: sudo agent-board token invite"
     fi
   else
-    echo "  No terminal: run later: sudo agent-board token issue --human --admin --roles '*' --label owner"
+    echo "  No terminal: run later: sudo agent-board token invite"
   fi
 fi
 
