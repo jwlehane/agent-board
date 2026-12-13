@@ -24,4 +24,12 @@ if [[ "${AGY_SKIP_PERMISSIONS:-0}" == "1" ]]; then
   EXTRA_FLAGS+=(--dangerously-skip-permissions)
 fi
 
-"$AGY_BIN" "${EXTRA_FLAGS[@]}" -p "$PROMPT" 2>&1 | tee -a "$RUN_LOG"
+{
+  echo "[$(date -Iseconds)] agy-adapter start card=${CARD_ID:-unknown} bin=${AGY_BIN} flags=${EXTRA_FLAGS[*]:-none}"
+  set +e
+  "$AGY_BIN" "${EXTRA_FLAGS[@]}" -p "$PROMPT" 2>&1
+  rc=$?
+  set -e
+  echo "[$(date -Iseconds)] agy-adapter exit=${rc}"
+  exit "$rc"
+} 2>&1 | tee -a "$RUN_LOG"
