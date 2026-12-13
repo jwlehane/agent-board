@@ -46,6 +46,7 @@ from board.mcp import (
     render_consent_html,
     resolve_mcp_identity,
 )
+from board.demo import seed_business_demo
 from board.importer import parse_sprint_plan
 from board.store import BoardError, BoardStore, default_archive_days, default_db_path
 from board.tokens import (
@@ -680,6 +681,12 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     author=author,
                 )
                 self._send_json(HTTPStatus.OK, res)
+                return
+
+            if path == "/api/demo/business":
+                if not self._require_admin(ident):
+                    return
+                self._send_json(HTTPStatus.CREATED, seed_business_demo(self.server.store))
                 return
 
             if path == "/api/demo/seed":

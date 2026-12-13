@@ -35,6 +35,7 @@ from urllib.request import Request, urlopen
 
 from board import __version__
 from board import backup as backup_mod
+from board import demo as demo_mod
 from board.importer import parse_sprint_plan
 from board.migrations import run_migrations
 from board.store import SCHEMA_PATH, BoardError, BoardStore, default_archive_days, default_db_path
@@ -158,6 +159,15 @@ def _print_today(out: Dict[str, Any], as_json: bool) -> None:
     more = len(out.get("more") or [])
     if more:
         print(f"... and {more} more (agent-board --json today for all).")
+
+
+def _print_demo(out: Dict[str, Any], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(out, indent=2))
+        return
+    print(f"Loaded the {out.get('business', 'business')} demo: {out.get('seeded_tasks', 0)} cards, "
+          f"{out.get('seeded_workers', 0)} agents.")
+    print("Open the board on your phone: Today lists what needs you. Walkthrough: docs/demo-walkthrough.md")
 
 
 def _print_import(out: Dict[str, Any], as_json: bool) -> None:
@@ -484,6 +494,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     imp_sp.add_argument("--dry-run", action="store_true", help="Show what would be created; write nothing")
     imp_sp.add_argument("--no-create-lanes", action="store_false", dest="create_lanes", help="Fail if a lane is not defined")
     imp_sp.add_argument("--lane-level", type=int, default=None, help="Heading level that marks a lane (default: 2, or 1 if no ## headings)")
+    sp_demo = sub.add_parser("demo", help="Load a demo board")
+    sp_demo.add_argument("which", choices=["business"],
+                         help="business: a made-up landscaping company, mid-week, for a phone walkthrough")
     sp_today = sub.add_parser("today", help="Show the few things that need a person now, ranked (at most 5)")
     sp_today.add_argument("--visible", type=int, default=5, help="How many items to show (default 5)")
     sp_st = sub.add_parser("standup", help="Show daily standup digest of recent completions and active work")
@@ -877,6 +890,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 _print_standup(res, args.as_json)
             elif args.cmd == "today":
                 _print_today(client._req("GET", "/api/today", query={"visible": str(args.visible)}), args.as_json)
+            elif args.cmd == "demo":
+                _print_demo(client._req("POST", "/api/demo/business", {}), args.as_json)
             elif args.cmd == "import":
                 payload_imp: Dict[str, Any] = {
                     "markdown": _read_plan_file(args.file),
@@ -1079,6 +1094,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 _print_standup(store.standup_summary(hours=args.hours), args.as_json)
             elif args.cmd == "today":
                 _print_today(store.today(visible=max(1, min(args.visible, 50))), args.as_json)
+            elif args.cmd == "demo":
+                _print_demo(demo_mod.seed_business_demo(store), args.as_json)
             elif args.cmd == "import":
                 try:
                     parsed_plan = parse_sprint_plan(

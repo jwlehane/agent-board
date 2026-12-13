@@ -30,4 +30,4 @@ Win back last year's customers before the spring rush.
 ### Social
 - Post three before-and-after photos a week
 ### Website
-- Rewrite the services page for the spring offer [notify]
+- Rewrite the services page for the spring offer [notify] [p2]

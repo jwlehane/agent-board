@@ -39,7 +39,7 @@ EXPECTED = [
     ("books", "Chase the overdue Jensen invoice ($1,840)", "gate", 1, None),
     ("books", "Categorize Q1 receipts", "notify", 1, None),
     ("marketing", "Post three before-and-after photos a week", "notify", 1, None),
-    ("marketing", "Rewrite the services page for the spring offer", "notify", 1, None),
+    ("marketing", "Rewrite the services page for the spring offer", "notify", 2, None),
 ]
 
 

@@ -15,6 +15,7 @@ The Owner's Desk release: the board as one business's command center, run on its
 - **Sprint plan import**: `agent-board import sprint-plan FILE [--dry-run] [--plan NAME] [--no-create-lanes] [--lane-level N]` and admin `POST /api/import/sprint-plan`. `##` headings become lanes and bullets become cards, with `[gate|pair|notify|silent]`, `[p0-5]`/`[priority:N]` and `[for:agent-type]` tags, indented bodies and `Done when:` acceptance lines. Re-importing skips cards already imported (migration `v10`: `tasks.import_key`). Example: `docs/examples/sprint-plan.md`.
 - **Backups and restore drills**: `agent-board backup [--dest] [--keep 14] [--copy-cmd]` writes a self-contained `0600` copy with a manifest and can hand it to an offsite copy command (run without a shell). `agent-board drill` restores the newest backup into a scratch folder, runs SQLite's integrity check, and checks that every live card created before the backup is in it. Both record a health check (migration `v9`: `health_checks`) that Today and `doctor` report when it fails, or when a backup is over 2 days old or a drill over 8 days old.
 - **Desk install profile**: `sudo bash install.sh --profile desk [--public-url URL] [--backup-copy-cmd CMD]` (`scripts/install-desk.sh`) runs the board as its own system user with root-owned code in `/opt/agent-board`, private data in `/var/lib/agent-board`, loopback admin off, hardened systemd units, a nightly backup timer and a weekly drill timer, a CLI wrapper that runs as the service user, and the owner's human token minted on the terminal and never saved. It finishes with a first backup and drill.
+- **Business demo**: **Load Business Demo** on an empty board (or `agent-board demo business`, admin `POST /api/demo/business`) seeds a made-up 12-person landscaping company from the sample plan and works it through the normal store calls, so Today shows three approvals, a decision, a question and a pair card waiting for a second agent. No health result is faked. `docs/demo-walkthrough.md` is a 10-minute phone script for it.
 - `agent-board doctor` lists the backup and drill checks.
 - Env: `AGENT_BOARD_BACKUP_DIR`, `AGENT_BOARD_BACKUP_COPY_CMD`.
 
@@ -23,6 +24,7 @@ The Owner's Desk release: the board as one business's command center, run on its
 - The desk profile closes the "agent running as the same OS user" limit in `SECURITY.md` for client installs.
 
 ### Changed
+- Today's uncovered items read correctly for one card ("1 pair card ... waits").
 - Standup, `GET /api/tasks`, `GET /api/tasks/<id>` and MCP `board_list`/`board_show` read every lane for admin and advisor tokens.
 - `install.sh` takes `--profile personal|desk` (default `personal`, unchanged).
 

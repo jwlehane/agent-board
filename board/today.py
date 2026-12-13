@@ -363,11 +363,13 @@ def uncovered_items(
         ids = [c["id"] for c in group]
         grouped_ids.update(ids)
         cards_word = "card" if n == 1 else "cards"
+        wait_word = "waits" if n == 1 else "wait"
+        them = "it" if n == 1 else "them"
         oldest = f"Top card: {top.get('title')} (waiting {_dur(int(top.get('in_status_sec') or 0))})."
         kind = key[0]
         if kind == "worker":
-            title = f"{n} {cards_word} wait for worker {key[1]}"
-            why = f"They are pinned to {key[1]}, which is not online and has not claimed anything in {window_days}d. {oldest}"
+            title = f"{n} {cards_word} {wait_word} for worker {key[1]}"
+            why = f"{'It is' if n == 1 else 'They are'} pinned to {key[1]}, which is not online and has not claimed anything in {window_days}d. {oldest}"
             action = "Bring that worker back, or reassign the cards"
             lane = str(top.get("role") or "")
         elif kind == "type":
@@ -379,8 +381,8 @@ def uncovered_items(
             action = f"Ask a {key[1]} assistant to do the next {key[2]} card, or reassign"
             lane = key[2]
         elif kind == "reviewer":
-            title = f"{n} pair {cards_word} in {key[1]} wait for a second agent"
-            why = f"A builder handed them off and no other agent has picked up the review. {oldest}"
+            title = f"{n} pair {cards_word} in {key[1]} {wait_word} for a second agent"
+            why = f"A builder handed {them} off and no other agent has picked up the review. {oldest}"
             action = "Point a second agent at the board, or approve it yourself"
             lane = key[1]
         else:

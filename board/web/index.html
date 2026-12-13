@@ -440,10 +440,11 @@
       <div class="welcome-box" id="welcome-box" hidden>
         <div>
           <strong>Welcome to Agent Board</strong>
-          <p style="margin:0.2rem 0 0;font-size:0.82rem;color:var(--muted)">Your board is empty. Load sample tasks and mock workers to explore the workflow immediately, or create your first real task.</p>
+          <p style="margin:0.2rem 0 0;font-size:0.82rem;color:var(--muted)">Your board is empty. Load the business demo to see a small company's week (approvals, a question, work in progress), load developer sample tasks, or create your first real task.</p>
         </div>
         <div class="toolbar">
-          <button type="button" class="btn btn-primary" id="btn-seed-demo">Load Sample Board</button>
+          <button type="button" class="btn btn-primary" id="btn-seed-business">Load Business Demo</button>
+          <button type="button" class="btn" id="btn-seed-demo">Load Sample Board</button>
           <button type="button" class="btn" id="btn-welcome-worker">Add a Worker</button>
         </div>
       </div>
@@ -2293,6 +2294,17 @@ Authorization: Bearer abt_<your-scoped-token>`;
 
     document.getElementById('btn-help').addEventListener('click', () => {
       document.getElementById('help-dialog').showModal();
+    });
+
+    document.getElementById('btn-seed-business').addEventListener('click', async () => {
+      try {
+        await api('POST', '/api/demo/business', {});
+        showToast('Loaded the Hillside Landscaping demo');
+        await refreshAll();
+        document.getElementById('today-panel').scrollIntoView({ block: 'start' });
+      } catch (err) {
+        showToast(err.message);
+      }
     });
 
     document.getElementById('btn-seed-demo').addEventListener('click', async () => {

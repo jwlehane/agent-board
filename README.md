@@ -91,7 +91,7 @@ cd ~/projects/agent-board
 bash install.sh
 ```
 
-Open `http://127.0.0.1:8731` in your browser and click **Load Sample Board** to explore demo tasks and mock workers right away.
+Open `http://127.0.0.1:8731` in your browser. On an empty board, click **Load Business Demo** to see a made-up landscaping company mid-week (approvals, a question, work in progress; [walkthrough](docs/demo-walkthrough.md)), or **Load Sample Board** for developer tasks and mock workers.
 
 ### Option B: macOS or Quick Local Test (No Background Service)
 
@@ -326,6 +326,7 @@ Pass `--url` and `--token` (or set `AGENT_BOARD_URL` and `AGENT_BOARD_TOKEN`) to
 | `agent-board archive [TASK_ID \| --older-than N --apply]` | Archive a card or clean up `done` cards older than N days (dry-run by default) |
 | `agent-board unarchive TASK_ID [--to done\|ready]` | Restore an `archived` card to `done` or reopen it to `ready` |
 | `agent-board doctor` | Run health, file-permission, CLI, and update checks |
+| `agent-board demo business` | Load the Hillside Landscaping demo onto an empty board, for a [10-minute phone walkthrough](docs/demo-walkthrough.md) |
 | `agent-board import sprint-plan FILE [--dry-run] [--plan NAME] [--no-create-lanes]` | Turn a Markdown plan into lanes and cards; safe to run again |
 | `agent-board backup [--dest DIR] [--keep 14] [--copy-cmd CMD]` | Write a verified backup with a manifest, prune old ones, optionally copy it offsite |
 | `agent-board drill [--dest DIR]` | Restore the newest backup to a scratch folder and check it against the live board |
