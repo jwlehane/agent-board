@@ -81,6 +81,7 @@ def run_stdio_loop(
         "role": "admin",
         "harness": "stdio-mcp",
         "admin": True,
+        "human": False,  # an IDE agent over stdio is never a human approver
         "label": "local-stdio",
     }
 

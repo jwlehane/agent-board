@@ -85,9 +85,23 @@ def resolve_mcp_identity(
                 _OAUTH_TOKENS.pop(tok, None)
                 return None
             touch_token_usage(parent_prefix, tokens_path)
-            return live_ident
-        return dict(rec["identity"])
+            return _as_agent_identity(live_ident, via="oauth")
+        return _as_agent_identity(dict(rec["identity"]), via="oauth")
     return resolve_token(tok, tokens_path)
+
+
+def _as_agent_identity(identity: Dict[str, Any], via: str) -> Dict[str, Any]:
+    """Strip the human approver capability from an identity reached through an agent channel.
+
+    OAuth access tokens are how hosted assistants (Claude, ChatGPT, Codex Web...) hold
+    a board connection, and MCP is how every assistant talks to the board. Neither is
+    a person, so neither may approve gate work, even when a human token authorised the
+    connection in the first place.
+    """
+    out = dict(identity)
+    out["human"] = False
+    out["via"] = via
+    return out
 
 
 def oauth_protected_resource(base_url: str) -> Dict[str, Any]:
@@ -332,21 +346,107 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                     "description": "Concise Markdown using sections: ## Summary, ## Details / Constraints, ## Decision / Action Needed.",
                 },
                 "role": {"type": "string", "default": "general"},
-                "tier": {"type": "string", "enum": ["silent", "notify", "gate"], "default": "notify"},
+                "tier": {
+                    "type": "string",
+                    "enum": ["silent", "notify", "pair", "gate"],
+                    "default": "notify",
+                    "description": (
+                        "silent/notify: the agent that does the work may finish it. pair: a different agent must "
+                        "review it and agree it is done. gate: a person must approve it."
+                    ),
+                },
+                "reviewer_type": {
+                    "type": "string",
+                    "description": (
+                        "Pair cards only. Who may review: an agent type id (e.g. 'codex'), 'other-type' (any type "
+                        "except the builder's), or omit for any agent other than the builder."
+                    ),
+                },
                 "priority": {"type": "integer", "minimum": 0, "maximum": 5, "default": 1},
                 "acceptance": {"type": "string"},
+                "agent_type": {
+                    "type": "string",
+                    "description": (
+                        "Optional agent type (harness id from board_lanes, e.g. 'claude', 'agy', 'codex'). "
+                        "The card stays unassigned to any one worker and the first available worker of this type claims it."
+                    ),
+                },
+                "assigned_worker": {
+                    "type": "string",
+                    "description": "Optional specific worker id; only that worker may claim the card.",
+                },
             },
             "required": ["title"],
         },
     },
     {
+        "name": "board_assign",
+        "description": (
+            "Retarget a ready or blocked card: to an agent type (any available worker of that type), "
+            "to one specific worker, or back to anyone in the lane (omit both)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "agent_type": {"type": "string"},
+                "assigned_worker": {"type": "string"},
+            },
+            "required": ["task_id"],
+        },
+    },
+    {
+        "name": "board_lanes",
+        "description": (
+            "List the board's defined lanes and agent types, with how many ready cards each holds and how many "
+            "workers are online to pull them. Use it before creating or assigning a card."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "board_define_lane",
+        "description": "Define a new lane (admin only). Cards and worker roles route by lane.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Lowercase slug, e.g. 'marketing'."},
+                "display_name": {"type": "string"},
+                "description": {"type": "string"},
+                "aliases": {"type": "array", "items": {"type": "string"}},
+                "default_tier": {"type": "string", "enum": ["silent", "notify", "pair", "gate"], "default": "notify"},
+            },
+            "required": ["name"],
+        },
+    },
+    {
+        "name": "board_define_agent_type",
+        "description": "Define a new agent type / harness (admin only), so cards can be assigned to it.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "Lowercase slug, e.g. 'gemini-cli'."},
+                "name": {"type": "string"},
+                "kind": {"type": "string", "enum": ["cli", "gui", "cloud"], "default": "cli"},
+                "description": {"type": "string"},
+            },
+            "required": ["id", "name"],
+        },
+    },
+    {
         "name": "board_claim_next",
-        "description": "Atomically claim the next ready task matching your authorized roles.",
+        "description": (
+            "Atomically claim the next ready task matching your authorized roles. Cards assigned to your agent type "
+            "or to your worker id come first; cards assigned to other types or workers are skipped. "
+            "Unapproved gate-tier cards are never claimable. With include_reviews, you may instead get a pair-tier "
+            "card another agent built, to review: the result's claim_kind is 'review', and you finish it with "
+            "board_review rather than board_complete."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "role": {"type": "string"},
                 "worker_id": {"type": "string"},
+                "include_reviews": {"type": "boolean", "default": False},
             },
         },
     },
@@ -384,8 +484,34 @@ MCP_TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "board_review",
+        "description": (
+            "Give your verdict on a pair-tier card that a different agent built and handed off. Check the work "
+            "yourself first (read the handoff, run the tests, read the diff). 'approve' means you agree it is done "
+            "and the card closes; 'changes' sends it back to the builder with your notes; 'release' gives the "
+            "review back without a verdict. You cannot review a card you built."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "verdict": {"type": "string", "enum": ["approve", "changes", "release"]},
+                "notes": {
+                    "type": "string",
+                    "description": "What you checked and why it is done, or exactly what must change. Required for 'changes'.",
+                },
+                "worker_id": {"type": "string"},
+            },
+            "required": ["task_id", "verdict"],
+        },
+    },
+    {
         "name": "board_complete",
-        "description": "Mark a non-gate (or approved gate) task as done with evidence.",
+        "description": (
+            "Mark a silent or notify task (or a human-approved gate task) as done with evidence. Pair-tier tasks "
+            "need a second agent's review instead: hand them off. Approval itself is a human action in the board's "
+            "web UI and is not available over MCP."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -453,6 +579,7 @@ def _mcp_int(val: Any, default: int, name: str) -> int:
 
 
 def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any], store: BoardStore) -> Any:
+    identity = _as_agent_identity(identity, via=identity.get("via") or "mcp")
     author = identity.get("label") or identity.get("harness") or "mcp-agent"
     harness = identity.get("harness") or "mcp"
     is_admin = bool(identity.get("admin"))
@@ -491,6 +618,45 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
             priority=_mcp_int(args.get("priority"), 1, "priority"),
             acceptance=str(args.get("acceptance") or ""),
             created_by=author,
+            assigned_harness=str(args.get("agent_type") or ""),
+            assigned_worker=str(args.get("assigned_worker") or ""),
+            reviewer_type=str(args.get("reviewer_type") or ""),
+        )
+
+    if name == "board_assign":
+        detail = store.get_task_detail(str(args["task_id"]))
+        if not authorized_for_role(identity, detail["task"]["role"]):
+            raise BoardError("Token not authorized for this task's role.", 403)
+        return store.assign_task(
+            str(args["task_id"]),
+            author=author,
+            assigned_harness=str(args.get("agent_type") or ""),
+            assigned_worker=str(args.get("assigned_worker") or ""),
+        )
+
+    if name == "board_lanes":
+        return {"lanes": store.list_lanes(), "agent_types": store.list_harnesses()}
+
+    if name == "board_define_lane":
+        if not is_admin:
+            raise BoardError("Defining lanes requires an admin token.", 403)
+        aliases = args.get("aliases")
+        return store.create_lane(
+            name=str(args.get("name") or ""),
+            display_name=str(args.get("display_name") or ""),
+            description=str(args.get("description") or ""),
+            aliases=aliases if isinstance(aliases, (list, str)) else None,
+            default_tier=str(args.get("default_tier") or "notify"),
+        )
+
+    if name == "board_define_agent_type":
+        if not is_admin:
+            raise BoardError("Defining agent types requires an admin token.", 403)
+        return store.create_harness(
+            harness_id=str(args.get("id") or ""),
+            name=str(args.get("name") or ""),
+            agent_type=str(args.get("kind") or "cli"),
+            description=str(args.get("description") or ""),
         )
 
     if name == "board_claim_next":
@@ -501,8 +667,28 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
                 resolved_r = store.resolve_lane(r)
                 if not (authorized_for_role(identity, r) or authorized_for_role(identity, resolved_r)):
                     raise BoardError(f"Token not authorized to claim role '{r}'.", 403)
-        card = store.claim_next(roles=roles, harness=harness, worker_id=str(args.get("worker_id") or author), allow_gate=is_admin)
+        card = store.claim_next(
+            roles=roles,
+            harness=harness,
+            worker_id=str(args.get("worker_id") or author),
+            include_reviews=bool(args.get("include_reviews", False)),
+            principal=str(identity.get("prefix") or ""),
+        )
         return card or {"claimed": False, "message": "No ready tasks available for your role(s)."}
+
+    if name == "board_review":
+        detail = store.get_task_detail(str(args["task_id"]))
+        if not authorized_for_role(identity, detail["task"]["role"]):
+            raise BoardError("Token not authorized for this task's role.", 403)
+        return store.review_task(
+            str(args["task_id"]),
+            reviewer=author,
+            verdict=str(args.get("verdict") or ""),
+            notes=str(args.get("notes") or ""),
+            worker_id=str(args.get("worker_id") or author),
+            harness=harness,
+            principal=str(identity.get("prefix") or ""),
+        )
 
     if name == "board_comment":
         detail = store.get_task_detail(str(args["task_id"]))
@@ -524,6 +710,7 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
             caveats=str(args.get("caveats") or ""),
             verification_method=str(args.get("verification_method") or ""),
             artifacts=str(args.get("artifacts") or ""),
+            principal=str(identity.get("prefix") or ""),
         )
 
     if name == "board_complete":
@@ -534,7 +721,6 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
             task_id=str(args["task_id"]),
             author=author,
             evidence=str(args.get("evidence") or ""),
-            is_admin=is_admin,
         )
 
     if name == "board_block":

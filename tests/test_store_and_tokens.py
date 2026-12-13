@@ -57,7 +57,7 @@ class TestStoreAndTokens(unittest.TestCase):
             t_gate = store.create_task("Gate task", role="backend", tier="gate", priority=5)
 
             # Non-admin worker cannot claim unapproved gate task; gets highest ready non-gate
-            claimed = store.claim_next(["backend"], harness="agy", worker_id="w1", allow_gate=False)
+            claimed = store.claim_next(["backend"], harness="agy", worker_id="w1")
             self.assertIsNotNone(claimed)
             assert claimed is not None
             self.assertEqual(claimed["id"], t_high["id"])
@@ -65,7 +65,7 @@ class TestStoreAndTokens(unittest.TestCase):
 
             # Gate task cannot be completed by non-admin before approval
             with self.assertRaises(BoardError) as ctx:
-                store.complete_task(t_gate["id"], author="w1", is_admin=False)
+                store.complete_task(t_gate["id"], author="w1")
             self.assertEqual(ctx.exception.status_code, 403)
 
             # Force lease expiry and confirm automatic sweep blocks card as transient
@@ -78,7 +78,7 @@ class TestStoreAndTokens(unittest.TestCase):
             self.assertEqual(by_id[t_high["id"]]["status"], "blocked")
             self.assertEqual(by_id[t_high["id"]]["block_kind"], "transient")
 
-            # Handoff + admin approve transitions to done
+            # Handoff + human approve transitions to done
             store.handoff_task(t_low["id"], "w1", "agy", observation="Checked", conclusion="Ready to merge")
             self.assertEqual(store.get_task_detail(t_low["id"])["task"]["status"], "review")
             res = store.approve_task(t_low["id"], approver="admin")
@@ -109,7 +109,7 @@ class TestStoreAndTokens(unittest.TestCase):
             # Insert 210 high-priority done tasks that would previously crowd out active tasks
             for i in range(210):
                 t = store.create_task(f"Done #{i}", role="general", priority=5)
-                store.complete_task(t["id"], author="worker", is_admin=True)
+                store.complete_task(t["id"], author="worker")
             t_ready = store.create_task("Active ready", role="general", priority=0)
             t_blocked = store.create_task("Active blocked", role="general", priority=0)
             store.block_task(t_blocked["id"], author="worker", kind="needs_input", reason="wait")

@@ -5,6 +5,16 @@ Tokens are prefixed with `abt_` (agent-board token). Only SHA-256 hashes and a
 non-secret display prefix are persisted on disk (0600 permissions); raw tokens
 are returned exactly once at issuance time.
 
+Two independent capabilities ride on a token:
+
+- ``admin``: cross-lane access and board management (workers, lanes, tokens).
+  Agents may hold it.
+- ``human``: the right to approve gate-tier and review cards. It is meant for a
+  person's browser, phone or password manager and never for an agent. An agent
+  holding admin cannot approve its own work, mint itself a human token, or
+  route around a gate. Identities reached through MCP or OAuth are never human,
+  whatever token they came from (see ``board/mcp.py``).
+
 Provenance:
 - Assistant Involvement: Created with Google Antigravity Assistant
 - Timestamp: 2026-12-05T18:43:00Z
@@ -20,6 +30,7 @@ import hmac
 import json
 import os
 import secrets
+import sys
 import threading
 import time
 from pathlib import Path
@@ -81,8 +92,14 @@ def issue_token(
     label: str = "",
     admin: bool = False,
     path: Path | str | None = None,
+    human: bool = False,
 ) -> Dict[str, Any]:
-    """Mint a new scoped token, store its SHA-256 hash, and return the raw token once."""
+    """Mint a new scoped token, store its SHA-256 hash, and return the raw token once.
+
+    ``human=True`` marks the token as a human approver. Callers that act for a
+    remote principal must check that principal is itself human first
+    (``board/server.py`` does); this function only records the flag.
+    """
     if isinstance(roles, str):
         role_list = [r.strip() for r in roles.split(",") if r.strip()]
     else:
@@ -98,6 +115,7 @@ def issue_token(
         "roles": role_list,
         "harness": harness or "generic",
         "admin": bool(admin),
+        "human": bool(human),
         "label": label,
         "created_at": int(time.time()),
         "last_used_at": None,
@@ -149,12 +167,14 @@ def _record_to_identity(rec: Dict[str, Any]) -> Dict[str, Any]:
         "role": default_role,
         "harness": rec.get("harness", "generic"),
         "admin": bool(rec.get("admin", False)),
+        "human": bool(rec.get("human", False)),
         "label": rec.get("label", ""),
     }
 
 
 def _public_token_record(rec: Dict[str, Any], path: Path | str | None, now: int) -> Dict[str, Any]:
     item = {k: v for k, v in rec.items() if k != "sha256"}
+    item["human"] = bool(item.get("human", False))
     disk_lu = item.get("last_used_at")
     cached_lu = _LAST_USED_CACHE.get(_cache_key(path, str(item.get("prefix", ""))))
     if disk_lu is not None and cached_lu is not None:
@@ -215,8 +235,9 @@ def update_token(
     label: Optional[str] = None,
     harness: Optional[str] = None,
     path: Path | str | None = None,
+    human: Optional[bool] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Update roles, admin flag, label, or harness of an existing token in place."""
+    """Update roles, admin/human flags, label, or harness of an existing token in place."""
     pref = (prefix or "").strip()
     if len(pref) < 6:
         return None
@@ -242,6 +263,8 @@ def update_token(
             target["roles"] = role_list
         if admin is not None:
             target["admin"] = bool(admin)
+        if human is not None:
+            target["human"] = bool(human)
         if label is not None:
             target["label"] = str(label)
         if harness is not None and str(harness).strip():
@@ -299,6 +322,51 @@ def token_prefix_active(prefix: str, path: Path | str | None = None) -> bool:
     return any(str(r.get("prefix", "")) == pref for r in reg["tokens"])
 
 
+def is_human(identity: Optional[Dict[str, Any]]) -> bool:
+    """True only for an identity that carries the human approver capability."""
+    return bool(identity and identity.get("human"))
+
+
+def confirm_human_issuance(
+    stdin: Any = None,
+    stdout: Any = None,
+) -> bool:
+    """Ask a person at a terminal to confirm minting a human approver token locally.
+
+    Local minting bypasses the server's "only a human may mint a human" check,
+    because whoever runs it already has the tokens file. Requiring an
+    interactive terminal stops an agent from minting one by accident from a
+    non-interactive shell. It is a speed bump, not a boundary: for a hard
+    boundary run the board as a separate OS user (see SECURITY.md).
+    """
+    stdin = stdin if stdin is not None else sys.stdin
+    stdout = stdout if stdout is not None else sys.stderr
+    try:
+        interactive = bool(stdin.isatty())
+    except (AttributeError, ValueError):
+        interactive = False
+    if not interactive:
+        print(
+            "Refusing to mint a human approver token without an interactive terminal.\n"
+            "Human tokens approve gate cards, so a person must create them. "
+            "Run this command yourself in a terminal.",
+            file=stdout,
+        )
+        return False
+    print(
+        "A human approver token can approve gate-tier work. Keep it in a password manager "
+        "and never give it to an agent.\nType 'human' to confirm: ",
+        end="",
+        file=stdout,
+        flush=True,
+    )
+    try:
+        answer = stdin.readline().strip().lower()
+    except (OSError, ValueError):
+        return False
+    return answer == "human"
+
+
 def authorized_for_role(identity: Dict[str, Any], role: Optional[str]) -> bool:
     if identity.get("admin"):
         return True
@@ -317,6 +385,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     ai.add_argument("--harness", default="generic", help="Worker harness name (agy, claude, codex, aider, opencode, muse, custom)")
     ai.add_argument("--label", default="", help="Human-friendly label (e.g. 'macbook-claude')")
     ai.add_argument("--admin", action="store_true", help="Grant cross-lane admin privileges")
+    ai.add_argument(
+        "--human",
+        action="store_true",
+        help="Mark as a human approver token (can approve gate cards; requires an interactive terminal)",
+    )
     ai.add_argument("--path", default=None, help="Path to tokens.json")
 
     al = sub.add_parser("list", help="List issued tokens (prefixes only, no secrets)")
@@ -328,7 +401,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     args = p.parse_args(argv)
     if args.cmd == "issue":
-        res = issue_token(args.roles, args.harness, args.label, args.admin, args.path)
+        if args.human and not confirm_human_issuance():
+            return 1
+        res = issue_token(args.roles, args.harness, args.label, args.admin, args.path, human=args.human)
         print(res["token"])
         return 0
     if args.cmd == "list":
@@ -336,7 +411,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             lu = f"{rec['last_used_age_sec']}s_ago" if rec.get("last_used_age_sec") is not None else "never"
             print(
                 f"{rec['prefix']}… roles={','.join(rec['roles'])} harness={rec['harness']} "
-                f"admin={rec['admin']} last_used={lu} label={rec.get('label', '')}"
+                f"admin={rec['admin']} human={rec.get('human', False)} last_used={lu} label={rec.get('label', '')}"
             )
         return 0
     if args.cmd == "revoke":

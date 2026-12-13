@@ -139,7 +139,7 @@ Unit=agent-board-worker.service
 WantedBy=timers.target
 EOF
 
-  loginctl enable-linger "$USER" 2>/dev/null || true
+  loginctl enable-linger "${USER:-$(id -un)}" 2>/dev/null || true
   systemctl --user daemon-reload || true
   systemctl --user enable --now agent-board-worker.timer || true
   echo "✓ Enabled systemd timer: agent-board-worker.timer (every ${INTERVAL})"

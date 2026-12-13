@@ -8,7 +8,12 @@
 #   4. Atomic claim (`agent-board next --json`)
 #   5. Background task-lease heartbeat loop during execution
 #   6. Pluggable harness adapter (`adapters/<harness>.sh`: agy, claude, codex, aider, opencode, muse, custom)
-#   7. Dead-man's switch: marks any card left in 'running' state as 'blocked --kind transient'
+#   7. Dead-man's switch: marks any card left in 'running' state as 'blocked --kind transient',
+#      and gives back a pair-card review the agent left without a verdict
+#
+# Pair-tier cards: with PAIR_REVIEWS=1 (the default) this worker also reviews pair
+# cards another agent built. It gets a reviewer prompt and closes with
+# `agent-board review --approve|--changes|--release`. Set PAIR_REVIEWS=0 to only build.
 #
 # Provenance:
 # - Assistant Involvement: Created with Google Antigravity Assistant
@@ -41,6 +46,7 @@ mapping = {
     "min_mem_mb": "MIN_MEM_MB",
     "heartbeat_sec": "HEARTBEAT_SEC",
     "custom_cmd": "CUSTOM_AGENT_CMD",
+    "pair_reviews": "PAIR_REVIEWS",
 }
 for k, env_k in mapping.items():
     if d.get(k) not in (None, ""):
@@ -60,6 +66,11 @@ WORKER_ROLES="${WORKER_ROLES:-general}"
 WORKER_FALLBACKS="${WORKER_FALLBACKS:-}"
 MIN_MEM_MB="${MIN_MEM_MB:-512}"
 HEARTBEAT_SEC="${HEARTBEAT_SEC:-240}"
+PAIR_REVIEWS="${PAIR_REVIEWS:-1}"
+case "$PAIR_REVIEWS" in
+  0|false|False|FALSE|no|No|NO|off|Off|OFF) PAIR_REVIEWS=0 ;;
+  *) PAIR_REVIEWS=1 ;;
+esac
 LOG_DIR="${AGENT_BOARD_LOG_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/agent-board/logs}"
 mkdir -p "$LOG_DIR"
 
@@ -187,7 +198,11 @@ if [[ -n "$AVMC_DEFER_REASON" ]]; then
 fi
 
 # 3. Atomic claim
-CLAIM_JSON="$("$BOARD_CLI" --json next --roles "$CLAIM_ROLES" --harness "$WORKER_HARNESS" --worker-id "$WORKER_ID" 2>/dev/null || echo "{}")"
+REVIEW_FLAG=()
+if [[ "$PAIR_REVIEWS" == "1" ]]; then
+  REVIEW_FLAG=(--reviews)
+fi
+CLAIM_JSON="$("$BOARD_CLI" --json next --roles "$CLAIM_ROLES" --harness "$WORKER_HARNESS" --worker-id "$WORKER_ID" ${REVIEW_FLAG[@]+"${REVIEW_FLAG[@]}"} 2>/dev/null || echo "{}")"
 CARD_ID="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("id",""))' <<< "$CLAIM_JSON" 2>/dev/null || echo "")"
 if [[ -z "$CARD_ID" ]]; then
   exit 0
@@ -198,13 +213,16 @@ CARD_TITLE="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() o
 CARD_ROLE="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("role","general"))' <<< "$CLAIM_JSON" 2>/dev/null || echo "general")"
 CARD_PRIORITY="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("priority",1))' <<< "$CLAIM_JSON" 2>/dev/null || echo "1")"
 CARD_TIER="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("tier","notify"))' <<< "$CLAIM_JSON" 2>/dev/null || echo "notify")"
+CLAIM_KIND="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("claim_kind") or "build")' <<< "$CLAIM_JSON" 2>/dev/null || echo "build")"
+CARD_BUILDER="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("builder_worker") or "")' <<< "$CLAIM_JSON" 2>/dev/null || echo "")"
+CARD_ROUND="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(int(d.get("review_round") or 0))' <<< "$CLAIM_JSON" 2>/dev/null || echo "0")"
 
-echo "[$(date -Iseconds)] Claimed ${CARD_ID} (run=${RUN_ID}, role=${CARD_ROLE}): ${CARD_TITLE}"
+echo "[$(date -Iseconds)] Claimed ${CARD_ID} as ${CLAIM_KIND} (run=${RUN_ID}, role=${CARD_ROLE}): ${CARD_TITLE}"
 
 "$BOARD_CLI" --json worker-heartbeat \
   --worker-id "$WORKER_ID" --hostname "$HOST_SHORT" --harness "$WORKER_HARNESS" \
   --roles "$WORKER_ROLES" --fallbacks "$WORKER_FALLBACKS" \
-  --status running --task-id "$CARD_ID" --last-action "Claimed ${CARD_ID}: ${CARD_TITLE}" \
+  --status running --task-id "$CARD_ID" --last-action "Claimed ${CARD_ID} (${CLAIM_KIND}): ${CARD_TITLE}" \
   --mem-avail-mb "$MEM_MB" --meta-json "$WORKER_META_JSON" >/dev/null 2>&1 || true
 
 # 4. Build prompt (check repo-local .agent-board/prompts/<role>.md if TARGET_REPO_DIR is set)
@@ -227,6 +245,36 @@ if [[ -n "${TARGET_REPO_DIR:-}" && -f "${TARGET_REPO_DIR}/.agent-board/prompts/$
   ROLE_PROMPT="$(cat "${TARGET_REPO_DIR}/.agent-board/prompts/${CARD_ROLE}.md")"
 fi
 
+PAIR_NOTE=""
+if [[ "$CARD_TIER" == "pair" ]]; then
+  PAIR_NOTE="This is a pair-tier card: you cannot complete it yourself. When the work is done, hand it off; a different agent will review it and must agree before it counts as done."
+  if [[ "$CARD_ROUND" != "0" ]]; then
+    PAIR_NOTE="${PAIR_NOTE} A reviewer has already asked for changes (round ${CARD_ROUND}). Read the latest [Changes requested] comment with 'show' and address every point before handing off again."
+  fi
+fi
+
+if [[ "$CLAIM_KIND" == "review" ]]; then
+cat > "$PROMPT_FILE" << EOF
+You are autonomous worker '${WORKER_ID}' (harness='${WORKER_HARNESS}', host='${HOST_SHORT}').
+You are the REVIEWER for pair-tier task ${CARD_ID} (run_id=${RUN_ID}, role=${CARD_ROLE}).
+Title: ${CARD_TITLE}
+A different agent ('${CARD_BUILDER}') built it and handed it off. The card is only done if you independently agree it is.
+
+Protocol:
+1. Read the task, its acceptance criteria and the builder's handoff (observation, verification method, artifacts):
+   ${BOARD_CLI} show ${CARD_ID}
+2. Check the work yourself. Check out the branch or PR, run the tests, read the diff, and compare it with the acceptance criteria. Do not take the handoff's word for it, and do not rewrite the builder's work.
+3. Close out with ONE of:
+   - Agree it is done:
+     ${BOARD_CLI} review ${CARD_ID} --run-id ${RUN_ID} --worker-id ${WORKER_ID} --harness ${WORKER_HARNESS} --approve --notes "<what you checked and why it meets the acceptance criteria>"
+   - Ask for changes (be specific, so the builder can act on every point):
+     ${BOARD_CLI} review ${CARD_ID} --run-id ${RUN_ID} --worker-id ${WORKER_ID} --harness ${WORKER_HARNESS} --changes --notes "<each change needed, and how you will check it>"
+   - You cannot review it (missing access, outside your skills):
+     ${BOARD_CLI} review ${CARD_ID} --run-id ${RUN_ID} --worker-id ${WORKER_ID} --harness ${WORKER_HARNESS} --release --notes "<why>"
+
+${ROLE_PROMPT}
+EOF
+else
 cat > "$PROMPT_FILE" << EOF
 You are autonomous worker '${WORKER_ID}' (harness='${WORKER_HARNESS}', host='${HOST_SHORT}').
 You have claimed task ${CARD_ID} (run_id=${RUN_ID}, role=${CARD_ROLE}, tier=${CARD_TIER}):
@@ -240,16 +288,18 @@ Protocol:
    - \`## Summary\` (what & why)
    - \`## Details / Constraints\` (key files, limits, links)
    - \`## Decision / Action Needed\` (specific review or approval needed, if any)
+${PAIR_NOTE}
 4. Close out the task before exiting using ONE of:
-   - Complete (non-gate tasks):
+   - Complete (silent and notify tasks only):
      ${BOARD_CLI} complete ${CARD_ID} --run-id ${RUN_ID} --evidence "<concise summary or PR URL>"
-   - Handoff for human/admin review (required for gate-tier tasks):
+   - Handoff for review (required for gate and pair tasks; you cannot approve your own work):
      ${BOARD_CLI} handoff ${CARD_ID} --run-id ${RUN_ID} --observation "<what was found/changed>" --conclusion "<1-2 sentence recommendation/decision needed>" --verification-method "<tests/checks run>" --caveats "<risks/open questions>" --artifacts "<PR/file links>"
    - Block if unable to proceed:
      ${BOARD_CLI} block ${CARD_ID} --run-id ${RUN_ID} --kind <dependency|needs_input|capability> --reason "<clear blocker and what input is needed>"
 
 ${ROLE_PROMPT}
 EOF
+fi
 
 # 5. Start background task lease heartbeat loop (closed fds + lock fd 200 so children never hold flock)
 (
@@ -292,8 +342,17 @@ if [[ -n "$HB_PID" ]]; then
 fi
 
 # 7. Dead-man's switch: inspect final task status on the board
-FINAL_STATUS="$("$BOARD_CLI" --json show "$CARD_ID" 2>/dev/null | "$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("task",{}).get("status",""))' 2>/dev/null || echo "")"
-if [[ "$FINAL_STATUS" == "running" ]]; then
+FINAL_JSON="$("$BOARD_CLI" --json show "$CARD_ID" 2>/dev/null || echo "{}")"
+FINAL_STATUS="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("task",{}).get("status",""))' <<< "$FINAL_JSON" 2>/dev/null || echo "")"
+FINAL_REVIEWER="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("task",{}).get("reviewer_worker") or "")' <<< "$FINAL_JSON" 2>/dev/null || echo "")"
+if [[ "$CLAIM_KIND" == "review" ]]; then
+  if [[ "$FINAL_STATUS" == "review" && "$(printf '%s' "$FINAL_REVIEWER" | tr '[:upper:]' '[:lower:]')" == "$(printf '%s' "$WORKER_ID" | tr '[:upper:]' '[:lower:]')" ]]; then
+    echo "[$(date -Iseconds)] Dead-man's switch: review of ${CARD_ID} left without a verdict (exit=${ADAPTER_EXIT}); releasing it."
+    "$BOARD_CLI" review "$CARD_ID" ${RUN_ID:+--run-id "$RUN_ID"} --worker-id "$WORKER_ID" --harness "$WORKER_HARNESS" --release \
+      --notes "Worker '${WORKER_ID}' (${WORKER_HARNESS}) exited (code ${ADAPTER_EXIT}) without a verdict." >/dev/null 2>&1 || true
+    FINAL_STATUS="review (released)"
+  fi
+elif [[ "$FINAL_STATUS" == "running" ]]; then
   echo "[$(date -Iseconds)] Dead-man's switch: ${CARD_ID} still running after exit=${ADAPTER_EXIT}; marking blocked (transient)."
   DEADMAN_REASON="Worker '${WORKER_ID}' (${WORKER_HARNESS}) exited (code ${ADAPTER_EXIT}) without closing task."
   if [[ -s "$RUN_LOG" ]]; then
