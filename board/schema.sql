@@ -27,6 +27,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     approved_at      INTEGER,
     created_by       TEXT NOT NULL DEFAULT 'human',
     created_at       INTEGER NOT NULL,
+    updated_at       INTEGER,
+    status_changed_at INTEGER,
     started_at       INTEGER,
     completed_at     INTEGER,
     archived_at      INTEGER,
@@ -110,7 +112,39 @@ CREATE TABLE IF NOT EXISTS workers (
     version         TEXT NOT NULL DEFAULT '',
     started_at      INTEGER NOT NULL,
     last_seen_at    INTEGER NOT NULL,
-    config_updated_at INTEGER NOT NULL DEFAULT 0
+    config_updated_at INTEGER NOT NULL DEFAULT 0,
+    meta_json       TEXT NOT NULL DEFAULT '{}'
+);
+
+-- UI-managed specialist lanes / roles with alias resolution and policy defaults
+CREATE TABLE IF NOT EXISTS lanes (
+    name              TEXT PRIMARY KEY,
+    display_name      TEXT NOT NULL DEFAULT '',
+    description       TEXT NOT NULL DEFAULT '',
+    aliases_json      TEXT NOT NULL DEFAULT '[]',
+    color             TEXT NOT NULL DEFAULT '',
+    default_tier      TEXT NOT NULL DEFAULT 'notify',
+    default_prompt    TEXT NOT NULL DEFAULT '',
+    min_mem_mb        INTEGER NOT NULL DEFAULT 512,
+    stale_warn_hours  INTEGER,
+    stale_expire_days INTEGER,
+    archive_days      INTEGER,
+    created_at        INTEGER NOT NULL,
+    updated_at        INTEGER NOT NULL
+);
+
+-- UI-managed agent harnesses / adapters catalog
+CREATE TABLE IF NOT EXISTS harnesses (
+    id               TEXT PRIMARY KEY,
+    name             TEXT NOT NULL,
+    agent_type       TEXT NOT NULL DEFAULT 'cli',     -- cli | gui | cloud
+    adapter          TEXT NOT NULL DEFAULT 'custom',
+    default_cmd      TEXT NOT NULL DEFAULT '',
+    description      TEXT NOT NULL DEFAULT '',
+    default_env_json TEXT NOT NULL DEFAULT '{}',
+    builtin          INTEGER NOT NULL DEFAULT 0,
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL
 );
 
 -- Persistent OAuth 2.1 Dynamic Client Registrations & hashed access/refresh sessions

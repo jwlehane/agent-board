@@ -86,7 +86,7 @@ class TestOAuthPersistence(unittest.TestCase):
 
             res = run_migrations(db_path)
             self.assertEqual(res["current_version"], MIGRATIONS[-1][0])
-            self.assertEqual([a["version"] for a in res["applied"]], [4])
+            self.assertEqual([a["version"] for a in res["applied"]], [m[0] for m in MIGRATIONS if m[0] > 3])
             self.assertTrue(Path(res["backup_path"]).is_file())
 
             c2 = sqlite3.connect(str(db_path))

@@ -250,8 +250,10 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 if not ident:
                     return
                 req_role = qs.get("role")
-                if req_role and not authorized_for_role(ident, req_role):
-                    raise BoardError(f"Token not authorized for role '{req_role}'.", 403)
+                if req_role:
+                    resolved_req_role = self.server.store.resolve_lane(req_role)
+                    if not (authorized_for_role(ident, req_role) or authorized_for_role(ident, resolved_req_role)):
+                        raise BoardError(f"Token not authorized for role '{req_role}'.", 403)
                 allowed = None if ident.get("admin") else list(ident.get("roles") or [])
                 limit = _parse_int(qs["limit"], "limit", minimum=1) if "limit" in qs else 200
                 include_archived = _parse_bool(qs["include_archived"], "include_archived") if "include_archived" in qs else False
@@ -283,6 +285,20 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 if not ident:
                     return
                 self._send_json(HTTPStatus.OK, {"workers": self.server.store.list_workers()})
+                return
+
+            if path == "/api/lanes":
+                ident = self._require_auth(allow_local_ui=True)
+                if not ident:
+                    return
+                self._send_json(HTTPStatus.OK, {"lanes": self.server.store.list_lanes()})
+                return
+
+            if path == "/api/harnesses":
+                ident = self._require_auth(allow_local_ui=True)
+                if not ident:
+                    return
+                self._send_json(HTTPStatus.OK, {"harnesses": self.server.store.list_harnesses()})
                 return
 
             if path == "/api/tokens":
@@ -350,7 +366,8 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
 
             if path == "/api/tasks":
                 role = str(body.get("role") or ident.get("role") or "general")
-                if not authorized_for_role(ident, role):
+                resolved_role = self.server.store.resolve_lane(role)
+                if not (authorized_for_role(ident, role) or authorized_for_role(ident, resolved_role)):
                     raise BoardError(f"Token not authorized to create tasks in role '{role}'.", 403)
                 priority = _parse_int(body["priority"], "priority") if "priority" in body else 1
                 task = self.server.store.create_task(
@@ -375,8 +392,10 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 else:
                     roles = ["*"] if is_admin else list(ident.get("roles") or ["general"])
                 for r in roles:
-                    if r != "*" and not authorized_for_role(ident, r):
-                        raise BoardError(f"Token not authorized to claim role '{r}'.", 403)
+                    if r != "*":
+                        resolved_r = self.server.store.resolve_lane(r)
+                        if not (authorized_for_role(ident, r) or authorized_for_role(ident, resolved_r)):
+                            raise BoardError(f"Token not authorized to claim role '{r}'.", 403)
                 lease_sec = _parse_int(body["lease_sec"], "lease_sec", minimum=1) if "lease_sec" in body else 900
                 card = self.server.store.claim_next(
                     roles=roles,
@@ -464,6 +483,20 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     return
 
             if path == "/api/workers/heartbeat":
+                meta_payload: Optional[Dict[str, Any]] = None
+                if isinstance(body.get("meta"), dict):
+                    meta_payload = body["meta"]
+                elif isinstance(body.get("meta_json"), str) and body["meta_json"].strip():
+                    try:
+                        parsed_meta = json.loads(body["meta_json"])
+                        if isinstance(parsed_meta, dict):
+                            meta_payload = parsed_meta
+                        else:
+                            raise BoardError("meta_json must decode to a JSON object.", 400)
+                    except ValueError:
+                        raise BoardError("Invalid JSON in 'meta_json'.", 400)
+                elif isinstance(body.get("meta_json"), dict):
+                    meta_payload = body["meta_json"]
                 worker = self.server.store.worker_heartbeat(
                     worker_id=str(body.get("worker_id") or author),
                     hostname=str(body.get("hostname") or "unknown"),
@@ -476,6 +509,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     mem_avail_mb=_parse_int(body["mem_avail_mb"], "mem_avail_mb", minimum=0) if body.get("mem_avail_mb") not in (None, "") else None,
                     version=str(body.get("version") or ""),
                     agent_type=str(body.get("agent_type") or "cli"),
+                    meta=meta_payload,
                 )
                 self._send_json(HTTPStatus.OK, {"worker": worker})
                 return
@@ -617,6 +651,52 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.CREATED, {"ok": True, "seeded_tasks": 4, "seeded_workers": 3})
                 return
 
+            if path == "/api/lanes":
+                if not self._require_admin(ident):
+                    return
+                min_mem = _parse_int(body["min_mem_mb"], "min_mem_mb", minimum=0) if body.get("min_mem_mb") not in (None, "") else 512
+                warn_h = _parse_int(body["stale_warn_hours"], "stale_warn_hours", minimum=1) if body.get("stale_warn_hours") not in (None, "") else None
+                exp_d = _parse_int(body["stale_expire_days"], "stale_expire_days", minimum=1) if body.get("stale_expire_days") not in (None, "") else None
+                arch_d = _parse_int(body["archive_days"], "archive_days", minimum=0) if body.get("archive_days") not in (None, "") else None
+                lane = self.server.store.create_lane(
+                    name=str(body.get("name") or ""),
+                    display_name=str(body.get("display_name") or ""),
+                    description=str(body.get("description") or ""),
+                    aliases=body.get("aliases"),
+                    color=str(body.get("color") or ""),
+                    default_tier=str(body.get("default_tier") or "notify"),
+                    default_prompt=str(body.get("default_prompt") or ""),
+                    min_mem_mb=min_mem,
+                    stale_warn_hours=warn_h,
+                    stale_expire_days=exp_d,
+                    archive_days=arch_d,
+                )
+                self._send_json(HTTPStatus.CREATED, {"lane": lane})
+                return
+
+            if path == "/api/harnesses":
+                if not self._require_admin(ident):
+                    return
+                env_val = body.get("default_env")
+                if isinstance(env_val, str) and env_val.strip():
+                    try:
+                        env_val = json.loads(env_val)
+                    except ValueError:
+                        raise BoardError("Invalid JSON in 'default_env'.", 400)
+                if env_val is not None and not isinstance(env_val, dict):
+                    raise BoardError("'default_env' must be a JSON object.", 400)
+                h = self.server.store.create_harness(
+                    harness_id=str(body.get("id") or ""),
+                    name=str(body.get("name") or ""),
+                    agent_type=str(body.get("agent_type") or "cli"),
+                    adapter=str(body.get("adapter") or "custom"),
+                    default_cmd=str(body.get("default_cmd") or ""),
+                    description=str(body.get("description") or ""),
+                    default_env=env_val,
+                )
+                self._send_json(HTTPStatus.CREATED, {"harness": h})
+                return
+
             if path == "/api/tokens":
                 if not self._require_admin(ident):
                     return
@@ -645,6 +725,42 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
             if not ident or not self._require_admin(ident):
                 return
             parts = path.strip("/").split("/")
+            if path.startswith("/api/lanes/") and len(parts) == 3:
+                lane_name = unquote(parts[2])
+                body = self._read_json()
+                fields: Dict[str, Any] = {}
+                for key in ("display_name", "description", "aliases", "color", "default_tier", "default_prompt"):
+                    if key in body:
+                        fields[key] = body[key]
+                if "min_mem_mb" in body:
+                    fields["min_mem_mb"] = _parse_int(body["min_mem_mb"], "min_mem_mb", minimum=0) if body["min_mem_mb"] not in (None, "") else 512
+                if "stale_warn_hours" in body:
+                    fields["stale_warn_hours"] = _parse_int(body["stale_warn_hours"], "stale_warn_hours", minimum=1) if body["stale_warn_hours"] not in (None, "") else None
+                if "stale_expire_days" in body:
+                    fields["stale_expire_days"] = _parse_int(body["stale_expire_days"], "stale_expire_days", minimum=1) if body["stale_expire_days"] not in (None, "") else None
+                if "archive_days" in body:
+                    fields["archive_days"] = _parse_int(body["archive_days"], "archive_days", minimum=0) if body["archive_days"] not in (None, "") else None
+                lane = self.server.store.update_lane(lane_name, **fields)
+                self._send_json(HTTPStatus.OK, {"ok": True, "lane": lane})
+                return
+            if path.startswith("/api/harnesses/") and len(parts) == 3:
+                hid = unquote(parts[2])
+                body = self._read_json()
+                fields = {}
+                for key in ("name", "agent_type", "adapter", "default_cmd", "description"):
+                    if key in body:
+                        fields[key] = body[key]
+                if "default_env" in body:
+                    env_val = body["default_env"]
+                    if isinstance(env_val, str) and env_val.strip():
+                        try:
+                            env_val = json.loads(env_val)
+                        except ValueError:
+                            raise BoardError("Invalid JSON in 'default_env'.", 400)
+                    fields["default_env"] = env_val
+                harness_obj = self.server.store.update_harness(hid, **fields)
+                self._send_json(HTTPStatus.OK, {"ok": True, "harness": harness_obj})
+                return
             if path.startswith("/api/tokens/") and len(parts) == 3:
                 prefix = unquote(parts[2])
                 body = self._read_json()
@@ -704,6 +820,16 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
             if path.startswith("/api/workers/") and len(parts) == 3:
                 worker_id = unquote(parts[2])
                 res = self.server.store.delete_worker(worker_id)
+                self._send_json(HTTPStatus.OK, res)
+                return
+            if path.startswith("/api/lanes/") and len(parts) == 3:
+                lane_name = unquote(parts[2])
+                res = self.server.store.delete_lane(lane_name)
+                self._send_json(HTTPStatus.OK, res)
+                return
+            if path.startswith("/api/harnesses/") and len(parts) == 3:
+                hid = unquote(parts[2])
+                res = self.server.store.delete_harness(hid)
                 self._send_json(HTTPStatus.OK, res)
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})

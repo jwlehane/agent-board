@@ -74,7 +74,86 @@ get_mem_avail_mb() {
   awk '/MemAvailable/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo "2048"
 }
 
+collect_host_telemetry() {
+  "$PYTHON_BIN" - << 'PYEOF'
+import json, os, re, shutil
+from pathlib import Path
+from urllib.request import urlopen
+
+meta = {}
+meta["cgroup_version"] = 2 if Path("/sys/fs/cgroup/cgroup.controllers").is_file() else 1
+
+swap_mb = 0
+try:
+    for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace").splitlines():
+        if line.startswith("SwapTotal:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                swap_mb = int(parts[1]) // 1024
+            break
+except OSError:
+    pass
+meta["swap_total_mb"] = swap_mb
+
+heap_mb = None
+node_opts = os.environ.get("NODE_OPTIONS", "")
+m = re.search(r"--max-old-space-size=(\d+)", node_opts)
+if m:
+    heap_mb = int(m.group(1))
+elif (os.environ.get("AGY_HEAP_CAP_MB") or "").isdigit():
+    heap_mb = int(os.environ["AGY_HEAP_CAP_MB"])
+
+agy_bin = ""
+if shutil.which("agy-headless"):
+    agy_bin = "agy-headless"
+elif shutil.which("agy"):
+    agy_bin = "agy"
+if agy_bin:
+    meta["agy_bin"] = agy_bin
+
+defer_reason = ""
+avmc_url = os.environ.get("AVMC_STATUS_URL", "http://127.0.0.1:8765/api/status").strip()
+enforce = os.environ.get("AVMC_ADMISSION_ENFORCE", "1") != "0"
+if avmc_url and avmc_url.lower() not in ("0", "off", "false", "none"):
+    try:
+        with urlopen(avmc_url, timeout=1) as resp:
+            if resp.status == 200:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                if isinstance(data, dict):
+                    prof = data.get("system_profile") or {}
+                    rec = prof.get("recommended") or {}
+                    eff = prof.get("effective") or {}
+                    if rec.get("tier"):
+                        meta["avmc_tier"] = str(rec["tier"])
+                    if heap_mb is None and isinstance(eff.get("heap_cap_mb"), int):
+                        heap_mb = eff["heap_cap_mb"]
+                    iss_sum = data.get("issues_summary") or {}
+                    if isinstance(iss_sum.get("open_count"), int):
+                        meta["avmc_open_issues"] = iss_sum["open_count"]
+                    if enforce:
+                        for iss in data.get("issues") or []:
+                            if (
+                                isinstance(iss, dict)
+                                and iss.get("status") == "open"
+                                and iss.get("severity") == "danger"
+                                and iss.get("fingerprint") in ("live:ram_pressure", "live:disk_pressure")
+                            ):
+                                defer_reason = str(iss.get("title") or iss.get("fingerprint"))
+                                break
+    except Exception:
+        pass
+
+if heap_mb is not None:
+    meta["node_heap_cap_mb"] = heap_mb
+
+print(json.dumps({"meta": meta, "defer_reason": defer_reason}))
+PYEOF
+}
+
 MEM_MB="$(get_mem_avail_mb)"
+TELEMETRY_JSON="$(collect_host_telemetry 2>/dev/null || echo '{"meta":{},"defer_reason":""}')"
+WORKER_META_JSON="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(json.dumps(d.get("meta") or {}))' <<< "$TELEMETRY_JSON" 2>/dev/null || echo '{}')"
+AVMC_DEFER_REASON="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("defer_reason") or "")' <<< "$TELEMETRY_JSON" 2>/dev/null || echo "")"
 
 # 1. Worker heartbeat & remote config sync (pause / role updates)
 HB_OUT="$("$BOARD_CLI" --json worker-heartbeat \
@@ -84,7 +163,8 @@ HB_OUT="$("$BOARD_CLI" --json worker-heartbeat \
   --roles "$WORKER_ROLES" \
   --fallbacks "$WORKER_FALLBACKS" \
   --status idle \
-  --mem-avail-mb "$MEM_MB" 2>/dev/null || echo "{}")"
+  --mem-avail-mb "$MEM_MB" \
+  --meta-json "$WORKER_META_JSON" 2>/dev/null || echo "{}")"
 
 PAUSED="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print("1" if d.get("paused") else "0")' <<< "$HB_OUT" 2>/dev/null || echo "0")"
 if [[ "$PAUSED" == "1" ]]; then
@@ -96,9 +176,13 @@ fi
 SERVER_ROLES="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); r=d.get("roles") or []; fb=d.get("fallbacks") or []; print(",".join(r + [x for x in fb if x not in r]))' <<< "$HB_OUT" 2>/dev/null || true)"
 CLAIM_ROLES="${SERVER_ROLES:-${WORKER_ROLES}${WORKER_FALLBACKS:+,$WORKER_FALLBACKS}}"
 
-# 2. Pre-claim RAM safety floor
+# 2. Pre-claim RAM safety floor & optional 1s fail-open avmc admission check
 if (( MEM_MB < MIN_MEM_MB )); then
   echo "[$(date -Iseconds)] Deferring claim: MemAvailable=${MEM_MB} MiB (< ${MIN_MEM_MB} MiB floor)."
+  exit 0
+fi
+if [[ -n "$AVMC_DEFER_REASON" ]]; then
+  echo "[$(date -Iseconds)] Deferring claim (avmc admission): ${AVMC_DEFER_REASON}"
   exit 0
 fi
 
@@ -121,7 +205,7 @@ echo "[$(date -Iseconds)] Claimed ${CARD_ID} (run=${RUN_ID}, role=${CARD_ROLE}):
   --worker-id "$WORKER_ID" --hostname "$HOST_SHORT" --harness "$WORKER_HARNESS" \
   --roles "$WORKER_ROLES" --fallbacks "$WORKER_FALLBACKS" \
   --status running --task-id "$CARD_ID" --last-action "Claimed ${CARD_ID}: ${CARD_TITLE}" \
-  --mem-avail-mb "$MEM_MB" >/dev/null 2>&1 || true
+  --mem-avail-mb "$MEM_MB" --meta-json "$WORKER_META_JSON" >/dev/null 2>&1 || true
 
 # 4. Build prompt (check repo-local .agent-board/prompts/<role>.md if TARGET_REPO_DIR is set)
 PROMPT_FILE="$(mktemp)"
@@ -152,13 +236,17 @@ Protocol:
 1. Inspect full task details and comments:
    ${BOARD_CLI} show ${CARD_ID}
 2. Execute the work safely in an isolated git branch/worktree (never force-push or commit secrets).
-3. Close out the task before exiting using ONE of:
+3. Write concise, human-readable Markdown updates (never raw JSON dumps). When creating follow-up cards, structure the body with:
+   - \`## Summary\` (what & why)
+   - \`## Details / Constraints\` (key files, limits, links)
+   - \`## Decision / Action Needed\` (specific review or approval needed, if any)
+4. Close out the task before exiting using ONE of:
    - Complete (non-gate tasks):
-     ${BOARD_CLI} complete ${CARD_ID} --run-id ${RUN_ID} --evidence "<summary or PR URL>"
+     ${BOARD_CLI} complete ${CARD_ID} --run-id ${RUN_ID} --evidence "<concise summary or PR URL>"
    - Handoff for human/admin review (required for gate-tier tasks):
-     ${BOARD_CLI} handoff ${CARD_ID} --run-id ${RUN_ID} --observation "<findings>" --conclusion "<recommendation>" --verification-method "<tests run>"
+     ${BOARD_CLI} handoff ${CARD_ID} --run-id ${RUN_ID} --observation "<what was found/changed>" --conclusion "<1-2 sentence recommendation/decision needed>" --verification-method "<tests/checks run>" --caveats "<risks/open questions>" --artifacts "<PR/file links>"
    - Block if unable to proceed:
-     ${BOARD_CLI} block ${CARD_ID} --run-id ${RUN_ID} --kind <dependency|needs_input|capability> --reason "<why>"
+     ${BOARD_CLI} block ${CARD_ID} --run-id ${RUN_ID} --kind <dependency|needs_input|capability> --reason "<clear blocker and what input is needed>"
 
 ${ROLE_PROMPT}
 EOF
@@ -174,13 +262,18 @@ EOF
     "$BOARD_CLI" worker-heartbeat \
       --worker-id "$WORKER_ID" --hostname "$HOST_SHORT" --harness "$WORKER_HARNESS" \
       --roles "$WORKER_ROLES" --fallbacks "$WORKER_FALLBACKS" \
-      --status running --task-id "$CARD_ID" --mem-avail-mb "$(get_mem_avail_mb)" >/dev/null 2>&1 || true
+      --status running --task-id "$CARD_ID" --mem-avail-mb "$(get_mem_avail_mb)" \
+      --meta-json "$WORKER_META_JSON" >/dev/null 2>&1 || true
   done
 ) </dev/null >/dev/null 2>&1 200>&- &
 HB_PID=$!
 
 # 6. Execute harness adapter (close lock fd 200 so long-lived child processes never inherit flock)
-ADAPTER="$REPO_DIR/adapters/${WORKER_HARNESS}.sh"
+ADAPTER_NAME="$WORKER_HARNESS"
+if [[ "$ADAPTER_NAME" == "agy-headless" ]]; then
+  ADAPTER_NAME="agy"
+fi
+ADAPTER="$REPO_DIR/adapters/${ADAPTER_NAME}.sh"
 if [[ ! -x "$ADAPTER" ]]; then
   ADAPTER="$REPO_DIR/adapters/custom.sh"
 fi
@@ -202,9 +295,34 @@ fi
 FINAL_STATUS="$("$BOARD_CLI" --json show "$CARD_ID" 2>/dev/null | "$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("task",{}).get("status",""))' 2>/dev/null || echo "")"
 if [[ "$FINAL_STATUS" == "running" ]]; then
   echo "[$(date -Iseconds)] Dead-man's switch: ${CARD_ID} still running after exit=${ADAPTER_EXIT}; marking blocked (transient)."
+  DEADMAN_REASON="Worker '${WORKER_ID}' (${WORKER_HARNESS}) exited (code ${ADAPTER_EXIT}) without closing task."
+  if [[ -s "$RUN_LOG" ]]; then
+    REDACTED_TAIL="$("$PYTHON_BIN" - "$RUN_LOG" << 'PYEOF' 2>/dev/null || true
+import re, sys
+from pathlib import Path
+try:
+    lines = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").splitlines()[-20:]
+except OSError:
+    lines = []
+text = "\n".join(lines).strip()
+if text:
+    text = re.sub(r"\b(ab[tor]_[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9_]{10,}|sk-[A-Za-z0-9_-]{10,}|AIza[0-9A-Za-z_-]{10,})\b", "[REDACTED]", text)
+    text = re.sub(r"(\bBearer\s+)[^\s'\"]+", r"\1[REDACTED]", text, flags=re.IGNORECASE)
+    text = re.sub(r"((?:[A-Za-z0-9_]*_)?(?:TOKEN|API_KEY|SECRET_KEY|ACCESS_KEY|SECRET|PASSWORD|PASSWD)=)[^\s'\"]+", r"\1[REDACTED]", text, flags=re.IGNORECASE)
+    text = re.sub(r"(--[A-Za-z0-9_-]*(?:token|api-key|secret|password)(?:=|\s+))[^\s'\"]+", r"\1[REDACTED]", text, flags=re.IGNORECASE)
+    print(text[-1500:])
+PYEOF
+)"
+    if [[ -n "$REDACTED_TAIL" ]]; then
+      DEADMAN_REASON="${DEADMAN_REASON}
+
+Last log lines (redacted):
+${REDACTED_TAIL}"
+    fi
+  fi
   "$BOARD_CLI" block "$CARD_ID" ${RUN_ID:+--run-id "$RUN_ID"} \
     --kind transient \
-    --reason "Worker '${WORKER_ID}' (${WORKER_HARNESS}) exited (code ${ADAPTER_EXIT}) without closing task." >/dev/null 2>&1 || true
+    --reason "$DEADMAN_REASON" >/dev/null 2>&1 || true
   FINAL_STATUS="blocked"
 fi
 
@@ -212,4 +330,4 @@ fi
   --worker-id "$WORKER_ID" --hostname "$HOST_SHORT" --harness "$WORKER_HARNESS" \
   --roles "$WORKER_ROLES" --fallbacks "$WORKER_FALLBACKS" \
   --status idle --last-action "Finished ${CARD_ID} -> ${FINAL_STATUS:-unknown}" \
-  --mem-avail-mb "$(get_mem_avail_mb)" >/dev/null 2>&1 || true
+  --mem-avail-mb "$(get_mem_avail_mb)" --meta-json "$WORKER_META_JSON" >/dev/null 2>&1 || true

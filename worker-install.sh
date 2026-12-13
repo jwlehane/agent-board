@@ -11,6 +11,7 @@
 #     [--harness "agy|claude|codex|aider|opencode|muse|custom"] \
 #     [--repo "/path/to/repo"] \
 #     [--interval "60s"] \
+#     [--with-avmc] \
 #     [--no-timer]
 set -euo pipefail
 
@@ -24,6 +25,7 @@ HARNESS="agy"
 TARGET_REPO=""
 INTERVAL="60s"
 INSTALL_TIMER=1
+WITH_AVMC=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -35,13 +37,14 @@ while [[ $# -gt 0 ]]; do
     --harness) HARNESS="$2"; shift 2 ;;
     --repo) TARGET_REPO="$2"; shift 2 ;;
     --interval) INTERVAL="$2"; shift 2 ;;
+    --with-avmc) WITH_AVMC=1; shift ;;
     --no-timer) INSTALL_TIMER=0; shift ;;
     *) echo "Unknown flag: $1" >&2; exit 2 ;;
   esac
 done
 
 if [[ -z "$BOARD_URL" || -z "$TOKEN" ]]; then
-  echo "Usage: bash worker-install.sh --url <BOARD_URL> --token <abt_...> [--worker-id NAME] [--role ROLES] [--harness agy|claude|codex|aider|opencode|muse|custom]" >&2
+  echo "Usage: bash worker-install.sh --url <BOARD_URL> --token <abt_...> [--worker-id NAME] [--role ROLES] [--harness agy|claude|codex|aider|opencode|muse|custom] [--with-avmc]" >&2
   exit 2
 fi
 
@@ -78,6 +81,34 @@ os.replace(tmp, path)
 PYEOF
 echo "✓ Wrote worker config (0600): $CFG_FILE"
 
+if [[ "$WITH_AVMC" -eq 1 ]]; then
+  AVMC_DIR="${AVMC_DIR:-$HOME/projects/agy-vm-control}"
+  AVMC_REPO_URL="${AVMC_REPO_URL:-https://github.com/jwlehane/agy-vm-control.git}"
+  if command -v agy-headless >/dev/null 2>&1 && command -v agy-control >/dev/null 2>&1; then
+    echo "✓ agy-vm-control (avmc) is already installed on PATH."
+  else
+    if [[ ! -d "$AVMC_DIR" ]]; then
+      if command -v git >/dev/null 2>&1; then
+        mkdir -p "$(dirname "$AVMC_DIR")"
+        echo "Installing agy-vm-control (avmc) into $AVMC_DIR..."
+        git clone --depth 1 "$AVMC_REPO_URL" "$AVMC_DIR" || echo "⚠ Warning: failed to clone agy-vm-control from $AVMC_REPO_URL" >&2
+      else
+        echo "⚠ Warning: git not found; skipping --with-avmc install." >&2
+      fi
+    fi
+    if [[ -f "$AVMC_DIR/install.sh" ]]; then
+      bash "$AVMC_DIR/install.sh" || echo "⚠ Warning: agy-vm-control install.sh returned non-zero." >&2
+    fi
+  fi
+fi
+
+if [[ "$HARNESS" == "agy" || "$HARNESS" == "agy-headless" ]]; then
+  if ! command -v agy-headless >/dev/null 2>&1 && [[ ! -x "$HOME/.local/bin/agy-headless" ]]; then
+    echo "⚠ Warning: --harness ${HARNESS} selected, but 'agy-headless' was not found on PATH." >&2
+    echo "  Re-run with --with-avmc (or install https://github.com/jwlehane/agy-vm-control) for zero-MCP memory isolation." >&2
+  fi
+fi
+
 if [[ "$INSTALL_TIMER" -eq 1 ]] && command -v systemctl >/dev/null 2>&1; then
   mkdir -p "$HOME/.config/systemd/user"
   cat > "$HOME/.config/systemd/user/agent-board-worker.service" << EOF
@@ -89,6 +120,7 @@ After=network-online.target
 Type=oneshot
 Environment="HOME=${HOME}"
 Environment="PATH=${HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin"
+EnvironmentFile=-%h/.config/agent-board/worker.env
 ExecStart=${HOME}/.local/bin/agent-worker
 StandardOutput=journal
 StandardError=journal
