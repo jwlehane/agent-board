@@ -22,6 +22,7 @@ import os
 import platform
 import shlex
 import shutil
+import socket
 import stat
 import sqlite3
 import subprocess
@@ -36,6 +37,14 @@ from urllib.request import Request, urlopen
 from board import __version__
 from board import backup as backup_mod
 from board import demo as demo_mod
+from board.discovery import (
+    DEFAULT_DISCOVERY_PORT,
+    DEFAULT_HTTP_PORT,
+    default_pending_enroll_path,
+    default_worker_config_path,
+    discover_boards,
+    write_secure_json,
+)
 from board.importer import parse_sprint_plan
 from board.migrations import run_migrations
 from board.store import SCHEMA_PATH, BoardError, BoardStore, default_archive_days, default_db_path
@@ -356,6 +365,300 @@ def _print_invites(invites: List[Dict[str, Any]], as_json: bool) -> None:
         print(f"{inv['id']}  {inv['state']:<8} {inv.get('label') or '-':<16} by {inv.get('created_by') or '-'} {when}{extra}")
 
 
+def _detect_mem_avail_mb() -> Optional[int]:
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("MemAvailable:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    return int(parts[1]) // 1024
+    except OSError:
+        pass
+    return None
+
+
+def _save_enrolled_worker_config(
+    config_path: Path,
+    *,
+    board_url: str,
+    token: str,
+    worker_id: str,
+    roles: List[str],
+    fallbacks: List[str],
+    harness: str,
+    repo_dir: str = "",
+) -> Path:
+    existing: Dict[str, Any] = {}
+    if config_path.is_file():
+        try:
+            loaded = json.loads(config_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        except (OSError, ValueError):
+            existing = {}
+    data = dict(existing)
+    data.update(
+        {
+            "board_url": board_url.rstrip("/"),
+            "token": token,
+            "worker_id": worker_id,
+            "roles": roles or ["general"],
+            "fallbacks": fallbacks or [],
+            "harness": harness or "custom",
+            "repo_dir": repo_dir if repo_dir else str(existing.get("repo_dir") or ""),
+            "min_mem_mb": int(existing.get("min_mem_mb") or 512),
+            "heartbeat_sec": int(existing.get("heartbeat_sec") or 240),
+        }
+    )
+    return write_secure_json(config_path, data)
+
+
+def _run_enroll(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
+    config_path = Path(args.config) if args.config else default_worker_config_path()
+    pending_path = default_pending_enroll_path(config_path)
+    hostname = (args.hostname or socket.gethostname() or "worker").split(".")[0]
+    harness = (args.harness or cfg.get("harness") or "agy").strip()
+    worker_id = (args.worker_id or cfg.get("worker_id") or f"{hostname}-{harness}").strip()
+    roles = [r.strip() for r in (args.roles or "").split(",") if r.strip()]
+    if not roles:
+        roles = list(cfg.get("roles") or ["general"])
+    fallbacks = [r.strip() for r in (args.fallbacks or "").split(",") if r.strip()]
+    if not fallbacks and not args.fallbacks:
+        fallbacks = list(cfg.get("fallbacks") or [])
+    repo_dir = args.repo if args.repo else str(cfg.get("repo_dir") or "")
+    mem_mb = args.mem_avail_mb if args.mem_avail_mb is not None else _detect_mem_avail_mb()
+    meta_obj: Dict[str, Any] = {}
+    if args.meta_json:
+        try:
+            parsed_meta = json.loads(args.meta_json)
+            if isinstance(parsed_meta, dict):
+                meta_obj = parsed_meta
+        except ValueError:
+            raise BoardError("Invalid JSON for --meta-json.", 400)
+
+    join_code = (args.join_code or "").strip()
+    wait_sec = 0 if args.once else max(0, int(args.wait))
+    poll_interval = max(0.2, float(args.poll_interval))
+    now = time.time()
+
+    active: List[Dict[str, Any]] = []
+    if not join_code and pending_path.is_file():
+        try:
+            saved = json.loads(pending_path.read_text(encoding="utf-8"))
+            if isinstance(saved, dict) and saved.get("worker_id") == worker_id:
+                for item in saved.get("pending") or []:
+                    if (
+                        isinstance(item, dict)
+                        and item.get("url")
+                        and item.get("request_id")
+                        and item.get("claim_secret")
+                        and float(item.get("expires_at") or 0) > now + 5
+                    ):
+                        if not args.url or item["url"].rstrip("/") == args.url.rstrip("/"):
+                            active.append(item)
+        except (OSError, ValueError):
+            active = []
+
+    def _finish_approved(board_url: str, res: Dict[str, Any]) -> int:
+        final_roles = list(res.get("roles") or roles)
+        final_fb = list(res.get("fallbacks") or fallbacks)
+        final_harness = str(res.get("harness") or harness)
+        final_wid = str(res.get("worker_id") or worker_id)
+        written = _save_enrolled_worker_config(
+            config_path,
+            board_url=board_url,
+            token=str(res["token"]),
+            worker_id=final_wid,
+            roles=final_roles,
+            fallbacks=final_fb,
+            harness=final_harness,
+            repo_dir=repo_dir,
+        )
+        try:
+            pending_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        summary = {
+            "status": "approved",
+            "board_url": board_url.rstrip("/"),
+            "worker_id": final_wid,
+            "roles": final_roles,
+            "fallbacks": final_fb,
+            "harness": final_harness,
+            "token_prefix": str(res.get("token_prefix") or str(res["token"])[:12]),
+            "config_path": str(written),
+        }
+        if args.as_json:
+            print(json.dumps(summary, indent=2))
+        else:
+            print(
+                f"✓ Enrolled worker '{final_wid}' on {summary['board_url']} "
+                f"(roles={','.join(final_roles)}, token={summary['token_prefix']}…)"
+            )
+            print(f"  Saved worker config (0600): {written}")
+        return 0
+
+    def _poll_active() -> Optional[int]:
+        still_pending: List[Dict[str, Any]] = []
+        denied_msgs: List[str] = []
+        for entry in active:
+            client = HTTPClient(entry["url"], "")
+            try:
+                res = client._req(
+                    "POST",
+                    f"/api/workers/enroll/{quote(entry['request_id'], safe='')}/poll",
+                    {"claim_secret": entry["claim_secret"]},
+                )
+            except BoardError as exc:
+                if exc.status_code in (404, 410):
+                    continue
+                still_pending.append(entry)
+                continue
+            st = res.get("status")
+            if st == "approved" and res.get("token"):
+                return _finish_approved(entry["url"], res)
+            if st == "denied":
+                denied_msgs.append(f"{entry['url']}: {res.get('reason', 'denied')}")
+                continue
+            if st == "pending":
+                entry["expires_at"] = time.time() + int(res.get("expires_in_sec") or 60)
+                still_pending.append(entry)
+        active[:] = still_pending
+        if denied_msgs and not active:
+            try:
+                pending_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if args.as_json:
+                print(json.dumps({"status": "denied", "reasons": denied_msgs}, indent=2))
+            else:
+                print(f"Enrollment denied: {'; '.join(denied_msgs)}", file=sys.stderr)
+            return 1
+        return None
+
+    if active:
+        done = _poll_active()
+        if done is not None:
+            return done
+
+    if not active:
+        target_boards: List[Dict[str, Any]] = []
+        if args.url:
+            target_boards.append({"url": args.url.rstrip("/"), "board_name": args.url.rstrip("/"), "enrollment_enabled": True, "source": "manual"})
+        else:
+            discovered = discover_boards(
+                http_port=args.port,
+                discovery_port=args.discovery_port,
+                include_localhost=not args.no_localhost,
+                include_lan=not args.no_lan,
+                include_tailscale=not args.no_tailscale,
+                timeout=args.timeout,
+            )
+            target_boards = [b for b in discovered if b.get("enrollment_enabled")]
+
+        if not target_boards:
+            msg = "No agent-board servers with enrollment enabled found on the network."
+            if args.as_json:
+                print(json.dumps({"status": "no_boards", "message": msg}, indent=2))
+            else:
+                print(msg, file=sys.stderr)
+            return 0 if args.once else 1
+
+        knock_payload: Dict[str, Any] = {
+            "worker_id": worker_id,
+            "hostname": hostname,
+            "harness": harness,
+            "roles": roles,
+            "fallbacks": fallbacks,
+            "agent_type": "cli",
+            "mem_avail_mb": mem_mb,
+            "meta": meta_obj,
+            "repo_dir": repo_dir,
+        }
+        if join_code:
+            knock_payload["join_code"] = join_code
+        knock_errors: List[str] = []
+        for board_info in target_boards:
+            url = str(board_info["url"]).rstrip("/")
+            client = HTTPClient(url, "")
+            try:
+                res = client._req("POST", "/api/workers/enroll", knock_payload)
+            except BoardError as exc:
+                knock_errors.append(f"{url}: {exc}")
+                continue
+            if res.get("status") == "approved" and res.get("token"):
+                return _finish_approved(url, res)
+            if res.get("status") == "pending" and res.get("request_id") and res.get("claim_secret"):
+                active.append(
+                    {
+                        "url": url,
+                        "board_name": board_info.get("board_name") or url,
+                        "request_id": res["request_id"],
+                        "code": res.get("code", ""),
+                        "claim_secret": res["claim_secret"],
+                        "expires_at": time.time() + int(res.get("expires_in_sec") or 600),
+                    }
+                )
+                if not args.as_json:
+                    print(
+                        f"Knocked on {url} ({board_info.get('board_name') or url}) — "
+                        f"verification code: {res.get('code', '')} (approve in Board UI → Workers)",
+                        flush=True,
+                    )
+
+        if not active:
+            err_detail = "; ".join(knock_errors) or "Unable to submit enrollment request."
+            raise BoardError(err_detail, 503)
+
+    if wait_sec <= 0:
+        write_secure_json(pending_path, {"worker_id": worker_id, "pending": active})
+        pub_pending = [
+            {
+                "url": p["url"],
+                "board_name": p.get("board_name") or p["url"],
+                "request_id": p["request_id"],
+                "code": p.get("code", ""),
+                "expires_in_sec": max(0, int(float(p.get("expires_at") or 0) - time.time())),
+            }
+            for p in active
+        ]
+        if args.as_json:
+            print(json.dumps({"status": "pending", "worker_id": worker_id, "pending": pub_pending}, indent=2))
+        else:
+            for p in pub_pending:
+                print(f"Waiting for approval on {p['url']} (code: {p['code']}, expires in {p['expires_in_sec']}s)")
+        return 0
+
+    deadline = time.monotonic() + wait_sec
+    write_secure_json(pending_path, {"worker_id": worker_id, "pending": active})
+    while active and time.monotonic() < deadline:
+        time.sleep(min(poll_interval, max(0.05, deadline - time.monotonic())))
+        done = _poll_active()
+        if done is not None:
+            return done
+
+    if active:
+        write_secure_json(pending_path, {"worker_id": worker_id, "pending": active})
+        if args.as_json:
+            print(
+                json.dumps(
+                    {
+                        "status": "timeout",
+                        "worker_id": worker_id,
+                        "pending": [
+                            {"url": p["url"], "request_id": p["request_id"], "code": p.get("code", "")}
+                            for p in active
+                        ],
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(f"Timed out after {wait_sec}s waiting for board approval.", file=sys.stderr)
+        return 1
+    return 1
+
+
 def _print_issued_token(
     token: str, board_url: str, roles: str, harness: str, label: str, advisor: bool = False
 ) -> None:
@@ -561,6 +864,43 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_unarch.add_argument("--note", default="")
     sub.add_parser("doctor", help="Run environment, config, and connectivity diagnostics (redacts secrets)")
 
+    sp_disc = sub.add_parser("discover", help="Probe localhost, LAN, and Tailscale peers for agent-board servers")
+    sp_disc.add_argument("--port", type=int, default=int(os.environ.get("AGENT_BOARD_PORT", str(DEFAULT_HTTP_PORT))))
+    sp_disc.add_argument("--discovery-port", type=int, default=int(os.environ.get("AGENT_BOARD_DISCOVERY_PORT", str(DEFAULT_DISCOVERY_PORT))))
+    sp_disc.add_argument("--no-localhost", action="store_true")
+    sp_disc.add_argument("--no-lan", action="store_true")
+    sp_disc.add_argument("--no-tailscale", action="store_true")
+    sp_disc.add_argument("--timeout", type=float, default=0.9)
+
+    sp_enr = sub.add_parser("enroll", help="Discover a board (or use --url + --join-code) and obtain a scoped worker token")
+    sp_enr.add_argument("--join-code", default="", help="Optional one-time worker join code (for HTTPS/tunnel boards)")
+    sp_enr.add_argument("--worker-id", default="", help="Worker ID (default: <hostname>-<harness>)")
+    sp_enr.add_argument("--hostname", default="", help="Host name reported to the board")
+    sp_enr.add_argument("--harness", default="", help="Worker harness (agy, claude, codex, aider, opencode, muse, custom)")
+    sp_enr.add_argument("--role", "--roles", dest="roles", default="", help="Requested primary lane(s), comma-separated")
+    sp_enr.add_argument("--fallbacks", default="", help="Requested fallback lane(s), comma-separated")
+    sp_enr.add_argument("--repo", default="", help="Default repo path for worker.json")
+    sp_enr.add_argument("--mem-avail-mb", type=int, default=None)
+    sp_enr.add_argument("--meta-json", default="")
+    sp_enr.add_argument("--port", type=int, default=int(os.environ.get("AGENT_BOARD_PORT", str(DEFAULT_HTTP_PORT))))
+    sp_enr.add_argument("--discovery-port", type=int, default=int(os.environ.get("AGENT_BOARD_DISCOVERY_PORT", str(DEFAULT_DISCOVERY_PORT))))
+    sp_enr.add_argument("--no-localhost", action="store_true")
+    sp_enr.add_argument("--no-lan", action="store_true")
+    sp_enr.add_argument("--no-tailscale", action="store_true")
+    sp_enr.add_argument("--timeout", type=float, default=0.9)
+    sp_enr.add_argument("--config", default="", help="Output path for worker.json (default: ~/.config/agent-board/worker.json)")
+    sp_enr.add_argument("--wait", type=int, default=300, help="Seconds to wait for approval (default 300; 0 for single tick)")
+    sp_enr.add_argument("--once", action="store_true", help="Non-blocking single knock/poll tick (for systemd timers)")
+    sp_enr.add_argument("--poll-interval", type=float, default=2.5, help="Seconds between enrollment polls")
+
+    sp_jc = sub.add_parser("join-code", help="Mint a one-time worker join code on a remote board (admin HTTP)")
+    sp_jc.add_argument("--roles", default="general", help="Primary lane(s) for the joining worker")
+    sp_jc.add_argument("--fallbacks", default="", help="Fallback lane(s) for the joining worker")
+    sp_jc.add_argument("--harness", default="", help="Optional harness override (agy, claude, codex, ...)")
+    sp_jc.add_argument("--label", default="", help="Optional worker ID / token label")
+    sp_jc.add_argument("--ttl-minutes", type=int, default=15, help="Minutes until join code expires (default 15)")
+    sp_jc.add_argument("--require-approval", action="store_true", help="Queue worker in Pending Requests even after join code")
+
     sp_mig = sub.add_parser("migrate", help="Apply pending SQLite schema migrations")
     sp_mig.add_argument("--dry-run", action="store_true", help="Show pending migrations without modifying the database")
 
@@ -719,6 +1059,62 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(json.dumps(res_b, indent=2))
             else:
                 print(f"OK: {label}. {detail}")
+            return 0
+
+        if args.cmd == "discover":
+            extra = [args.url] if args.url else None
+            boards = discover_boards(
+                http_port=args.port,
+                discovery_port=args.discovery_port,
+                include_localhost=not args.no_localhost,
+                include_lan=not args.no_lan,
+                include_tailscale=not args.no_tailscale,
+                extra_urls=extra,
+                timeout=args.timeout,
+            )
+            if args.as_json:
+                print(json.dumps(boards, indent=2))
+            elif not boards:
+                print("No agent-board servers found on localhost, LAN, or Tailscale.")
+            else:
+                for b in boards:
+                    enr = "enroll=on" if b.get("enrollment_enabled") else "enroll=off"
+                    print(
+                        f"{b['url']}  name={b.get('board_name', '')}  "
+                        f"source={b.get('source', '')}  v{b.get('version', '')}  {enr}"
+                    )
+            return 0
+
+        if args.cmd == "enroll":
+            return _run_enroll(args, cfg)
+
+        if args.cmd == "join-code":
+            if not args.url:
+                raise BoardError("join-code requires --url (or AGENT_BOARD_URL) pointing to a running board server.", 400)
+            client = HTTPClient(args.url, args.token)
+            res = client._req(
+                "POST",
+                "/api/workers/join-codes",
+                {
+                    "roles": args.roles,
+                    "fallbacks": args.fallbacks,
+                    "harness": args.harness,
+                    "label": args.label,
+                    "ttl_minutes": args.ttl_minutes,
+                    "require_approval": bool(args.require_approval),
+                },
+            )
+            if args.as_json:
+                print(json.dumps(res, indent=2))
+            else:
+                burl = res.get("board_url") or args.url.rstrip("/")
+                print(res["code"])
+                print()
+                print("# Run on the worker machine (expires in " + str(res.get("expires_in_sec", 900) // 60) + "m):")
+                cmd = f"agent-worker --enroll --url {shlex.quote(burl)} --join-code {shlex.quote(res['code'])}"
+                if args.label:
+                    cmd += f" --worker-id {shlex.quote(args.label)}"
+                print(cmd)
             return 0
 
         if args.cmd == "doctor":
