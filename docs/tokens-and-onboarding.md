@@ -69,6 +69,24 @@ ssh user@worker-host 'chmod 600 ~/.config/agent-board/worker.token'
 rm -f /tmp/worker.token
 ```
 
+### E. Zero-Token LAN / Tailscale Discovery & One-Time Worker Join Codes (Recommended)
+Workers can onboard without ever copying or pasting a raw `abt_*` token:
+
+- **Same-net (localhost / LAN / Tailscale):** Start the worker in auto-enroll mode and approve it in **Workers → Pending Worker Requests**:
+  ```bash
+  agent-board discover
+  agent-worker --enroll
+  # Or install a systemd timer worker with no --url / --token:
+  bash worker-install.sh --auto-enroll --worker-id "dev-agy" --role "backend" --harness "agy"
+  ```
+- **HTTPS / Cloudflare Tunnel boards (`https://board.yourdomain.com`):** In **Workers → + Worker Join Code** (or `agent-board join-code --roles backend,general --label gateway`), mint a single-use 15-minute `JOIN-XXXX-XXXX` code and run:
+  ```bash
+  agent-worker --enroll --url "https://board.yourdomain.com" --join-code "JOIN-XXXX-XXXX" --worker-id "gateway"
+  ```
+- **One-click config downloads:** When manually minting a token in **Workers → + Add Worker / Connect Agent**, use the client-side **Download `worker.json`**, **Download `mcp.json`**, or **Download `.env`** buttons.
+
+> **Security guardrails:** Direct unauthenticated knocks are restricted to private/LAN/Tailscale peers (reverse-proxy headers rejected by default). Both pending approvals and join codes strictly mint **non-admin, non-human** scoped worker tokens; plaintext handoff secrets live in RAM only and are purged immediately on delivery.
+
 ---
 
 ## 3. Onboarding Matrix by Agent Surface
@@ -186,12 +204,12 @@ Use the Web UI (**Workers → + Add Worker / Connect Agent**) and select the IDE
 | :--- | :--- | :--- |
 | **Scoped Token Minting & Per-Surface Catalog** | Available in Web UI (**+ Add Worker / Connect Agent**) & CLI (`token issue`) | Expand `AGENT_CATALOG` with explicit entries for `hermes`, `chatgpt` / `dot`, native `claude mcp add` / `codex mcp add` commands, `agy` CLI/TUI vs `agy-ide` GUI configs, and `.env` bot snippets |
 | **QR Code Delivery to Phone / Tablet** | Terminal `qrencode -t ANSIUTF8` workaround | **In-UI Client-Side SVG QR Code** rendered directly inside the **Add Worker** modal after minting (zero-dependency pure-JS SVG; raw secret never leaves the browser) + `agent-board token issue --qr` Unicode half-block terminal output |
-| **Config File Generation** | Copy-to-clipboard JSON / bash snippets | **One-click `Blob` file downloads** (`worker.json`, `mcp.json`, `.env`) pre-populated with URL, token, and role |
-| **Web Admin Token Mint / Rotation** | CLI-only (`token issue --admin --harness web-ui --label web-admin`) | Explicit **Mint Web Admin Token** button in the admin **Tokens** card behind a confirmation dialog so operators never need SSH to add/rotate a browser token |
-| **Zero-Paste Mobile / Headless Pairing** | Password manager sync or Taildrop / QR | **Single-use 60-second Device Pairing (`POST /api/auth/pair`)**: mint a token into an ephemeral 6-character code or one-tap QR URL exchanged once over HTTPS |
+| **Config File Generation** | One-click client-side `Blob` downloads (`worker.json`, `mcp.json`, `.env`) in **+ Add Worker** | Expand templates for additional harnesses as needed |
+| **Web Admin Token Mint / Rotation** | CLI (`token invite`) + UI (**+ Invite Approver**) for human approver links | Optional key rotation helper |
+| **Zero-Paste Worker & Headless Pairing** | LAN/Tailscale discovery + **Pending Worker Requests** UI approval + HTTPS **Worker Join Codes** (`POST /api/workers/join-codes`) | Optional QR display for join codes |
 
 ---
 
 Created by **JLC** ([johnnylehane.com](https://johnnylehane.com))
 
-*Assisted by Google Antigravity (Gemini 4 Neon) · 2026-12-12 · Ref: GBK-db6f650a*
+*Assisted by Google Antigravity (Gemini 4 Neon (High)) · 2026-12-14 · Ref: UNK-197513ba*

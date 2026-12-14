@@ -1,0 +1,953 @@
+#!/usr/bin/env python3
+"""board/discovery.py — Zero-dependency LAN/Tailscale board discovery & server-managed worker enrollment.
+
+Allows workers on the same private network (localhost, LAN, or Tailscale tailnet) to:
+  1. Probe for running agent-board instances without pre-configured URLs or tokens.
+  2. Knock (`POST /api/workers/enroll`) with host telemetry and an ephemeral server-issued
+     claim secret, appearing in the Board UI under Pending Workers.
+  3. Receive a newly minted, scoped `abt_*` token exactly once upon admin approval
+     (or optional trusted-net auto-approval), saving `~/.config/agent-board/worker.json` (0600).
+
+Security guarantees:
+  - Plaintext `abt_*` tokens are never written to server disk; they live in RAM only for the
+    brief one-time handoff window (default 120s) and are immediately purged after delivery.
+  - Enrollment endpoints reject proxied / public-internet requests by default (private/loopback/
+    Tailscale CGNAT peers only unless `allow_remote=True`).
+  - Claim secrets are hashed with SHA-256 and verified via `hmac.compare_digest`.
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import secrets
+import shutil
+import socket
+import subprocess
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+from board import __version__
+from board.store import BoardError, BoardStore
+from board.tokens import issue_token
+
+DISCOVERY_MAGIC_REQ = "agent-board-discover-v1"
+DISCOVERY_MAGIC_RESP = "agent-board-beacon-v1"
+DEFAULT_HTTP_PORT = 8731
+DEFAULT_DISCOVERY_PORT = 8732
+
+_PRIVATE_V4_NETS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),  # Tailscale / RFC 6598 CGNAT
+)
+_PRIVATE_V6_NETS = (
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+)
+_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+def _sha256(val: str) -> str:
+    return hashlib.sha256(val.encode("utf-8")).hexdigest()
+
+
+def _make_verify_code() -> str:
+    a = "".join(secrets.choice(_CODE_ALPHABET) for _ in range(3))
+    b = "".join(secrets.choice(_CODE_ALPHABET) for _ in range(3))
+    return f"{a}-{b}"
+
+
+def _make_join_code() -> str:
+    a = "".join(secrets.choice(_CODE_ALPHABET) for _ in range(4))
+    b = "".join(secrets.choice(_CODE_ALPHABET) for _ in range(4))
+    return f"JOIN-{a}-{b}"
+
+
+def _normalize_join_code(raw: str) -> str:
+    return "".join(ch for ch in (raw or "").upper() if ch.isalnum())
+
+
+def default_worker_config_path() -> Path:
+    cfg_env = os.environ.get("AGENT_BOARD_CONFIG")
+    if cfg_env:
+        return Path(cfg_env)
+    xdg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    return xdg / "agent-board" / "worker.json"
+
+
+def default_pending_enroll_path(config_path: Optional[Path] = None) -> Path:
+    base = (config_path or default_worker_config_path()).parent
+    return base / "enroll-pending.json"
+
+
+def write_secure_json(path: Path, data: Dict[str, Any]) -> Path:
+    """Atomically write a JSON object to disk with 0600 permissions."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return path
+
+
+def is_private_client(
+    client_ip: str,
+    headers: Optional[Mapping[str, Any]] = None,
+    allow_remote: bool = False,
+) -> bool:
+    """Return True if request originates directly from loopback, LAN, or Tailscale CGNAT."""
+    if allow_remote:
+        return True
+    if headers:
+        for hdr in ("X-Forwarded-For", "CF-Connecting-IP", "Forwarded"):
+            if headers.get(hdr):
+                return False
+    raw = (client_ip or "").strip()
+    if not raw:
+        return False
+    # Strip IPv6 zone ID if present (e.g. fe80::1%eth0)
+    if "%" in raw:
+        raw = raw.split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(raw)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv4Address):
+        return any(ip in net for net in _PRIVATE_V4_NETS)
+    return any(ip in net for net in _PRIVATE_V6_NETS)
+
+
+class EnrollmentManager:
+    """Thread-safe, in-memory registry for worker enrollment requests and one-time token handoffs."""
+
+    def __init__(
+        self,
+        pending_ttl_sec: int = 600,
+        handoff_ttl_sec: int = 120,
+        denied_ttl_sec: int = 60,
+        max_pending: int = 32,
+        auto_approve: bool = False,
+    ) -> None:
+        self.pending_ttl_sec = max(30, int(pending_ttl_sec))
+        self.handoff_ttl_sec = max(15, int(handoff_ttl_sec))
+        self.denied_ttl_sec = max(10, int(denied_ttl_sec))
+        self.max_pending = max(1, int(max_pending))
+        self.auto_approve = bool(auto_approve)
+        self._lock = threading.Lock()
+        self._requests: Dict[str, Dict[str, Any]] = {}
+        self._join_codes: Dict[str, Dict[str, Any]] = {}
+
+    def _purge_locked(self, now: Optional[float] = None) -> None:
+        ts = time.time() if now is None else now
+        expired = [rid for rid, rec in self._requests.items() if ts >= float(rec.get("expires_at", 0))]
+        for rid in expired:
+            rec = self._requests.pop(rid, None)
+            if rec is not None:
+                rec.pop("handoff_token", None)
+        expired_jc = [cid for cid, jc in self._join_codes.items() if ts >= float(jc.get("expires_at", 0))]
+        for cid in expired_jc:
+            self._join_codes.pop(cid, None)
+
+    def create_join_code(
+        self,
+        *,
+        roles: List[str] | str = "general",
+        fallbacks: Optional[List[str] | str] = None,
+        harness: str = "",
+        label: str = "",
+        ttl_sec: int = 900,
+        require_approval: bool = False,
+        created_by: str = "",
+    ) -> Dict[str, Any]:
+        """Mint a single-use worker join code (safe over HTTPS/tunnels; strictly non-human, non-admin)."""
+        if isinstance(roles, str):
+            role_list = [r.strip() for r in roles.split(",") if r.strip()]
+        else:
+            role_list = [str(r).strip() for r in roles if str(r).strip()]
+        if not role_list:
+            role_list = ["general"]
+        if fallbacks is None:
+            fb_list: List[str] = []
+        elif isinstance(fallbacks, str):
+            fb_list = [r.strip() for r in fallbacks.split(",") if r.strip()]
+        else:
+            fb_list = [str(r).strip() for r in fallbacks if str(r).strip()]
+
+        ttl = max(60, min(86400, int(ttl_sec)))
+        now = time.time()
+        raw_code = _make_join_code()
+        code_id = "wjc_" + secrets.token_hex(6)
+        rec = {
+            "id": code_id,
+            "code_hash": _sha256(_normalize_join_code(raw_code)),
+            "roles": role_list,
+            "fallbacks": fb_list,
+            "harness": (harness or "").strip()[:64],
+            "label": (label or "").strip()[:128],
+            "require_approval": bool(require_approval),
+            "created_by": (created_by or "").strip()[:128],
+            "created_at": now,
+            "expires_at": now + ttl,
+        }
+        with self._lock:
+            self._purge_locked(now)
+            if len(self._join_codes) >= self.max_pending:
+                raise BoardError("Too many active worker join codes. Revoke unused ones first.", 429)
+            self._join_codes[code_id] = rec
+
+        return {
+            "id": code_id,
+            "code": raw_code,
+            "roles": role_list,
+            "fallbacks": fb_list,
+            "harness": rec["harness"],
+            "label": rec["label"],
+            "require_approval": rec["require_approval"],
+            "expires_in_sec": ttl,
+            "created_by": rec["created_by"],
+        }
+
+    def list_join_codes(self) -> List[Dict[str, Any]]:
+        now = time.time()
+        with self._lock:
+            self._purge_locked(now)
+            out = [
+                {
+                    "id": jc["id"],
+                    "roles": list(jc["roles"]),
+                    "fallbacks": list(jc["fallbacks"]),
+                    "harness": jc["harness"],
+                    "label": jc["label"],
+                    "require_approval": bool(jc["require_approval"]),
+                    "created_by": jc["created_by"],
+                    "created_at": int(jc["created_at"]),
+                    "expires_in_sec": max(0, int(jc["expires_at"] - now)),
+                }
+                for jc in self._join_codes.values()
+            ]
+        out.sort(key=lambda r: r["created_at"], reverse=True)
+        return out
+
+    def revoke_join_code(self, code_id: str) -> bool:
+        with self._lock:
+            self._purge_locked()
+            return self._join_codes.pop(code_id, None) is not None
+
+    def redeem_join_code(
+        self,
+        raw_code: str,
+        *,
+        worker_id: str,
+        hostname: str = "unknown",
+        harness: str = "custom",
+        agent_type: str = "cli",
+        mem_avail_mb: Optional[int] = None,
+        meta: Optional[Dict[str, Any]] = None,
+        client_ip: str = "",
+        repo_dir: str = "",
+        tokens_path: Path,
+        store: Optional[BoardStore] = None,
+        board_url: str = "",
+    ) -> Dict[str, Any]:
+        """Redeem a single-use worker join code (safe over HTTPS). Never mints admin or human tokens."""
+        norm = _normalize_join_code(raw_code)
+        if len(norm) < 8:
+            raise BoardError("Invalid or expired worker join code.", 403)
+        digest = _sha256(norm)
+        now = time.time()
+        matched: Optional[Dict[str, Any]] = None
+        with self._lock:
+            self._purge_locked(now)
+            for cid, jc in list(self._join_codes.items()):
+                if hmac.compare_digest(str(jc.get("code_hash", "")), digest):
+                    matched = self._join_codes.pop(cid)
+                    break
+        if matched is None:
+            raise BoardError("Invalid or expired worker join code.", 403)
+
+        eff_wid = (worker_id or matched.get("label") or "").strip()
+        if not eff_wid:
+            raise BoardError("worker_id is required for enrollment.", 400)
+        eff_harness = (matched.get("harness") or harness or "custom").strip()
+        eff_roles = list(matched["roles"])
+        eff_fb = list(matched["fallbacks"])
+        eff_label = (matched.get("label") or eff_wid).strip()
+
+        if matched.get("require_approval"):
+            return self.create_request(
+                worker_id=eff_wid,
+                hostname=hostname,
+                harness=eff_harness,
+                requested_roles=eff_roles,
+                requested_fallbacks=eff_fb,
+                agent_type=agent_type,
+                mem_avail_mb=mem_avail_mb,
+                meta=meta,
+                client_ip=client_ip,
+                repo_dir=repo_dir,
+                tokens_path=tokens_path,
+                store=store,
+                board_url=board_url,
+            )
+
+        token_roles = list(dict.fromkeys(eff_roles + eff_fb))
+        minted = issue_token(
+            roles=token_roles,
+            harness=eff_harness,
+            label=eff_label,
+            admin=False,
+            human=False,
+            path=tokens_path,
+        )
+        if store is not None:
+            try:
+                store.worker_heartbeat(
+                    worker_id=eff_wid,
+                    hostname=(hostname or "unknown").strip()[:128],
+                    harness=eff_harness,
+                    roles=eff_roles,
+                    fallbacks=eff_fb,
+                    status="idle",
+                    last_action="Enrolled via one-time join code",
+                    mem_avail_mb=mem_avail_mb,
+                    agent_type=agent_type,
+                    meta=dict(meta) if isinstance(meta, dict) else {},
+                )
+            except Exception:
+                pass
+        return {
+            "status": "approved",
+            "worker_id": eff_wid,
+            "token": minted["token"],
+            "token_prefix": minted["record"]["prefix"],
+            "roles": eff_roles,
+            "fallbacks": eff_fb,
+            "harness": eff_harness,
+            "board_url": board_url.rstrip("/") if board_url else "",
+        }
+
+    @staticmethod
+    def _public_view(rec: Dict[str, Any], now: float) -> Dict[str, Any]:
+        return {
+            "request_id": rec["request_id"],
+            "code": rec["code"],
+            "status": rec["status"],
+            "worker_id": rec["worker_id"],
+            "hostname": rec["hostname"],
+            "client_ip": rec["client_ip"],
+            "harness": rec["harness"],
+            "agent_type": rec["agent_type"],
+            "requested_roles": list(rec["requested_roles"]),
+            "requested_fallbacks": list(rec["requested_fallbacks"]),
+            "mem_avail_mb": rec.get("mem_avail_mb"),
+            "meta": dict(rec.get("meta") or {}),
+            "repo_dir": rec.get("repo_dir", ""),
+            "created_at": int(rec["created_at"]),
+            "last_seen_at": int(rec["last_seen_at"]),
+            "age_sec": max(0, int(now - rec["created_at"])),
+            "expires_in_sec": max(0, int(rec["expires_at"] - now)),
+            "assigned_roles": list(rec.get("assigned_roles") or []),
+            "assigned_fallbacks": list(rec.get("assigned_fallbacks") or []),
+            "token_prefix": rec.get("token_prefix", ""),
+            "reason": rec.get("reason", ""),
+        }
+
+    def create_request(
+        self,
+        worker_id: str,
+        hostname: str = "unknown",
+        harness: str = "custom",
+        requested_roles: Optional[List[str]] = None,
+        requested_fallbacks: Optional[List[str]] = None,
+        agent_type: str = "cli",
+        mem_avail_mb: Optional[int] = None,
+        meta: Optional[Dict[str, Any]] = None,
+        client_ip: str = "",
+        repo_dir: str = "",
+        *,
+        tokens_path: Optional[Path] = None,
+        store: Optional[BoardStore] = None,
+        board_url: str = "",
+    ) -> Dict[str, Any]:
+        wid = (worker_id or "").strip()
+        if not wid:
+            raise BoardError("worker_id is required for enrollment.", 400)
+        if len(wid) > 128:
+            raise BoardError("worker_id must be <= 128 characters.", 400)
+        roles = [str(r).strip() for r in (requested_roles or ["general"]) if str(r).strip()] or ["general"]
+        fallbacks = [str(r).strip() for r in (requested_fallbacks or []) if str(r).strip()]
+        now = time.time()
+
+        with self._lock:
+            self._purge_locked(now)
+            # Deduplicate any existing pending request for the same worker_id + client_ip
+            stale_same = [
+                rid
+                for rid, r in self._requests.items()
+                if r.get("status") == "pending"
+                and r.get("worker_id") == wid
+                and r.get("client_ip") == client_ip
+            ]
+            for rid in stale_same:
+                self._requests.pop(rid, None)
+
+            pending_count = sum(1 for r in self._requests.values() if r.get("status") == "pending")
+            if pending_count >= self.max_pending:
+                raise BoardError("Too many pending worker enrollment requests. Approve or deny existing ones first.", 429)
+
+            request_id = "enr_" + secrets.token_hex(8)
+            claim_secret = "ecs_" + secrets.token_hex(24)
+            code = _make_verify_code()
+            rec: Dict[str, Any] = {
+                "request_id": request_id,
+                "code": code,
+                "claim_secret_hash": _sha256(claim_secret),
+                "status": "pending",
+                "worker_id": wid,
+                "hostname": (hostname or "unknown").strip()[:128],
+                "client_ip": (client_ip or "").strip()[:64],
+                "harness": (harness or "custom").strip()[:64],
+                "agent_type": (agent_type or "cli").strip()[:32],
+                "requested_roles": roles,
+                "requested_fallbacks": fallbacks,
+                "mem_avail_mb": mem_avail_mb,
+                "meta": dict(meta) if isinstance(meta, dict) else {},
+                "repo_dir": (repo_dir or "").strip()[:512],
+                "created_at": now,
+                "last_seen_at": now,
+                "expires_at": now + self.pending_ttl_sec,
+            }
+            self._requests[request_id] = rec
+
+        if self.auto_approve and tokens_path is not None:
+            approved = self.approve_request(
+                request_id,
+                roles=roles,
+                fallbacks=fallbacks,
+                harness=rec["harness"],
+                label=wid,
+                tokens_path=tokens_path,
+                store=store,
+                board_url=board_url,
+            )
+            polled = self.poll_request(request_id, claim_secret)
+            polled["request_id"] = request_id
+            polled["code"] = code
+            polled["auto_approved"] = True
+            polled["token_prefix"] = approved.get("token_prefix", polled.get("token_prefix", ""))
+            return polled
+
+        return {
+            "request_id": request_id,
+            "code": code,
+            "claim_secret": claim_secret,
+            "status": "pending",
+            "worker_id": wid,
+            "expires_in_sec": self.pending_ttl_sec,
+            "poll_interval_sec": 3,
+        }
+
+    def list_pending(self) -> List[Dict[str, Any]]:
+        now = time.time()
+        with self._lock:
+            self._purge_locked(now)
+            items = [
+                self._public_view(r, now)
+                for r in self._requests.values()
+                if r.get("status") == "pending"
+            ]
+        items.sort(key=lambda r: r["created_at"], reverse=True)
+        return items
+
+    def pending_count(self) -> int:
+        now = time.time()
+        with self._lock:
+            self._purge_locked(now)
+            return sum(1 for r in self._requests.values() if r.get("status") == "pending")
+
+    def approve_request(
+        self,
+        request_id: str,
+        *,
+        roles: Optional[List[str] | str] = None,
+        fallbacks: Optional[List[str] | str] = None,
+        harness: Optional[str] = None,
+        label: Optional[str] = None,
+        admin: bool = False,
+        tokens_path: Path,
+        store: Optional[BoardStore] = None,
+        board_url: str = "",
+    ) -> Dict[str, Any]:
+        now = time.time()
+        with self._lock:
+            self._purge_locked(now)
+            rec = self._requests.get(request_id)
+            if not rec:
+                raise BoardError(f"Enrollment request '{request_id}' not found or expired.", 404)
+            if rec.get("status") != "pending":
+                raise BoardError(f"Enrollment request '{request_id}' is already {rec.get('status')}.", 409)
+
+            if roles is None:
+                assigned_roles = list(rec["requested_roles"])
+            elif isinstance(roles, str):
+                assigned_roles = [r.strip() for r in roles.split(",") if r.strip()]
+            else:
+                assigned_roles = [str(r).strip() for r in roles if str(r).strip()]
+            if not assigned_roles:
+                assigned_roles = ["general"]
+
+            if fallbacks is None:
+                assigned_fallbacks = list(rec["requested_fallbacks"])
+            elif isinstance(fallbacks, str):
+                assigned_fallbacks = [r.strip() for r in fallbacks.split(",") if r.strip()]
+            else:
+                assigned_fallbacks = [str(r).strip() for r in fallbacks if str(r).strip()]
+
+            eff_harness = (harness or rec["harness"] or "custom").strip()
+            eff_label = (label if label is not None else rec["worker_id"]).strip() or rec["worker_id"]
+
+            # Grant token scopes covering both primary roles and fallbacks.
+            # Worker enrollment strictly mints non-admin, non-human worker tokens.
+            token_roles = list(dict.fromkeys(assigned_roles + assigned_fallbacks))
+            minted = issue_token(
+                roles=token_roles,
+                harness=eff_harness,
+                label=eff_label,
+                admin=False,
+                human=False,
+                path=tokens_path,
+            )
+
+            rec["status"] = "approved"
+            rec["assigned_roles"] = assigned_roles
+            rec["assigned_fallbacks"] = assigned_fallbacks
+            rec["harness"] = eff_harness
+            rec["label"] = eff_label
+            rec["token_prefix"] = minted["record"]["prefix"]
+            rec["handoff_token"] = minted["token"]
+            rec["board_url"] = board_url.rstrip("/") if board_url else ""
+            rec["expires_at"] = now + self.handoff_ttl_sec
+            rec["last_seen_at"] = now
+
+            worker_id = rec["worker_id"]
+            hostname = rec["hostname"]
+            agent_type = rec["agent_type"]
+            mem_avail_mb = rec.get("mem_avail_mb")
+            meta = dict(rec.get("meta") or {})
+            prefix = minted["record"]["prefix"]
+
+        if store is not None:
+            try:
+                store.worker_heartbeat(
+                    worker_id=worker_id,
+                    hostname=hostname,
+                    harness=eff_harness,
+                    roles=assigned_roles,
+                    fallbacks=assigned_fallbacks,
+                    status="idle",
+                    last_action="Enrolled via board approval",
+                    mem_avail_mb=mem_avail_mb,
+                    agent_type=agent_type,
+                    meta=meta,
+                )
+            except Exception:
+                pass
+
+        return {
+            "ok": True,
+            "request_id": request_id,
+            "worker_id": worker_id,
+            "token_prefix": prefix,
+            "roles": assigned_roles,
+            "fallbacks": assigned_fallbacks,
+            "harness": eff_harness,
+            "label": eff_label,
+            "handoff_ttl_sec": self.handoff_ttl_sec,
+        }
+
+    def deny_request(self, request_id: str, reason: str = "Denied by board administrator") -> Dict[str, Any]:
+        now = time.time()
+        with self._lock:
+            self._purge_locked(now)
+            rec = self._requests.get(request_id)
+            if not rec:
+                raise BoardError(f"Enrollment request '{request_id}' not found or expired.", 404)
+            if rec.get("status") != "pending":
+                raise BoardError(f"Enrollment request '{request_id}' is already {rec.get('status')}.", 409)
+            rec["status"] = "denied"
+            rec["reason"] = (reason or "Denied by board administrator").strip()[:240]
+            rec.pop("handoff_token", None)
+            rec["expires_at"] = now + self.denied_ttl_sec
+            worker_id = rec["worker_id"]
+        return {"ok": True, "request_id": request_id, "worker_id": worker_id, "status": "denied"}
+
+    def poll_request(self, request_id: str, claim_secret: str) -> Dict[str, Any]:
+        secret = (claim_secret or "").strip()
+        if not secret:
+            raise BoardError("claim_secret is required.", 400)
+        digest = _sha256(secret)
+        now = time.time()
+
+        with self._lock:
+            self._purge_locked(now)
+            rec = self._requests.get(request_id)
+            if not rec:
+                raise BoardError("Enrollment request not found or expired.", 404)
+            if not hmac.compare_digest(str(rec.get("claim_secret_hash", "")), digest):
+                raise BoardError("Invalid claim_secret.", 403)
+
+            status = rec.get("status")
+            if status == "pending":
+                rec["last_seen_at"] = now
+                return {
+                    "status": "pending",
+                    "request_id": request_id,
+                    "code": rec["code"],
+                    "expires_in_sec": max(0, int(rec["expires_at"] - now)),
+                    "poll_interval_sec": 3,
+                }
+            if status == "denied":
+                reason = rec.get("reason", "Denied by board administrator")
+                self._requests.pop(request_id, None)
+                return {
+                    "status": "denied",
+                    "request_id": request_id,
+                    "reason": reason,
+                }
+            if status == "approved":
+                raw_token = rec.pop("handoff_token", None)
+                self._requests.pop(request_id, None)
+                if not raw_token:
+                    raise BoardError("Enrollment token was already claimed.", 410)
+                return {
+                    "status": "approved",
+                    "request_id": request_id,
+                    "worker_id": rec["worker_id"],
+                    "token": raw_token,
+                    "token_prefix": rec.get("token_prefix", ""),
+                    "roles": list(rec.get("assigned_roles") or ["general"]),
+                    "fallbacks": list(rec.get("assigned_fallbacks") or []),
+                    "harness": rec.get("harness", "custom"),
+                    "board_url": rec.get("board_url", ""),
+                }
+            raise BoardError("Unknown enrollment state.", 500)
+
+
+class DiscoveryBeacon:
+    """Zero-dependency UDP broadcast responder so LAN workers can discover this board."""
+
+    def __init__(
+        self,
+        *,
+        discovery_port: int = DEFAULT_DISCOVERY_PORT,
+        http_port: int = DEFAULT_HTTP_PORT,
+        board_id: str,
+        board_name: str,
+        public_url: str = "",
+        enrollment_enabled: bool = True,
+        bind_host: str = "",
+    ) -> None:
+        self.discovery_port = int(discovery_port)
+        self.http_port = int(http_port)
+        self.board_id = board_id
+        self.board_name = board_name
+        self.public_url = public_url.rstrip("/") if public_url else ""
+        self.enrollment_enabled = bool(enrollment_enabled)
+        self.bind_host = bind_host
+        self._stop = threading.Event()
+        self._sock: Optional[socket.socket] = None
+        self._thread: Optional[threading.Thread] = None
+        self.bound_port: int = 0
+
+    def start(self) -> bool:
+        if self.discovery_port < 0:
+            return False
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if hasattr(socket, "SO_REUSEPORT"):
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+                except OSError:
+                    pass
+            sock.bind((self.bind_host, self.discovery_port))
+            sock.settimeout(0.35)
+        except OSError:
+            sock.close()
+            return False
+        self._sock = sock
+        self.bound_port = int(sock.getsockname()[1])
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._serve_loop, name="agent-board-beacon", daemon=True)
+        self._thread.start()
+        return True
+
+    def _serve_loop(self) -> None:
+        sock = self._sock
+        if sock is None:
+            return
+        while not self._stop.is_set():
+            try:
+                data, addr = sock.recvfrom(1024)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                req = json.loads(data.decode("utf-8", errors="replace"))
+            except ValueError:
+                continue
+            if not isinstance(req, dict) or req.get("magic") != DISCOVERY_MAGIC_REQ:
+                continue
+            reply = {
+                "magic": DISCOVERY_MAGIC_RESP,
+                "nonce": str(req.get("nonce") or "")[:64],
+                "service": "agent-board",
+                "version": __version__,
+                "board_id": self.board_id,
+                "board_name": self.board_name,
+                "http_port": self.http_port,
+                "scheme": "http",
+                "public_url": self.public_url,
+                "enrollment_enabled": self.enrollment_enabled,
+            }
+            try:
+                sock.sendto(json.dumps(reply).encode("utf-8"), addr)
+            except OSError:
+                continue
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.5)
+        self._thread = None
+
+
+def probe_board_health(base_url: str, timeout: float = 1.0) -> Optional[Dict[str, Any]]:
+    """Probe `<base_url>/health` and return normalized board metadata if it's an agent-board."""
+    url = base_url.rstrip("/")
+    req = Request(url + "/health", headers={"Accept": "application/json"}, method="GET")
+    try:
+        with urlopen(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                return None
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except (HTTPError, URLError, OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not data.get("ok") or data.get("service") != "agent-board":
+        return None
+    return {
+        "url": url,
+        "board_id": str(data.get("board_id") or url),
+        "board_name": str(data.get("board_name") or url),
+        "version": str(data.get("version") or ""),
+        "enrollment_enabled": bool(data.get("enrollment_enabled", False)),
+        "auto_approve": bool(data.get("auto_approve", False)),
+    }
+
+
+def probe_lan_beacons(
+    discovery_port: int = DEFAULT_DISCOVERY_PORT,
+    timeout: float = 0.6,
+    broadcast_addr: str = "255.255.255.255",
+) -> List[Dict[str, Any]]:
+    """Send a UDP discovery packet on the local subnet and collect agent-board replies."""
+    if discovery_port <= 0:
+        return []
+    nonce = secrets.token_hex(8)
+    payload = json.dumps({"magic": DISCOVERY_MAGIC_REQ, "nonce": nonce}).encode("utf-8")
+    found: List[Dict[str, Any]] = []
+    seen_addrs: set[Tuple[str, int]] = set()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        sock.settimeout(min(0.25, max(0.05, timeout)))
+        try:
+            sock.sendto(payload, (broadcast_addr, discovery_port))
+        except OSError:
+            return []
+        deadline = time.monotonic() + max(0.1, timeout)
+        while time.monotonic() < deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            sock.settimeout(min(0.2, remaining))
+            try:
+                raw, addr = sock.recvfrom(2048)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                msg = json.loads(raw.decode("utf-8", errors="replace"))
+            except ValueError:
+                continue
+            if (
+                not isinstance(msg, dict)
+                or msg.get("magic") != DISCOVERY_MAGIC_RESP
+                or msg.get("service") != "agent-board"
+            ):
+                continue
+            if msg.get("nonce") and msg.get("nonce") != nonce:
+                continue
+            sender_ip = addr[0]
+            http_port = int(msg.get("http_port") or DEFAULT_HTTP_PORT)
+            if (sender_ip, http_port) in seen_addrs:
+                continue
+            seen_addrs.add((sender_ip, http_port))
+            scheme = str(msg.get("scheme") or "http")
+            candidate_url = f"{scheme}://{sender_ip}:{http_port}"
+            found.append(
+                {
+                    "url": candidate_url,
+                    "public_url": str(msg.get("public_url") or ""),
+                    "board_id": str(msg.get("board_id") or candidate_url),
+                    "board_name": str(msg.get("board_name") or sender_ip),
+                    "version": str(msg.get("version") or ""),
+                    "enrollment_enabled": bool(msg.get("enrollment_enabled", True)),
+                    "source": "lan",
+                }
+            )
+    finally:
+        sock.close()
+    return found
+
+
+def get_tailscale_peer_ips(include_self: bool = False) -> List[str]:
+    """Query `tailscale status --json` and return online peer IPv4 addresses."""
+    ts_bin = shutil.which("tailscale")
+    if not ts_bin:
+        return []
+    try:
+        proc = subprocess.run(
+            [ts_bin, "status", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return []
+        data = json.loads(proc.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+
+    ips: List[str] = []
+    if include_self:
+        for ip in (data.get("Self") or {}).get("TailscaleIPs") or []:
+            if ":" not in str(ip):
+                ips.append(str(ip))
+    peers = data.get("Peer") or {}
+    if isinstance(peers, dict):
+        for peer in peers.values():
+            if not isinstance(peer, dict) or not peer.get("Online"):
+                continue
+            for ip in peer.get("TailscaleIPs") or []:
+                if ":" not in str(ip):
+                    ips.append(str(ip))
+                    break
+    return list(dict.fromkeys(ips))
+
+
+def discover_boards(
+    *,
+    http_port: int = DEFAULT_HTTP_PORT,
+    discovery_port: int = DEFAULT_DISCOVERY_PORT,
+    include_localhost: bool = True,
+    include_lan: bool = True,
+    include_tailscale: bool = True,
+    extra_urls: Optional[Iterable[str]] = None,
+    timeout: float = 0.9,
+    lan_broadcast_addr: str = "255.255.255.255",
+    tailscale_peers: Optional[List[str]] = None,
+    health_probe: Optional[Callable[[str, float], Optional[Dict[str, Any]]]] = None,
+) -> List[Dict[str, Any]]:
+    """Discover running agent-board instances across localhost, LAN UDP, and Tailscale peers."""
+    probe_fn = health_probe or probe_board_health
+    candidates: List[Tuple[str, str]] = []  # (url, source)
+
+    if extra_urls:
+        for u in extra_urls:
+            clean = str(u).strip().rstrip("/")
+            if clean:
+                candidates.append((clean, "manual"))
+
+    if include_localhost:
+        candidates.append((f"http://127.0.0.1:{http_port}", "localhost"))
+
+    if include_lan and discovery_port > 0:
+        lan_hits = probe_lan_beacons(
+            discovery_port=discovery_port,
+            timeout=min(0.7, max(0.2, timeout)),
+            broadcast_addr=lan_broadcast_addr,
+        )
+        for hit in lan_hits:
+            candidates.append((hit["url"], "lan"))
+
+    if include_tailscale:
+        peers = tailscale_peers if tailscale_peers is not None else get_tailscale_peer_ips(include_self=False)
+        for ip in peers:
+            candidates.append((f"http://{ip}:{http_port}", "tailscale"))
+
+    # Deduplicate candidate URLs while keeping highest-priority source label
+    source_rank = {"manual": 0, "localhost": 1, "lan": 2, "tailscale": 3}
+    dedup_urls: Dict[str, str] = {}
+    for url, src in candidates:
+        prev = dedup_urls.get(url)
+        if prev is None or source_rank.get(src, 9) < source_rank.get(prev, 9):
+            dedup_urls[url] = src
+
+    if not dedup_urls:
+        return []
+
+    results: List[Dict[str, Any]] = []
+    max_workers = min(16, max(1, len(dedup_urls)))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        future_map = {pool.submit(probe_fn, url, timeout): (url, src) for url, src in dedup_urls.items()}
+        for fut in concurrent.futures.as_completed(future_map):
+            url, src = future_map[fut]
+            try:
+                info = fut.result()
+            except Exception:
+                info = None
+            if info:
+                item = dict(info)
+                item["source"] = src
+                results.append(item)
+
+    # Deduplicate by board_id (preferring manual -> localhost -> lan -> tailscale)
+    by_board_id: Dict[str, Dict[str, Any]] = {}
+    for item in results:
+        bid = str(item.get("board_id") or item["url"])
+        prev = by_board_id.get(bid)
+        if prev is None or source_rank.get(item["source"], 9) < source_rank.get(prev["source"], 9):
+            by_board_id[bid] = item
+
+    out = list(by_board_id.values())
+    out.sort(key=lambda b: (source_rank.get(b["source"], 9), b["url"]))
+    return out
