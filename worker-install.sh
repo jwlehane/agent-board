@@ -13,11 +13,15 @@
 #     [--interval "60s"] \
 #     [--with-avmc] \
 #     [--no-timer]
+#   # Or zero-token LAN / Tailscale discovery + Board UI approval (or --join-code over HTTPS):
+#   bash worker-install.sh --auto-enroll [--url "https://board.example.com"] [--join-code "JOIN-XXXX-YYYY"] [--worker-id "dev-agy"] [--role "backend"] [--harness "agy"]
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BOARD_URL=""
 TOKEN=""
+AUTO_ENROLL=0
+JOIN_CODE=""
 WORKER_ID="$(hostname -s 2>/dev/null || echo "worker")"
 ROLES="general"
 FALLBACKS=""
@@ -31,6 +35,8 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --url) BOARD_URL="$2"; shift 2 ;;
     --token) TOKEN="$2"; shift 2 ;;
+    --auto-enroll) AUTO_ENROLL=1; shift ;;
+    --join-code) JOIN_CODE="$2"; AUTO_ENROLL=1; shift 2 ;;
     --worker-id) WORKER_ID="$2"; shift 2 ;;
     --role|--roles) ROLES="$2"; shift 2 ;;
     --fallbacks) FALLBACKS="$2"; shift 2 ;;
@@ -43,8 +49,9 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -z "$BOARD_URL" || -z "$TOKEN" ]]; then
+if [[ "$AUTO_ENROLL" -eq 0 && ( -z "$BOARD_URL" || -z "$TOKEN" ) ]]; then
   echo "Usage: bash worker-install.sh --url <BOARD_URL> --token <abt_...> [--worker-id NAME] [--role ROLES] [--harness agy|claude|codex|aider|opencode|muse|custom] [--with-avmc]" >&2
+  echo "   or: bash worker-install.sh --auto-enroll [--url <BOARD_URL>] [--join-code JOIN-XXXX-YYYY] [--worker-id NAME] [--role ROLES] [--harness ...]" >&2
   exit 2
 fi
 
@@ -145,4 +152,20 @@ EOF
   echo "✓ Enabled systemd timer: agent-board-worker.timer (every ${INTERVAL})"
 fi
 
-echo "✓ Worker '${WORKER_ID}' configured. Test immediately with: agent-worker"
+if [[ -n "$JOIN_CODE" && -n "$BOARD_URL" ]]; then
+  echo "Redeeming one-time join code against ${BOARD_URL}..."
+  "$REPO_DIR/scripts/agent-board" --url "$BOARD_URL" enroll \
+    --join-code "$JOIN_CODE" \
+    --worker-id "$WORKER_ID" \
+    --harness "$HARNESS" \
+    --roles "$ROLES" \
+    --fallbacks "$FALLBACKS" \
+    --repo "$TARGET_REPO" \
+    --config "$CFG_FILE" \
+    --wait 120
+elif [[ "$AUTO_ENROLL" -eq 1 && -z "$TOKEN" ]]; then
+  echo "✓ Worker '${WORKER_ID}' installed in auto-enroll mode (no token pasted)."
+  echo "  On its next tick (or run 'agent-worker --enroll' now), it will discover your board on localhost/LAN/Tailscale and appear under Workers → Pending Requests."
+else
+  echo "✓ Worker '${WORKER_ID}' configured. Test immediately with: agent-worker"
+fi

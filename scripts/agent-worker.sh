@@ -26,17 +26,35 @@ SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURC
 REPO_DIR="$(cd "$(dirname "$SCRIPT_PATH")/.." && pwd)"
 BOARD_CLI="$REPO_DIR/scripts/agent-board"
 CFG_FILE="${AGENT_BOARD_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/agent-board/worker.json}"
+FORCE_ENROLL=0
+ENROLL_WAIT_SEC="${AGENT_BOARD_ENROLL_WAIT:-300}"
+ENROLL_JOIN_CODE="${AGENT_BOARD_JOIN_CODE:-}"
+CLI_BOARD_URL=""
+CLI_WORKER_ID=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --enroll) FORCE_ENROLL=1; shift ;;
+    --wait) ENROLL_WAIT_SEC="$2"; shift 2 ;;
+    --join-code) ENROLL_JOIN_CODE="$2"; FORCE_ENROLL=1; shift 2 ;;
+    --url) CLI_BOARD_URL="$2"; shift 2 ;;
+    --worker-id) CLI_WORKER_ID="$2"; shift 2 ;;
+    *) echo "Unknown flag: $1" >&2; exit 2 ;;
+  esac
+done
 
 PYTHON_BIN="$(command -v python3 || echo /usr/bin/python3)"
 
-# Load worker.json defaults if present
-if [[ -f "$CFG_FILE" ]]; then
-  eval "$("$PYTHON_BIN" - "$CFG_FILE" << 'PYEOF'
+load_worker_json() {
+  local override="${1:-0}"
+  if [[ -f "$CFG_FILE" ]]; then
+    eval "$("$PYTHON_BIN" - "$CFG_FILE" "$override" << 'PYEOF'
 import json, shlex, sys
 try:
     d = json.loads(open(sys.argv[1], encoding="utf-8").read())
 except Exception:
     d = {}
+override = sys.argv[2] == "1"
 mapping = {
     "board_url": "AGENT_BOARD_URL",
     "token": "AGENT_BOARD_TOKEN",
@@ -50,13 +68,29 @@ mapping = {
 }
 for k, env_k in mapping.items():
     if d.get(k) not in (None, ""):
-        print(f'export {env_k}="${{{env_k}:-{shlex.quote(str(d[k]))}}}"')
+        val = shlex.quote(str(d[k]))
+        if override:
+            print(f'export {env_k}={val}')
+        else:
+            print(f'export {env_k}="${{{env_k}:-{val}}}"')
 if isinstance(d.get("roles"), list) and d["roles"]:
-    print(f'export WORKER_ROLES="${{WORKER_ROLES:-{shlex.quote(",".join(d["roles"]))}}}"')
+    val = shlex.quote(",".join(d["roles"]))
+    print(f'export WORKER_ROLES={val}' if override else f'export WORKER_ROLES="${{WORKER_ROLES:-{val}}}"')
 if isinstance(d.get("fallbacks"), list) and d["fallbacks"]:
-    print(f'export WORKER_FALLBACKS="${{WORKER_FALLBACKS:-{shlex.quote(",".join(d["fallbacks"]))}}}"')
+    val = shlex.quote(",".join(d["fallbacks"]))
+    print(f'export WORKER_FALLBACKS={val}' if override else f'export WORKER_FALLBACKS="${{WORKER_FALLBACKS:-{val}}}"')
 PYEOF
 )"
+  fi
+}
+
+# Load worker.json defaults if present
+load_worker_json 0
+if [[ -n "$CLI_BOARD_URL" ]]; then
+  export AGENT_BOARD_URL="$CLI_BOARD_URL"
+fi
+if [[ -n "$CLI_WORKER_ID" ]]; then
+  export WORKER_ID="$CLI_WORKER_ID"
 fi
 
 HOST_SHORT="$(hostname -s 2>/dev/null || echo "worker")"
@@ -165,6 +199,55 @@ MEM_MB="$(get_mem_avail_mb)"
 TELEMETRY_JSON="$(collect_host_telemetry 2>/dev/null || echo '{"meta":{},"defer_reason":""}')"
 WORKER_META_JSON="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(json.dumps(d.get("meta") or {}))' <<< "$TELEMETRY_JSON" 2>/dev/null || echo '{}')"
 AVMC_DEFER_REASON="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("defer_reason") or "")' <<< "$TELEMETRY_JSON" 2>/dev/null || echo "")"
+
+# 0. Zero-token auto-enrollment when no board token/URL is configured yet
+AUTO_ENROLL="${AGENT_BOARD_AUTO_ENROLL:-1}"
+if [[ "$FORCE_ENROLL" -eq 1 ]] || { [[ "$AUTO_ENROLL" != "0" ]] && [[ -z "${AGENT_BOARD_DB:-}" ]] && [[ -z "${AGENT_BOARD_URL:-}" || -z "${AGENT_BOARD_TOKEN:-}" ]]; }; then
+  ENROLL_ARGS=(
+    --worker-id "$WORKER_ID"
+    --hostname "$HOST_SHORT"
+    --harness "$WORKER_HARNESS"
+    --roles "$WORKER_ROLES"
+    --fallbacks "$WORKER_FALLBACKS"
+    --mem-avail-mb "$MEM_MB"
+    --meta-json "$WORKER_META_JSON"
+    --config "$CFG_FILE"
+  )
+  if [[ -n "${TARGET_REPO_DIR:-}" ]]; then
+    ENROLL_ARGS+=(--repo "$TARGET_REPO_DIR")
+  fi
+  if [[ -n "$ENROLL_JOIN_CODE" ]]; then
+    ENROLL_ARGS+=(--join-code "$ENROLL_JOIN_CODE")
+  fi
+  if [[ -n "${AGENT_BOARD_URL:-}" ]]; then
+    ENROLL_GLOBAL=(--url "$AGENT_BOARD_URL")
+  else
+    ENROLL_GLOBAL=()
+  fi
+  if [[ "$FORCE_ENROLL" -eq 1 ]]; then
+    if ! "$BOARD_CLI" "${ENROLL_GLOBAL[@]}" enroll "${ENROLL_ARGS[@]}" --wait "$ENROLL_WAIT_SEC"; then
+      exit 1
+    fi
+    load_worker_json 1
+  else
+    ENROLL_OUT="$("$BOARD_CLI" "${ENROLL_GLOBAL[@]}" --json enroll "${ENROLL_ARGS[@]}" --once 2>/dev/null || echo '{}')"
+    ENROLL_STATUS="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("status",""))' <<< "$ENROLL_OUT" 2>/dev/null || echo "")"
+    if [[ "$ENROLL_STATUS" == "approved" ]]; then
+      echo "[$(date -Iseconds)] Worker '${WORKER_ID}' enrolled via board approval. Reloading config."
+      load_worker_json 1
+    elif [[ "$ENROLL_STATUS" == "pending" ]]; then
+      CODES="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(", ".join(f"{p.get(\"url\")} (code {p.get(\"code\")})" for p in d.get("pending") or []))' <<< "$ENROLL_OUT" 2>/dev/null || echo "")"
+      echo "[$(date -Iseconds)] Worker '${WORKER_ID}' waiting for board approval: ${CODES:-pending}"
+      exit 0
+    elif [[ "$ENROLL_STATUS" == "denied" ]]; then
+      echo "[$(date -Iseconds)] Worker '${WORKER_ID}' enrollment was denied by board admin."
+      exit 1
+    else
+      echo "[$(date -Iseconds)] Worker '${WORKER_ID}' has no board token and found no enrollable board on the network."
+      exit 0
+    fi
+  fi
+fi
 
 # 1. Worker heartbeat & remote config sync (pause / role updates)
 HB_OUT="$("$BOARD_CLI" --json worker-heartbeat \

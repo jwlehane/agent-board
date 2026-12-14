@@ -201,6 +201,8 @@ class TestTerminalLinks(unittest.TestCase):
         self.env.pop("AGENT_BOARD_TOKEN", None)
         self.env.update({"AGENT_BOARD_TOKENS": str(self.root / "tokens.json"),
                          "AGENT_BOARD_DB": str(self.root / "board.db"),
+                         "AGENT_BOARD_CONFIG": str(self.root / "missing-worker.json"),
+                         "XDG_CONFIG_HOME": str(self.root / "cfg"),
                          "AGENT_BOARD_PUBLIC_URL": "https://board.example.com"})
 
     def tearDown(self) -> None:

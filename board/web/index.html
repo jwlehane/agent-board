@@ -397,7 +397,7 @@
       <a id="update-pill" class="pill" data-tone="warn" hidden target="_blank" rel="noopener" style="text-decoration:none" title="Run 'agent-board update' on your server to upgrade"></a>
       <nav class="tabs" role="tablist" aria-label="Main views">
         <button type="button" class="tab-btn" role="tab" data-tab="board" aria-selected="true">Board</button>
-        <button type="button" class="tab-btn" role="tab" data-tab="workers" aria-selected="false">Workers</button>
+        <button type="button" class="tab-btn" role="tab" data-tab="workers" aria-selected="false">Workers<span id="pending-tab-badge" class="pill" data-tone="warn" hidden style="margin-inline-start:0.35rem;padding:0.02rem 0.4rem;font-size:0.66rem"></span></button>
         <button type="button" class="tab-btn" role="tab" data-tab="setup" aria-selected="false">Setup &amp; DNS</button>
         <button type="button" class="btn" id="btn-help" title="Documentation &amp; shortcuts (?)">? Docs</button>
         <button type="button" class="btn" id="btn-signout" hidden title="Clear stored token from this browser">Sign out</button>
@@ -455,6 +455,31 @@
 
     <!-- TAB 2: WORKERS MONITOR & CONFIG -->
     <section id="panel-workers" class="shell" style="gap:0.85rem" hidden>
+      <div class="card" id="pending-workers-card" hidden style="border-color:color-mix(in srgb, var(--warn) 55%, var(--border))">
+        <div class="card-head">
+          <div>
+            <h2>Pending Worker Requests <span id="pending-workers-count" class="pill" data-tone="warn">0</span></h2>
+            <p class="desc">Workers on your LAN or Tailscale network requesting admission. Approve to mint a scoped worker token server-side and deliver it automatically—no copy-pasting needed.</p>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Worker &amp; Host</th>
+                <th>Verify Code</th>
+                <th>Harness</th>
+                <th>Requested Roles</th>
+                <th>RAM Free</th>
+                <th>Expires</th>
+                <th>Decision</th>
+              </tr>
+            </thead>
+            <tbody id="pending-workers-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
       <div class="card">
         <div class="card-head">
           <div>
@@ -468,13 +493,14 @@
               <button type="button" class="chip" data-wtype="gui" aria-pressed="false">GUI / IDE</button>
               <button type="button" class="chip" data-wtype="cloud" aria-pressed="false">Cloud</button>
             </div>
+            <button type="button" class="btn" id="btn-worker-join-code" hidden>+ Worker Join Code</button>
             <button type="button" class="btn btn-primary" id="btn-add-worker">+ Add Worker / Connect Agent</button>
           </div>
         </div>
         <details class="tip-box">
           <summary>How CLI vs. GUI/IDE vs. Cloud agents connect</summary>
           <ul style="padding-inline-start:1.2rem;display:grid;gap:0.3rem">
-            <li><strong>CLI Workers</strong> (Claude Code CLI, Antigravity CLI, Codex CLI, Aider, OpenCode, Muse): Run <code>worker-install.sh</code> on any machine to pull tasks autonomously over HTTP or Tailscale—zero open inbound ports.</li>
+            <li><strong>CLI Workers</strong> (Claude Code CLI, Antigravity CLI, Codex CLI, Aider, OpenCode, Muse): Run <code>worker-install.sh --auto-enroll</code> (or <code>agent-worker --enroll</code>) on any LAN/Tailscale machine, or mint a one-time <strong>Worker Join Code</strong> for HTTPS boards—zero pasted <code>abt_*</code> tokens and zero open inbound ports.</li>
             <li><strong>GUI / IDE Agents</strong> (Claude Code GUI / Desktop, Cursor, Windsurf, Cline, Copilot IDE): Connect privately via the local <code>agent-board-mcp</code> stdio bridge (no public URL needed) or Streamable HTTP.</li>
             <li><strong>Cloud / Hosted Agents</strong> (Claude Duet / Web / Mobile, Devin, OpenAI Codex Web): Connect over HTTPS to <code>/mcp</code> using OAuth 2.1 + PKCE or a scoped bearer token (see <strong>Setup &amp; DNS</strong>).</li>
           </ul>
@@ -663,7 +689,8 @@
     </section>
 
     <footer class="brand-foot">
-      Agent Board • Created by <strong>JLC</strong> (<a href="https://johnnylehane.com" target="_blank" rel="noopener">johnnylehane.com</a>)
+      Agent Board • Created by <strong>JLC</strong> (<a href="https://johnnylehane.com" target="_blank" rel="noopener">johnnylehane.com</a>)<br>
+      <span style="font-size:0.7rem;opacity:0.82">Assisted by Google Antigravity (Gemini 4 Neon (High)) &middot; 2026-12-14 &middot; Ref: UNK-197513ba</span>
     </footer>
   </div>
 
@@ -798,6 +825,12 @@
               <pre class="codebox" id="aw-primary-out"></pre>
             </div>
           </div>
+          <div style="display:flex;flex-wrap:wrap;gap:0.4rem;align-items:center">
+            <span style="font-size:0.76rem;color:var(--muted)">One-click config download:</span>
+            <button type="button" class="btn btn-sm" id="aw-dl-worker">Download worker.json</button>
+            <button type="button" class="btn btn-sm" id="aw-dl-mcp">Download mcp.json</button>
+            <button type="button" class="btn btn-sm" id="aw-dl-env">Download .env</button>
+          </div>
           <details class="tip-box" id="aw-other-methods">
             <summary>Show other connection methods (CLI pull-worker, local stdio MCP, remote HTTPS MCP)</summary>
             <div style="display:grid;gap:0.6rem;margin-block-start:0.55rem">
@@ -829,6 +862,95 @@
       <div class="modal-foot">
         <span id="aw-status" class="mono" style="font-size:0.76rem;color:var(--muted)"></span>
         <button type="submit" class="btn btn-primary" id="aw-submit">Mint Scoped Token</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- APPROVE PENDING WORKER MODAL -->
+  <dialog id="approve-enroll-dialog" class="modal" aria-labelledby="ae-title">
+    <form class="modal-inner" id="approve-enroll-form">
+      <div class="modal-head">
+        <h3 id="ae-title">Approve &amp; Assign Worker</h3>
+        <button type="button" class="btn btn-sm" data-close="approve-enroll-dialog">Close</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="ae-req-id">
+        <p id="ae-summary" class="mono" style="margin:0;font-size:0.78rem;color:var(--muted)"></p>
+        <div class="grid-2">
+          <div class="field">
+            <label for="ae-roles">Primary Roles / Lanes (comma-separated)</label>
+            <input id="ae-roles" list="lanes-datalist" required placeholder="e.g. backend, review">
+          </div>
+          <div class="field">
+            <label for="ae-fallbacks">Fallback Roles (optional, comma-separated)</label>
+            <input id="ae-fallbacks" list="lanes-datalist" placeholder="e.g. general">
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="field">
+            <label for="ae-harness">Harness</label>
+            <input id="ae-harness" required placeholder="e.g. agy, claude, codex">
+          </div>
+          <div class="field">
+            <label for="ae-label">Token Label</label>
+            <input id="ae-label" placeholder="e.g. dev-box-agy">
+          </div>
+        </div>
+        <p style="margin:0;font-size:0.78rem;color:var(--muted)">Approving mints a scoped non-admin, non-human worker token on the server and delivers it once to the waiting worker on its next poll.</p>
+      </div>
+      <div class="modal-foot">
+        <span id="ae-status" class="mono" style="font-size:0.76rem;color:var(--muted)"></span>
+        <button type="submit" class="btn btn-primary">Approve &amp; Issue Token</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- ONE-TIME WORKER JOIN CODE MODAL (FOR HTTPS / TUNNEL BOARDS) -->
+  <dialog id="join-code-dialog" class="modal" aria-labelledby="jc-title">
+    <form class="modal-inner" id="join-code-form">
+      <div class="modal-head">
+        <h3 id="jc-title">One-Time Worker Join Code</h3>
+        <button type="button" class="btn btn-sm" data-close="join-code-dialog">Close</button>
+      </div>
+      <div class="modal-body">
+        <p class="desc" style="margin:0">Mint a short 15-minute single-use code so a worker can self-enroll over HTTPS (including Cloudflare Tunnel) without pasting a raw <code>abt_*</code> token. Strictly mints non-admin, non-human worker tokens.</p>
+        <div class="grid-2">
+          <div class="field">
+            <label for="jc-label">Worker ID / Label (optional)</label>
+            <input id="jc-label" placeholder="e.g. gateway, dev-claude">
+          </div>
+          <div class="field">
+            <label for="jc-harness">Harness (optional)</label>
+            <input id="jc-harness" placeholder="e.g. agy, claude, codex">
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="field">
+            <label for="jc-roles">Primary Roles / Lanes</label>
+            <input id="jc-roles" list="lanes-datalist" value="general" required placeholder="e.g. backend, general">
+          </div>
+          <div class="field">
+            <label for="jc-fallbacks">Fallback Roles (optional)</label>
+            <input id="jc-fallbacks" list="lanes-datalist" placeholder="e.g. general">
+          </div>
+        </div>
+        <label style="display:flex;align-items:center;gap:0.45rem;font-size:0.82rem;cursor:pointer">
+          <input type="checkbox" id="jc-require-approval"> Also require a second confirmation in Pending Worker Requests
+        </label>
+        <div id="jc-result" hidden style="display:grid;gap:0.55rem">
+          <div class="code-wrap">
+            <button type="button" class="btn copy-btn" data-copy="jc-code-out">Copy</button>
+            <pre class="codebox" id="jc-code-out"></pre>
+          </div>
+          <div class="code-wrap">
+            <button type="button" class="btn copy-btn" data-copy="jc-cmd-out">Copy</button>
+            <pre class="codebox" id="jc-cmd-out"></pre>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <span id="jc-status" class="mono" style="font-size:0.76rem;color:var(--muted)"></span>
+        <button type="submit" class="btn btn-primary">Generate Join Code</button>
       </div>
     </form>
   </dialog>
@@ -1259,6 +1381,7 @@
     let publicUrl = window.location.origin;
     let currentTasks = [];
     let currentWorkers = [];
+    let currentPendingWorkers = [];
     let currentTokens = [];
     let currentLanes = [];
     let currentHarnesses = [];
@@ -1767,6 +1890,47 @@ Authorization: Bearer abt_<your-scoped-token>`;
         pills.push(`<span class="pill" data-tone="${meta.agy_bin === 'agy-headless' ? 'ok' : ''}" title="Detected AGY binary">${esc(meta.agy_bin)}</span>`);
       }
       return pills.length ? `<div class="telemetry-pills">${pills.join('')}</div>` : '';
+    }
+
+    function renderPendingWorkers(pending) {
+      currentPendingWorkers = Array.isArray(pending) ? pending : [];
+      const card = document.getElementById('pending-workers-card');
+      const badge = document.getElementById('pending-tab-badge');
+      const countEl = document.getElementById('pending-workers-count');
+      const tbody = document.getElementById('pending-workers-tbody');
+      const count = isAdmin ? currentPendingWorkers.length : 0;
+      if (badge) {
+        badge.textContent = String(count);
+        badge.hidden = count === 0;
+      }
+      if (countEl) countEl.textContent = String(count);
+      if (!card || !tbody) return;
+      card.hidden = count === 0;
+      if (!count) {
+        tbody.innerHTML = '';
+        return;
+      }
+      tbody.innerHTML = currentPendingWorkers.map((p) => {
+        const rolesTxt = (p.requested_roles || ['general']).join(', ');
+        const fbTxt = (p.requested_fallbacks || []).length ? ` -> ${(p.requested_fallbacks || []).join(', ')}` : '';
+        const memTxt = p.mem_avail_mb != null ? `${esc(p.mem_avail_mb)} MiB` : '—';
+        const metaPills = renderWorkerMetaPills(p.meta);
+        return `<tr>
+          <td><strong>${esc(p.worker_id)}</strong><br><span class="mono" style="font-size:0.72rem;color:var(--muted)">${esc(p.hostname)}${p.client_ip ? ` · ${esc(p.client_ip)}` : ''}</span>${metaPills}</td>
+          <td><span class="pill mono" data-tone="warn">${esc(p.code || '—')}</span></td>
+          <td class="mono">${esc(p.harness || 'custom')}</td>
+          <td class="mono">${esc(rolesTxt + fbTxt)}</td>
+          <td class="mono">${memTxt}</td>
+          <td class="mono">${fmtDur(p.expires_in_sec)}</td>
+          <td>
+            <div style="display:flex;gap:0.3rem;flex-wrap:wrap">
+              <button type="button" class="btn btn-sm btn-primary" data-approve-quick="${esc(p.request_id)}">Approve</button>
+              <button type="button" class="btn btn-sm" data-approve-custom="${esc(p.request_id)}">Assign Roles…</button>
+              <button type="button" class="btn btn-sm btn-danger" data-deny-pending="${esc(p.request_id)}">Deny</button>
+            </div>
+          </td>
+        </tr>`;
+      }).join('');
     }
 
     function renderWorkers(workers) {
@@ -2354,9 +2518,17 @@ Authorization: Bearer abt_<your-scoped-token>`;
         renderHarnesses(hRes.harnesses || []);
         renderBoard();
         renderWorkers(wRes.workers || []);
+        const jcBtn = document.getElementById('btn-worker-join-code');
+        if (jcBtn) jcBtn.hidden = !isAdmin;
         if (isAdmin) {
-          const tokRes = await api('GET', '/api/tokens');
+          const [tokRes, pendRes] = await Promise.all([
+            api('GET', '/api/tokens'),
+            api('GET', '/api/workers/pending').catch(() => ({ pending: [] })),
+          ]);
           renderTokens(tokRes.tokens || []);
+          renderPendingWorkers(pendRes.pending || []);
+        } else {
+          renderPendingWorkers([]);
         }
         document.getElementById('invites-wrap').hidden = !(isAdmin && isHuman);
         if (isAdmin && isHuman) {
@@ -2729,6 +2901,99 @@ Authorization: Bearer abt_<your-scoped-token>`;
       if (card) openTaskDetail(card.dataset.taskId);
     });
 
+    document.getElementById('pending-workers-tbody').addEventListener('click', async (e) => {
+      try {
+        const quickBtn = e.target.closest('[data-approve-quick]');
+        if (quickBtn) {
+          const rid = quickBtn.dataset.approveQuick;
+          const res = await api('POST', `/api/workers/pending/${encodeURIComponent(rid)}/approve`, {});
+          showToast(`Approved ${res.worker_id || 'worker'} — token delivered automatically on next poll`);
+          await refreshAll();
+          return;
+        }
+        const customBtn = e.target.closest('[data-approve-custom]');
+        if (customBtn) {
+          const p = currentPendingWorkers.find((x) => x.request_id === customBtn.dataset.approveCustom);
+          if (!p) return;
+          document.getElementById('ae-req-id').value = p.request_id;
+          document.getElementById('ae-title').textContent = `Approve Worker: ${p.worker_id}`;
+          document.getElementById('ae-summary').textContent = `Host: ${p.hostname}${p.client_ip ? ` (${p.client_ip})` : ''} · Verify code: ${p.code}`;
+          document.getElementById('ae-roles').value = (p.requested_roles || ['general']).join(', ');
+          document.getElementById('ae-fallbacks').value = (p.requested_fallbacks || []).join(', ');
+          document.getElementById('ae-harness').value = p.harness || 'custom';
+          document.getElementById('ae-label').value = p.worker_id || '';
+          document.getElementById('ae-status').textContent = '';
+          document.getElementById('approve-enroll-dialog').showModal();
+          return;
+        }
+        const denyBtn = e.target.closest('[data-deny-pending]');
+        if (denyBtn) {
+          const rid = denyBtn.dataset.denyPending;
+          const res = await api('POST', `/api/workers/pending/${encodeURIComponent(rid)}/deny`, {});
+          showToast(`Denied enrollment for ${res.worker_id || rid}`);
+          await refreshAll();
+        }
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    document.getElementById('approve-enroll-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const rid = document.getElementById('ae-req-id').value;
+      const roles = document.getElementById('ae-roles').value.split(',').map((s) => s.trim()).filter(Boolean);
+      const fallbacks = document.getElementById('ae-fallbacks').value.split(',').map((s) => s.trim()).filter(Boolean);
+      const harness = document.getElementById('ae-harness').value.trim();
+      const label = document.getElementById('ae-label').value.trim();
+      try {
+        const res = await api('POST', `/api/workers/pending/${encodeURIComponent(rid)}/approve`, {
+          roles,
+          fallbacks,
+          harness,
+          label,
+        });
+        document.getElementById('approve-enroll-dialog').close();
+        showToast(`Approved ${res.worker_id || 'worker'} (${(res.roles || roles).join(', ')})`);
+        await refreshAll();
+      } catch (err) {
+        document.getElementById('ae-status').textContent = err.message;
+      }
+    });
+
+    document.getElementById('btn-worker-join-code').addEventListener('click', () => {
+      document.getElementById('jc-result').hidden = true;
+      document.getElementById('jc-status').textContent = '';
+      document.getElementById('join-code-dialog').showModal();
+    });
+
+    document.getElementById('join-code-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const label = document.getElementById('jc-label').value.trim();
+      const harness = document.getElementById('jc-harness').value.trim();
+      const roles = document.getElementById('jc-roles').value.trim();
+      const fallbacks = document.getElementById('jc-fallbacks').value.trim();
+      const requireApproval = document.getElementById('jc-require-approval').checked;
+      try {
+        const res = await api('POST', '/api/workers/join-codes', {
+          label,
+          harness,
+          roles,
+          fallbacks,
+          require_approval: requireApproval,
+        });
+        const base = res.board_url || publicUrl || window.location.origin;
+        const widFlag = label ? ` --worker-id ${JSON.stringify(label)}` : '';
+        document.getElementById('jc-code-out').textContent = res.code;
+        document.getElementById('jc-cmd-out').textContent =
+          `agent-worker --enroll --url ${JSON.stringify(base)} --join-code ${JSON.stringify(res.code)}${widFlag}`;
+        document.getElementById('jc-result').hidden = false;
+        document.getElementById('jc-status').textContent = `Single-use code active for ${Math.round((res.expires_in_sec || 900) / 60)} min.`;
+        showToast('Generated one-time worker join code');
+      } catch (err) {
+        document.getElementById('jc-status').textContent = err.message;
+      }
+    });
+
     document.getElementById('workers-tbody').addEventListener('click', async (e) => {
       try {
         const toggleBtn = e.target.closest('[data-toggle-worker]');
@@ -2889,6 +3154,63 @@ Authorization: Bearer abt_<your-scoped-token>`;
       document.getElementById('aw-alt-stdio').textContent = snips.stdioSnippet;
       document.getElementById('aw-alt-http').textContent = snips.httpSnippet;
     }
+
+    function downloadBlobText(filename, text, mime = 'application/json') {
+      const blob = new Blob([text], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    document.getElementById('aw-dl-worker').addEventListener('click', () => {
+      if (!lastMintedWorkerCtx) return;
+      const { agent, token, label, roles } = lastMintedWorkerCtx;
+      const roleList = roles.split(',').map((s) => s.trim()).filter(Boolean);
+      const cfg = {
+        board_url: (publicUrl || window.location.origin).replace(/\/+$/, ''),
+        token,
+        worker_id: label || `worker-${agent.id}`,
+        roles: roleList.length ? [roleList[0]] : ['general'],
+        fallbacks: roleList.slice(1),
+        harness: agent.id || 'custom',
+        repo_dir: '',
+        min_mem_mb: 512,
+        heartbeat_sec: 240,
+      };
+      downloadBlobText('worker.json', JSON.stringify(cfg, null, 2) + '\n');
+      showToast('Downloaded worker.json (chmod 600 ~/.config/agent-board/worker.json)');
+    });
+
+    document.getElementById('aw-dl-mcp').addEventListener('click', () => {
+      if (!lastMintedWorkerCtx) return;
+      const { token } = lastMintedWorkerCtx;
+      const cfg = {
+        mcpServers: {
+          'agent-board': {
+            command: 'agent-board-mcp',
+            env: {
+              AGENT_BOARD_URL: (publicUrl || window.location.origin).replace(/\/+$/, ''),
+              AGENT_BOARD_TOKEN: token,
+            },
+          },
+        },
+      };
+      downloadBlobText('mcp.json', JSON.stringify(cfg, null, 2) + '\n');
+      showToast('Downloaded mcp.json');
+    });
+
+    document.getElementById('aw-dl-env').addEventListener('click', () => {
+      if (!lastMintedWorkerCtx) return;
+      const { token } = lastMintedWorkerCtx;
+      const url = (publicUrl || window.location.origin).replace(/\/+$/, '');
+      downloadBlobText('agent-board.env', `AGENT_BOARD_URL=${url}\nAGENT_BOARD_TOKEN=${token}\n`, 'text/plain');
+      showToast('Downloaded agent-board.env');
+    });
 
     document.getElementById('aw-with-avmc').addEventListener('change', renderMintedSnippets);
 

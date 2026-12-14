@@ -26,8 +26,10 @@ Provenance:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import socket
 import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -36,6 +38,12 @@ from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
 from board import __version__
+from board.discovery import (
+    DEFAULT_DISCOVERY_PORT,
+    DiscoveryBeacon,
+    EnrollmentManager,
+    is_private_client,
+)
 from board.mcp import (
     handle_mcp_jsonrpc,
     handle_oauth_authorize_post,
@@ -111,6 +119,12 @@ class AgentBoardServer(ThreadingHTTPServer):
         public_url: str = "",
         local_admin: bool = False,
         local_human: bool = False,
+        board_name: str = "",
+        board_id: str = "",
+        enrollment_enabled: bool = True,
+        auto_approve_enrollment: bool = False,
+        allow_remote_enroll: bool = False,
+        discovery_port: int = 0,
     ):
         super().__init__(server_address, BoardHTTPHandler)
         self.store = store
@@ -121,6 +135,34 @@ class AgentBoardServer(ThreadingHTTPServer):
         # process on this machine (including a local agent) could then approve.
         self.local_human = local_human
         self.started_at = int(time.time())
+        host_short = (socket.gethostname() or "agent-board").split(".")[0]
+        self.board_name = (board_name or os.environ.get("AGENT_BOARD_NAME") or host_short).strip()
+        if board_id:
+            self.board_id = board_id.strip()
+        else:
+            seed = f"{self.board_name}:{getattr(store, 'db_path', '')}:{self.server_address[1]}"
+            self.board_id = "brd_" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:12]
+        self.enrollment_enabled = bool(enrollment_enabled)
+        self.allow_remote_enroll = bool(allow_remote_enroll)
+        self.enrollment = EnrollmentManager(auto_approve=auto_approve_enrollment)
+        self.beacon: Optional[DiscoveryBeacon] = None
+        if discovery_port and int(discovery_port) > 0:
+            beacon = DiscoveryBeacon(
+                discovery_port=int(discovery_port),
+                http_port=int(self.server_address[1]),
+                board_id=self.board_id,
+                board_name=self.board_name,
+                public_url=self.public_url,
+                enrollment_enabled=self.enrollment_enabled,
+            )
+            if beacon.start():
+                self.beacon = beacon
+
+    def server_close(self) -> None:
+        if self.beacon is not None:
+            self.beacon.stop()
+            self.beacon = None
+        super().server_close()
 
 
 class BoardHTTPHandler(BaseHTTPRequestHandler):
@@ -259,6 +301,10 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                         "ok": True,
                         "service": "agent-board",
                         "version": __version__,
+                        "board_id": self.server.board_id,
+                        "board_name": self.server.board_name,
+                        "enrollment_enabled": self.server.enrollment_enabled,
+                        "auto_approve": self.server.enrollment.auto_approve,
                         "uptime_sec": int(time.time()) - self.server.started_at,
                         "local_admin": (
                             self.server.local_admin
@@ -295,6 +341,10 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     HTTPStatus.OK,
                     {
                         "identity": ident,
+                        "board_id": self.server.board_id,
+                        "board_name": self.server.board_name,
+                        "enrollment_enabled": self.server.enrollment_enabled,
+                        "pending_workers_count": self.server.enrollment.pending_count() if ident.get("admin") else 0,
                         "public_url": self._base_url(),
                         "version": __version__,
                         "archive_days": self.server.store.archive_days,
@@ -361,6 +411,28 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 if not ident:
                     return
                 self._send_json(HTTPStatus.OK, {"workers": self.server.store.list_workers()})
+                return
+
+            if path == "/api/workers/pending":
+                ident = self._require_auth(allow_local_ui=True)
+                if not ident or not self._require_admin(ident):
+                    return
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "pending": self.server.enrollment.list_pending(),
+                        "join_codes": self.server.enrollment.list_join_codes(),
+                        "enrollment_enabled": self.server.enrollment_enabled,
+                        "auto_approve": self.server.enrollment.auto_approve,
+                    },
+                )
+                return
+
+            if path == "/api/workers/join-codes":
+                ident = self._require_auth(allow_local_ui=True)
+                if not ident or not self._require_admin(ident):
+                    return
+                self._send_json(HTTPStatus.OK, {"join_codes": self.server.enrollment.list_join_codes()})
                 return
 
             if path == "/api/lanes":
@@ -449,6 +521,89 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     raise BoardError(str(exc), 400) from exc
                 self._send_json(HTTPStatus.CREATED, res)
                 return
+
+            # Worker self-enrollment: private-network knock OR HTTPS redemption with a one-time join_code.
+            # Never mints admin or human approver tokens.
+            if path == "/api/workers/enroll":
+                if not self.server.enrollment_enabled:
+                    raise BoardError("Worker self-enrollment is disabled on this board.", 403)
+                body = self._read_json()
+                client_ip = self.client_address[0] if self.client_address else ""
+                join_code = str(body.get("join_code") or "").strip()
+                mem_val = (
+                    _parse_int(body["mem_avail_mb"], "mem_avail_mb", minimum=0)
+                    if body.get("mem_avail_mb") not in (None, "")
+                    else None
+                )
+                meta_obj = body.get("meta") if isinstance(body.get("meta"), dict) else {}
+                if join_code:
+                    res = self.server.enrollment.redeem_join_code(
+                        join_code,
+                        worker_id=str(body.get("worker_id") or ""),
+                        hostname=str(body.get("hostname") or "unknown"),
+                        harness=str(body.get("harness") or "custom"),
+                        agent_type=str(body.get("agent_type") or "cli"),
+                        mem_avail_mb=mem_val,
+                        meta=meta_obj,
+                        client_ip=client_ip,
+                        repo_dir=str(body.get("repo_dir") or ""),
+                        tokens_path=self.server.tokens_path,
+                        store=self.server.store,
+                        board_url=self._base_url(),
+                    )
+                    status_code = HTTPStatus.OK if res.get("status") == "approved" else HTTPStatus.CREATED
+                    self._send_json(status_code, res)
+                    return
+
+                if not is_private_client(client_ip, self.headers, allow_remote=self.server.allow_remote_enroll):
+                    raise BoardError(
+                        "Direct worker enrollment is restricted to private/LAN/Tailscale peers. "
+                        "Provide a one-time join_code to enroll over HTTPS.",
+                        403,
+                    )
+                raw_roles = body.get("roles") if "roles" in body else body.get("requested_roles")
+                if isinstance(raw_roles, str):
+                    req_roles = [r.strip() for r in raw_roles.split(",") if r.strip()]
+                elif isinstance(raw_roles, list):
+                    req_roles = [str(r).strip() for r in raw_roles if str(r).strip()]
+                else:
+                    req_roles = ["general"]
+                raw_fb = body.get("fallbacks") if "fallbacks" in body else body.get("requested_fallbacks")
+                if isinstance(raw_fb, str):
+                    req_fb = [r.strip() for r in raw_fb.split(",") if r.strip()]
+                elif isinstance(raw_fb, list):
+                    req_fb = [str(r).strip() for r in raw_fb if str(r).strip()]
+                else:
+                    req_fb = []
+                res = self.server.enrollment.create_request(
+                    worker_id=str(body.get("worker_id") or ""),
+                    hostname=str(body.get("hostname") or "unknown"),
+                    harness=str(body.get("harness") or "custom"),
+                    requested_roles=req_roles,
+                    requested_fallbacks=req_fb,
+                    agent_type=str(body.get("agent_type") or "cli"),
+                    mem_avail_mb=mem_val,
+                    meta=meta_obj,
+                    client_ip=client_ip,
+                    repo_dir=str(body.get("repo_dir") or ""),
+                    tokens_path=self.server.tokens_path,
+                    store=self.server.store,
+                    board_url=self._base_url(),
+                )
+                status_code = HTTPStatus.OK if res.get("status") == "approved" else HTTPStatus.CREATED
+                self._send_json(status_code, res)
+                return
+
+            if path.startswith("/api/workers/enroll/") and path.endswith("/poll"):
+                parts = path.strip("/").split("/")
+                if len(parts) == 5:
+                    if not self.server.enrollment_enabled:
+                        raise BoardError("Worker self-enrollment is disabled on this board.", 403)
+                    req_id = unquote(parts[3])
+                    body = self._read_json()
+                    res = self.server.enrollment.poll_request(req_id, str(body.get("claim_secret") or ""))
+                    self._send_json(HTTPStatus.OK, res)
+                    return
 
             # REST API endpoints
             ident = self._require_auth(allow_local_ui=True)
@@ -640,6 +795,51 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 )
                 self._send_json(HTTPStatus.OK, {"worker": worker})
                 return
+
+            if path == "/api/workers/join-codes":
+                if not self._require_admin(ident):
+                    return
+                ttl_min = _parse_int(body["ttl_minutes"], "ttl_minutes", minimum=1, maximum=1440) if "ttl_minutes" in body else 15
+                req_app = _parse_bool(body["require_approval"], "require_approval") if "require_approval" in body else False
+                res = self.server.enrollment.create_join_code(
+                    roles=body.get("roles") or "general",
+                    fallbacks=body.get("fallbacks"),
+                    harness=str(body.get("harness") or ""),
+                    label=str(body.get("label") or ""),
+                    ttl_sec=ttl_min * 60,
+                    require_approval=req_app,
+                    created_by=author,
+                )
+                res["board_url"] = self._base_url()
+                self._send_json(HTTPStatus.CREATED, res)
+                return
+
+            if path.startswith("/api/workers/pending/"):
+                parts = path.strip("/").split("/")
+                if len(parts) == 5 and parts[4] in ("approve", "deny"):
+                    if not self._require_admin(ident):
+                        return
+                    req_id = unquote(parts[3])
+                    if parts[4] == "approve":
+                        res = self.server.enrollment.approve_request(
+                            req_id,
+                            roles=body.get("roles") if "roles" in body else None,
+                            fallbacks=body.get("fallbacks") if "fallbacks" in body else None,
+                            harness=str(body["harness"]) if body.get("harness") else None,
+                            label=str(body["label"]) if "label" in body else None,
+                            admin=False,
+                            tokens_path=self.server.tokens_path,
+                            store=self.server.store,
+                            board_url=self._base_url(),
+                        )
+                        self._send_json(HTTPStatus.OK, res)
+                        return
+                    res = self.server.enrollment.deny_request(
+                        req_id,
+                        reason=str(body.get("reason") or "Denied by board administrator"),
+                    )
+                    self._send_json(HTTPStatus.OK, res)
+                    return
 
             if path.startswith("/api/workers/") and path.endswith("/config"):
                 parts = path.strip("/").split("/")
@@ -1030,6 +1230,12 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     self.server.store.revoke_oauth_by_parent_prefix(prefix)
                 self._send_json(HTTPStatus.OK, {"ok": True, "revoked": n})
                 return
+            if path.startswith("/api/workers/join-codes/") and len(parts) == 4:
+                code_id = unquote(parts[3])
+                if not self.server.enrollment.revoke_join_code(code_id):
+                    raise BoardError(f"Join code '{code_id}' not found.", 404)
+                self._send_json(HTTPStatus.OK, {"ok": True, "revoked": True, "id": code_id})
+                return
             if path.startswith("/api/workers/") and len(parts) == 3:
                 worker_id = unquote(parts[2])
                 res = self.server.store.delete_worker(worker_id)
@@ -1081,6 +1287,36 @@ def main(argv: Optional[list[str]] = None) -> int:
             "any local process, including a local agent, could then approve gate cards."
         ),
     )
+    p.add_argument(
+        "--board-name",
+        default=os.environ.get("AGENT_BOARD_NAME", ""),
+        help="Human-friendly name advertised via /health and LAN discovery (default: hostname)",
+    )
+    p.add_argument(
+        "--discovery-port",
+        type=int,
+        default=int(os.environ.get("AGENT_BOARD_DISCOVERY_PORT", str(DEFAULT_DISCOVERY_PORT))),
+        help=f"UDP port for LAN discovery beacon (default {DEFAULT_DISCOVERY_PORT}; 0 disables)",
+    )
+    p.add_argument(
+        "--no-enrollment",
+        action="store_false",
+        dest="enrollment_enabled",
+        default=os.environ.get("AGENT_BOARD_ENROLLMENT", "1") != "0",
+        help="Disable worker self-enrollment (/api/workers/enroll)",
+    )
+    p.add_argument(
+        "--auto-approve-enrollment",
+        action="store_true",
+        default=os.environ.get("AGENT_BOARD_AUTO_APPROVE", "0") == "1",
+        help="Automatically approve enrollment requests from direct private/LAN/Tailscale peers (opt-in)",
+    )
+    p.add_argument(
+        "--allow-remote-enroll",
+        action="store_true",
+        default=os.environ.get("AGENT_BOARD_ALLOW_REMOTE_ENROLL", "0") == "1",
+        help="Allow unauthenticated knock requests through reverse proxies or non-private IPs (requires UI approval)",
+    )
     args = p.parse_args(argv)
 
     store = BoardStore(args.db, archive_days=max(0, args.archive_days))
@@ -1091,10 +1327,17 @@ def main(argv: Optional[list[str]] = None) -> int:
         public_url=args.public_url,
         local_admin=args.local_admin,
         local_human=args.local_admin and args.local_human,
+        board_name=args.board_name,
+        enrollment_enabled=args.enrollment_enabled,
+        auto_approve_enrollment=args.auto_approve_enrollment,
+        allow_remote_enroll=args.allow_remote_enroll,
+        discovery_port=args.discovery_port,
     )
+    beacon_info = f", udp_discovery={srv.beacon.bound_port}" if srv.beacon else ""
     print(
         f"agent-board v{__version__} listening on http://{args.host}:{args.port} "
-        f"(db={args.db}, local_admin={args.local_admin}, local_human={args.local_admin and args.local_human})",
+        f"(name={srv.board_name}, db={args.db}, local_admin={args.local_admin}, "
+        f"local_human={args.local_admin and args.local_human}, enrollment={args.enrollment_enabled}{beacon_info})",
         flush=True,
     )
     try:
