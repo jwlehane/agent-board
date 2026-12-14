@@ -485,6 +485,16 @@ class TestCliDefinitionsAndLocalApproval(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertNotIn("abt_", r.stdout)
 
+    def test_local_human_token_update_refuses_without_terminal(self) -> None:
+        from board.tokens import resolve_token
+        issued = issue_token(["*"], admin=True, human=False, label="cli-bot", path=self.tokens_path)
+        r = self.cli("token", "update", issued["record"]["prefix"], "--human")
+        self.assertEqual(r.returncode, 1)
+        ident = resolve_token(issued["token"], self.tokens_path)
+        self.assertIsNotNone(ident)
+        assert ident is not None
+        self.assertFalse(ident["human"])
+
 
 class TestMigrationV7(unittest.TestCase):
     def test_pre_v7_database_gains_assignment_columns(self) -> None:

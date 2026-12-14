@@ -256,7 +256,10 @@ class TestImportOverHttpAndCli(_ServerCase):
 
     def test_cli_import_local_twice(self) -> None:
         env = dict(os.environ)
-        env.update({"AGENT_BOARD_DB": str(self.root / "cli.db"), "AGENT_BOARD_TOKENS": str(self.root / "cli-tokens.json")})
+        env.update({"AGENT_BOARD_DB": str(self.root / "cli.db"),
+                    "AGENT_BOARD_TOKENS": str(self.root / "cli-tokens.json"),
+                    "AGENT_BOARD_CONFIG": str(self.root / "missing-worker.json"),
+                    "XDG_CONFIG_HOME": str(self.root / "cfg")})
         env.pop("AGENT_BOARD_URL", None)
         env.pop("AGENT_BOARD_TOKEN", None)
         cmd = [sys.executable, "-m", "board.cli", "import", "sprint-plan", str(FIXTURE)]

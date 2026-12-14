@@ -716,9 +716,9 @@ def _agent_type_payload(args: argparse.Namespace) -> Dict[str, Any]:
 def main(argv: Optional[List[str]] = None) -> int:
     cfg = load_worker_config()
     p = argparse.ArgumentParser(prog="agent-board", description="Vendor-agnostic multi-agent Kanban CLI")
-    p.add_argument("--url", default=os.environ.get("AGENT_BOARD_URL") or cfg.get("board_url", ""), help="Remote board URL")
-    p.add_argument("--token", default=os.environ.get("AGENT_BOARD_TOKEN") or cfg.get("token", ""), help="Scoped bearer token")
-    p.add_argument("--db", default=os.environ.get("AGENT_BOARD_DB"), help="Local SQLite path (when --url is unset)")
+    p.add_argument("--url", default=None, help="Remote board URL")
+    p.add_argument("--token", default=None, help="Scoped bearer token")
+    p.add_argument("--db", default=None, help="Local SQLite path (when --url is unset)")
     p.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -991,6 +991,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     t_rev.add_argument("prefix")
 
     args = p.parse_args(argv)
+    env_url = os.environ.get("AGENT_BOARD_URL") or ""
+    env_db = os.environ.get("AGENT_BOARD_DB") or ""
+    explicit_local = (args.db is not None or bool(env_db)) and args.url is None and not env_url
+    if args.url is None:
+        args.url = "" if explicit_local else (env_url or cfg.get("board_url", ""))
+    if args.db is None:
+        args.db = env_db or None
+    if args.token is None:
+        args.token = os.environ.get("AGENT_BOARD_TOKEN") or ("" if not args.url else cfg.get("token", ""))
     try:
         if args.cmd == "migrate":
             db_p = Path(args.db) if args.db else default_db_path()
@@ -1640,6 +1649,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 elif args.tok_cmd == "list":
                     _print_out(list_tokens(), args.as_json)
                 elif args.tok_cmd == "update":
+                    if args.human and not confirm_human_issuance():
+                        raise BoardError("Human approver flag not granted.", 403)
                     try:
                         updated = update_token(
                             args.prefix,

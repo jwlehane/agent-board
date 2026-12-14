@@ -159,7 +159,10 @@ class TestBusinessDemoWalkthrough(_ServerCase):
         env = dict(os.environ)
         env.pop("AGENT_BOARD_URL", None)
         env.pop("AGENT_BOARD_TOKEN", None)
-        env.update({"AGENT_BOARD_DB": str(self.root / "cli.db"), "AGENT_BOARD_TOKENS": str(self.root / "cli-tokens.json")})
+        env.update({"AGENT_BOARD_DB": str(self.root / "cli.db"),
+                    "AGENT_BOARD_TOKENS": str(self.root / "cli-tokens.json"),
+                    "AGENT_BOARD_CONFIG": str(self.root / "missing-worker.json"),
+                    "XDG_CONFIG_HOME": str(self.root / "cfg")})
         run = subprocess.run([sys.executable, "-m", "board.cli", "demo", "business"], cwd=REPO_DIR, env=env,
                              capture_output=True, text=True, timeout=60)
         self.assertEqual(run.returncode, 0, run.stderr)
