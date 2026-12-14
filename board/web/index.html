@@ -1594,17 +1594,23 @@
       const domain = (document.getElementById('dns-domain').value || 'board.example.com').trim();
       const port = window.location.port || '8731';
       document.getElementById('cmd-cf-tunnel').textContent =
-`cloudflared tunnel login
-cloudflared tunnel create agent-board
-cloudflared tunnel route dns agent-board ${domain}
-cloudflared tunnel run --url http://127.0.0.1:${port} agent-board`;
+`# In the agent-board folder on this machine (sudo for a desk install).
+# Logs in, creates the tunnel, routes DNS, installs the service,
+# sets the board's public URL, then checks it from outside:
+bash scripts/tunnel.sh setup --hostname ${domain} --port ${port}
+
+# Check it again any time, as Claude reaches it:
+agent-board public-check https://${domain}`;
 
       document.getElementById('cmd-ts-serve').textContent =
 `# Private to your Tailscale tailnet:
 tailscale serve --bg http://127.0.0.1:${port}
 
 # Or expose HTTPS publicly with Funnel (protected by abt_* bearer tokens):
-tailscale funnel --bg http://127.0.0.1:${port}`;
+tailscale funnel --bg http://127.0.0.1:${port}
+
+# Then check the Funnel address from outside:
+agent-board public-check https://<machine>.<tailnet>.ts.net`;
 
       document.getElementById('cmd-mcp-snippet').textContent =
 `Streamable HTTP MCP URL:  https://${domain}/mcp

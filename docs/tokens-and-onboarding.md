@@ -116,7 +116,7 @@ Use the private local stdio bridge (`agent-board-mcp`) in your Claude Desktop co
 ```
 
 ### Claude Web / Mobile / Duet (`claude.ai`)
-1. Expose `/mcp` over HTTPS (Cloudflare Tunnel or Tailscale Funnel; see the **Setup & DNS** tab).
+1. Expose `/mcp` over HTTPS (Cloudflare Tunnel or Tailscale Funnel; see the **Setup & DNS** tab). With a domain on Cloudflare, `bash scripts/tunnel.sh setup --hostname board.example.com` does it in one step, then `agent-board public-check https://board.example.com` confirms Claude can reach it.
 2. In `claude.ai` → **Settings → Connectors → Add Custom Connector**:
    - **Server URL:** `https://board.yourdomain.com/mcp`
    - **Sign-in method:** **OAuth** (Dynamic Client Registration + PKCE detected automatically via `/.well-known/oauth-authorization-server`)

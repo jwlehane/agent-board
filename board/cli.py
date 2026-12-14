@@ -36,6 +36,7 @@ from urllib.request import Request, urlopen
 from board import __version__
 from board import backup as backup_mod
 from board import demo as demo_mod
+from board import public_check
 from board.importer import parse_sprint_plan
 from board.migrations import run_migrations
 from board.store import SCHEMA_PATH, BoardError, BoardStore, default_archive_days, default_db_path
@@ -519,6 +520,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_app.add_argument("--note", default="")
 
     sub.add_parser("workers", help="List connected worker nodes")
+    sp_pub = sub.add_parser("public-check", help="Check the board's public HTTPS address from outside, as a hosted assistant sees it")
+    sp_pub.add_argument("public_url", nargs="?", default=None,
+                        help="Public address (default: AGENT_BOARD_PUBLIC_URL)")
+    sp_pub.add_argument("--allow-http", action="store_true",
+                        help="Allow http:// and local addresses (only for testing a local proxy)")
+    sp_pub.add_argument("--timeout", type=float, default=public_check.DEFAULT_TIMEOUT, help="Seconds per request")
     sp_bak = sub.add_parser("backup", help="Back up the local board database and record the result for Today")
     sp_bak.add_argument("--dest", default=None, help="Backup directory (default: AGENT_BOARD_BACKUP_DIR or ~/.local/share/agent-board/backups)")
     sp_bak.add_argument("--keep", type=int, default=backup_mod.DEFAULT_KEEP, help="How many backups to keep (default 14)")
@@ -688,6 +695,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                 cmd.append("--force")
             proc = subprocess.run(cmd)
             return proc.returncode
+
+        if args.cmd == "public-check":
+            target = args.public_url or os.environ.get("AGENT_BOARD_PUBLIC_URL", "")
+            if not target:
+                raise BoardError("Give the public address, e.g. agent-board public-check https://board.example.com", 2)
+            checks = public_check.run_checks(target, timeout=args.timeout, allow_http=args.allow_http)
+            if args.as_json:
+                print(json.dumps({"url": target, "passed": public_check.passed(checks), "checks": checks}, indent=2))
+            else:
+                print(public_check.format_results(target, checks))
+            return 0 if public_check.passed(checks) else 1
 
         if args.cmd in ("backup", "drill"):
             db_p = Path(args.db) if args.db else default_db_path()
