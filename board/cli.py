@@ -334,6 +334,17 @@ def _local_board_url() -> str:
     return f"http://{host}:{os.environ.get('AGENT_BOARD_PORT') or 8731}"
 
 
+DESK_UPDATE_STEPS = "git pull --ff-only in the checkout you installed from, then sudo bash install.sh --profile desk"
+DESK_UPDATE_HINT = (
+    "This is a desk install: 'agent-board update' is for the personal install. "
+    "To update a desk: " + DESK_UPDATE_STEPS + " (see docs/runbook.md)."
+)
+
+
+def _is_desk_install() -> bool:
+    return os.environ.get("AGENT_BOARD_PROFILE", "").strip().lower() == "desk"
+
+
 def _print_invite(res: Dict[str, Any], as_json: bool) -> None:
     if as_json:
         print(json.dumps(res, indent=2))
@@ -1036,6 +1047,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 0
 
         if args.cmd == "update":
+            if _is_desk_install():
+                raise BoardError(DESK_UPDATE_HINT, 2)
             update_script = Path(__file__).resolve().parent.parent / "update.sh"
             if not update_script.is_file():
                 raise BoardError(f"Update script not found: {update_script}", 404)
@@ -1230,7 +1243,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if upd.get("disabled"):
                     print("  Updates:       disabled (AGENT_BOARD_NO_UPDATE_CHECK)")
                 elif upd.get("update_available"):
-                    print(f"  Updates:       v{upd['latest']} available -> {upd.get('url', '')} (run: agent-board update)")
+                    how = DESK_UPDATE_STEPS if _is_desk_install() else "agent-board update"
+                    print(f"  Updates:       v{upd['latest']} available -> {upd.get('url', '')} (run: {how})")
                 elif upd.get("checked"):
                     print(f"  Updates:       up to date (latest v{upd.get('latest')})")
                 else:

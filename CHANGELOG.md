@@ -2,6 +2,18 @@
 
 All notable changes to `agent-board` are documented in this file.
 
+## v0.6.1 — 2026-12-15
+
+Support for a client's desk install.
+
+### Added
+- **Runbook** (`docs/runbook.md`): one page for whoever supports a desk install: where everything is, how to tell it is healthy, what to do for each failure (tunnel `530`, board `502`, failed backup or drill, a lost phone or leaked token, a misbehaving agent), how to update, how to restore a backup on the same server (rehearsed on a staged desk install), how to move to a new server, and how to remove a desk.
+
+### Fixed
+- Re-running the desk installer without `--host` or `--port` reset them to `127.0.0.1:8731`, moving the board off the port its tunnel points at. It now keeps the last run's values, as it already did for the public URL and copy command.
+- `agent-board update` on a desk install failed partway with a git error, and `doctor` suggested it there. `desk.env` now sets `AGENT_BOARD_PROFILE=desk`; on a desk, `update` refuses and prints the desk update steps, and `doctor` gives them instead.
+- The desk installer's closing message points at `scripts/tunnel.sh setup` when no public URL is set.
+
 ## v0.6.0 — 2026-12-14
 
 Reach the board from Claude on the web and your phone, and know it works before you try.
