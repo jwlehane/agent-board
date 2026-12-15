@@ -17,15 +17,16 @@
 #     [--no-human-token] [--no-start]
 #
 # Re-running upgrades the code in place; the database and tokens are kept and
-# migrations run (with an automatic pre-migration backup).
+# migrations run (with an automatic pre-migration backup). The host, port, public
+# URL and backup copy command from the last run are kept unless a flag sets them.
 #
 # For tests only: --prefix DIR writes everything under DIR, and --no-user uses
 # the current user instead of creating one. Together they need no root.
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-HOST="127.0.0.1"
-PORT="8731"
+HOST=""   # empty: keep the last run's value, else 127.0.0.1
+PORT=""   # empty: keep the last run's value, else 8731
 PUBLIC_URL=""
 SVC_USER="agent-board"
 PREFIX=""
@@ -53,7 +54,7 @@ done
 if [[ ! "$SVC_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
   echo "Invalid --user '$SVC_USER'." >&2; exit 2
 fi
-if [[ ! "$PORT" =~ ^[0-9]{1,5}$ ]]; then
+if [[ -n "$PORT" && ! "$PORT" =~ ^[0-9]{1,5}$ ]]; then
   echo "Invalid --port '$PORT'." >&2; exit 2
 fi
 if [[ "$COPY_CMD" == *"'"* || "$COPY_CMD" == *$'\n'* ]]; then
@@ -85,6 +86,20 @@ ETC_DIR="$PREFIX/etc/agent-board"
 ENV_FILE="$ETC_DIR/desk.env"
 UNIT_DIR="$PREFIX/etc/systemd/system"
 BIN_DIR="$PREFIX/usr/local/bin"
+
+# An upgrade keeps the address the board, and the tunnel in front of it, already use.
+if [[ -f "$ENV_FILE" ]]; then
+  if [[ -z "$HOST" ]]; then HOST="$(sed -n 's/^AGENT_BOARD_HOST=//p' "$ENV_FILE" | tail -1)"; fi
+  if [[ -z "$PORT" ]]; then PORT="$(sed -n 's/^AGENT_BOARD_PORT=//p' "$ENV_FILE" | tail -1)"; fi
+fi
+HOST="${HOST:-127.0.0.1}"
+PORT="${PORT:-8731}"
+if [[ ! "$PORT" =~ ^[0-9]{1,5}$ ]]; then
+  echo "Invalid port '$PORT' (from $ENV_FILE). Pass --port." >&2; exit 2
+fi
+if [[ ! "$HOST" =~ ^[A-Za-z0-9.:_-]+$ ]]; then
+  echo "Invalid host '$HOST' (from $ENV_FILE). Pass --host." >&2; exit 2
+fi
 
 # 1. The service user owns the data and nothing else.
 if [[ "$CREATE_USER" -eq 1 ]] && ! id -u "$SVC_USER" >/dev/null 2>&1; then
@@ -121,6 +136,7 @@ if [[ -f "$ENV_FILE" ]]; then
 fi
 {
   echo "# agent-board desk settings (written by install-desk.sh)"
+  echo "AGENT_BOARD_PROFILE=desk"
   echo "AGENT_BOARD_HOST=$HOST"
   echo "AGENT_BOARD_PORT=$PORT"
   echo "AGENT_BOARD_PUBLIC_URL=$PUBLIC_URL"
@@ -315,7 +331,8 @@ echo "✓ Owner's Desk installed. The board listens on http://${HOST}:${PORT} as
 echo "  Every request needs a token, even from this machine."
 echo "  Give each assistant its own lane token from the web UI; give an advisor an advisor token."
 if [[ -z "$PUBLIC_URL" ]]; then
-  echo "  To reach it from a hosted assistant, put it behind HTTPS (Cloudflare Tunnel or Tailscale Serve),"
-  echo "  then re-run with --public-url https://your-board-host"
+  echo "  To reach it from Claude on the web or a phone, put it on HTTPS with Cloudflare Tunnel:"
+  echo "    sudo bash scripts/tunnel.sh setup --hostname board.example.com --port ${PORT}"
+  echo "  (or Tailscale Funnel, then re-run with --public-url https://your-board-host)"
 fi
 echo "  Check it: sudo agent-board doctor"

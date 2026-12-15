@@ -121,7 +121,7 @@ What it sets up, beyond a plain install:
 - **The owner's approver link.** The installer prints a one-time link instead of a token. Open it on your phone and it creates your human approver token there, ready for your password manager. No admin token is written to disk.
 - **A wrapper** at `/usr/local/bin/agent-board` that runs the CLI as the service user, so `sudo agent-board today` works.
 
-It finishes by taking the first backup and running the first drill, and exits with an error if either fails. Re-running it upgrades the code in place and keeps the data. To put it on HTTPS for Claude on the web and your phone, see [the next section](#put-it-on-https-for-claude-on-the-web-and-your-phone).
+It finishes by taking the first backup and running the first drill, and exits with an error if either fails. Re-running it upgrades the code in place and keeps the data and settings (host, port, public URL, copy command). To update a desk: `git pull --ff-only` in the checkout, then run the installer again; `agent-board update` is for the personal install. Supporting a client's desk (health checks, what to do when something fails, restoring a backup, moving to a new server, removing it) is in [the runbook](docs/runbook.md). To put it on HTTPS for Claude on the web and your phone, see [the next section](#put-it-on-https-for-claude-on-the-web-and-your-phone).
 
 ### Put It on HTTPS for Claude on the Web and Your Phone
 

@@ -283,6 +283,56 @@ class TestDeskInstaller(unittest.TestCase):
         self.assertIn("AGENT_BOARD_BACKUP_COPY_CMD='cp {file}", env_file.read_text())
         self.assertEqual(BoardStore(data / "board.db").get_task_detail(card["id"])["task"]["title"], "Keep me")
 
+    def test_an_upgrade_keeps_the_address_the_tunnel_points_at(self) -> None:
+        # The runbook's update is "pull, then run the installer again". A run without
+        # --host/--port must not move the board off the port its tunnel points at.
+        def run(*flags: str) -> subprocess.CompletedProcess:
+            cmd = ["bash", str(REPO_DIR / "install.sh"), "--profile", "desk", "--prefix", str(self.prefix),
+                   "--no-user", "--no-start", "--no-human-token", *flags]
+            return subprocess.run(cmd, cwd=REPO_DIR, capture_output=True, text=True, timeout=120,
+                                  stdin=subprocess.DEVNULL)
+
+        env_file = self.prefix / "etc/agent-board/desk.env"
+        unit = self.prefix / "etc/systemd/system/agent-board.service"
+        first = run("--host", "127.0.0.2", "--port", "8799", "--public-url", "https://board.example.com")
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        upgrade = run()
+        self.assertEqual(upgrade.returncode, 0, upgrade.stdout + upgrade.stderr)
+        env_text = env_file.read_text()
+        for line in ("AGENT_BOARD_HOST=127.0.0.2", "AGENT_BOARD_PORT=8799",
+                     "AGENT_BOARD_PUBLIC_URL=https://board.example.com"):
+            self.assertIn(line + "\n", env_text)
+        self.assertIn("on 127.0.0.2:8799", unit.read_text())
+        self.assertIn("http://127.0.0.2:8799", upgrade.stdout)
+
+        moved = run("--port", "8800")
+        self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+        self.assertIn("AGENT_BOARD_PORT=8800\n", env_file.read_text())
+        self.assertIn("AGENT_BOARD_HOST=127.0.0.2\n", env_file.read_text())
+
+    def test_agent_board_update_on_a_desk_says_how_to_update_it(self) -> None:
+        res = self.install()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("AGENT_BOARD_PROFILE=desk\n", (self.prefix / "etc/agent-board/desk.env").read_text())
+        env = {**os.environ, "AGENT_BOARD_PROFILE": "desk", "PYTHONPATH": str(self.prefix / "opt/agent-board")}
+        upd = subprocess.run([sys.executable, "-m", "board.cli", "update"], cwd=self.prefix, env=env,
+                             capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        self.assertNotEqual(upd.returncode, 0)
+        out = upd.stdout + upd.stderr
+        self.assertIn("This is a desk install", out)
+        self.assertIn("sudo bash install.sh --profile desk", out)
+        self.assertNotIn("Backed up database", out, "update.sh must not run on a desk")
+
+    def test_a_fresh_install_without_flags_uses_the_defaults(self) -> None:
+        cmd = ["bash", str(REPO_DIR / "install.sh"), "--profile", "desk", "--prefix", str(self.prefix),
+               "--no-user", "--no-start", "--no-human-token"]
+        res = subprocess.run(cmd, cwd=REPO_DIR, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        env_text = (self.prefix / "etc/agent-board/desk.env").read_text()
+        self.assertIn("AGENT_BOARD_HOST=127.0.0.1\n", env_text)
+        self.assertIn("AGENT_BOARD_PORT=8731\n", env_text)
+        self.assertIn("tunnel.sh setup --hostname board.example.com --port 8731", res.stdout)
+
     def test_bad_flags_are_refused(self) -> None:
         self.assertEqual(self.install("--port", "http").returncode, 2)
         self.assertEqual(self.install("--backup-copy-cmd", "it's").returncode, 2)
