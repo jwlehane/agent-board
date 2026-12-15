@@ -121,7 +121,36 @@ What it sets up, beyond a plain install:
 - **The owner's approver link.** The installer prints a one-time link instead of a token. Open it on your phone and it creates your human approver token there, ready for your password manager. No admin token is written to disk.
 - **A wrapper** at `/usr/local/bin/agent-board` that runs the CLI as the service user, so `sudo agent-board today` works.
 
-It finishes by taking the first backup and running the first drill, and exits with an error if either fails. Re-running it upgrades the code in place and keeps the data. Put the board behind HTTPS (Cloudflare Tunnel, Tailscale Funnel or a reverse proxy) before you share `--public-url`.
+It finishes by taking the first backup and running the first drill, and exits with an error if either fails. Re-running it upgrades the code in place and keeps the data. To put it on HTTPS for Claude on the web and your phone, see [the next section](#put-it-on-https-for-claude-on-the-web-and-your-phone).
+
+### Put It on HTTPS for Claude on the Web and Your Phone
+
+Hosted assistants (Claude on the web and mobile, ChatGPT) need a public `https://` address. If you have a domain on Cloudflare, one command sets up a Cloudflare Tunnel, which opens no ports on your router:
+
+```bash
+bash scripts/tunnel.sh setup --hostname board.example.com
+```
+
+It logs in to Cloudflare (once, in a browser), creates a tunnel, points `board.example.com` at it, and writes a config that sends only that hostname to the board. It then installs `agent-board-tunnel.service`, tells the board its new address and restarts it, and finally checks the address from outside. Run it as root for a desk install. Running it again is safe. It needs [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/); add `--overwrite-dns` if the name already has a DNS record.
+
+The check is also a command of its own. Run it whenever a hosted assistant cannot connect:
+
+```bash
+agent-board public-check https://board.example.com    # or: bash scripts/tunnel.sh check https://board.example.com
+```
+
+It goes out through DNS and the tunnel the way Claude does, exits `0` only when every check passes, and says what to do about the first one that fails:
+
+| Check | Passes when |
+| :--- | :--- |
+| address | It is `https://` and not a local address |
+| dns | The name resolves |
+| reachable | The board answers `/health` through it. A stopped tunnel fails here (Cloudflare answers `530`) |
+| oauth metadata | `/.well-known/oauth-protected-resource` names this address, so OAuth sends clients back to it |
+| token required | `/api/me` without a token is refused, so the public address never signs a visitor in as the loopback local admin |
+| mcp sign-in | `/mcp` without a token answers `401` and points at this address's metadata, which is how Claude starts OAuth |
+
+Using Tailscale Funnel or your own reverse proxy instead? Skip `setup` and run the check against that address.
 
 ---
 
@@ -290,7 +319,7 @@ Cards in a lane nobody has defined still work; the board warns you. Set `AGENT_B
 
 - **Only a human approves (`v0.4.0`):** Approving a `gate` or `review` card needs a token minted with `--human`. Admin rights alone are not enough, so an agent holding an admin token still cannot approve, claim or complete an unapproved `gate` card, or archive and restore one to `done`. Connections through MCP or OAuth are never treated as human, even when authorized with a human token. `pair` cards are the one place agents sign off, and only on each other's work: the builder's worker id and token can never approve it. Only a human can mint a human token or turn the flag on. A person gets one by opening an **approver link** (below); creating a link needs a human approver signed in, or a person at the server's terminal.
 
-- **Proxy-safe local admin:** Starting the server with `--local-admin` only auto-signs in direct connections from `127.0.0.1` / `::1` when no proxy headers (`X-Forwarded-For` or `CF-Connecting-IP`) are present and no token was sent. Public requests and `/mcp` always require a token. Local admin is not human: agents on the same machine reach the same loopback port, so it cannot approve unless you also pass `--local-human` (only do that on a machine no agent runs on).
+- **Proxy-safe local admin:** Starting the server with `--local-admin` only auto-signs in direct connections from `127.0.0.1` / `::1` when no proxy headers (`X-Forwarded-For` or `CF-Connecting-IP`) are present and no token was sent. Public requests and `/mcp` always require a token. `agent-board public-check` proves this from outside: it fails if the public address lets a visitor in without a token. Local admin is not human: agents on the same machine reach the same loopback port, so it cannot approve unless you also pass `--local-human` (only do that on a machine no agent runs on).
 
 - **Approver links instead of pasted tokens (`v0.5.0`):** An approver signed in to the Web UI clicks **Workers → + Invite Approver** and sends the link to their other phone or a co-owner. Opening it creates that person's human approver token in their own browser and signs them in, so the browser's password manager can save it. A link works once, expires (1 hour to 7 days, default 24 hours), can be cancelled, and is stored only as a hash, so a link left in an old message stops working once it is used. Admin tokens, agents, MCP and advisors cannot create one. For the very first approver, the installer prints a link, or run `agent-board token invite` in a terminal on the server.
 
@@ -328,6 +357,7 @@ Pass `--url` and `--token` (or set `AGENT_BOARD_URL` and `AGENT_BOARD_TOKEN`) to
 | `agent-board archive [TASK_ID \| --older-than N --apply]` | Archive a card or clean up `done` cards older than N days (dry-run by default) |
 | `agent-board unarchive TASK_ID [--to done\|ready]` | Restore an `archived` card to `done` or reopen it to `ready` |
 | `agent-board doctor` | Run health, file-permission, CLI, and update checks |
+| `agent-board public-check [URL] [--timeout 10]` | Check the public HTTPS address from outside, as a hosted assistant reaches it (exits `1` until every check passes) |
 | `agent-board demo business` | Load the Hillside Landscaping demo onto an empty board, for a [10-minute phone walkthrough](docs/demo-walkthrough.md) |
 | `agent-board import sprint-plan FILE [--dry-run] [--plan NAME] [--no-create-lanes]` | Turn a Markdown plan into lanes and cards; safe to run again |
 | `agent-board backup [--dest DIR] [--keep 14] [--copy-cmd CMD]` | Write a verified backup with a manifest, prune old ones, optionally copy it offsite |

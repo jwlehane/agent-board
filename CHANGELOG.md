@@ -2,6 +2,18 @@
 
 All notable changes to `agent-board` are documented in this file.
 
+## v0.6.0 — 2026-12-14
+
+Reach the board from Claude on the web and your phone, and know it works before you try.
+
+### Added
+- **Tunnel helper** (`scripts/tunnel.sh`): `setup --hostname board.example.com` runs the Cloudflare Tunnel steps in order: login (once), create (credentials `0600`), DNS route, a config that sends only that hostname to `http://127.0.0.1:PORT` and answers `404` to anything else, and an `agent-board-tunnel.service` unit (a user unit, or a system unit as root). It then sets the board's public URL in `desk.env` or the user service, restarts the board, and checks the address from outside until it passes. A step already done is skipped, so running it again is safe. Also `run` (the tunnel in this terminal) and `check URL`. Flags: `--port`, `--name`, `--overwrite-dns`, `--no-service`, `--no-start`, `--no-board-update`, `--no-check`, `--config-dir`, `--prefix`.
+- **`agent-board public-check [URL]`** (`board/public_check.py`): checks the public address the way a hosted assistant reaches it, through DNS and the tunnel: HTTPS and not a local address, DNS, `/health` answered by agent-board, `/.well-known/oauth-protected-resource` naming this address, `/api/me` refused without a token, and `/mcp` answering `401` with a `WWW-Authenticate` header that points at this address's metadata. Each failure says what to do: a Cloudflare `530` means the tunnel is not running, a `502` means it cannot reach the board, and a wrong address in the metadata names the `AGENT_BOARD_PUBLIC_URL` to set. Exits `1` until every check passes; `--json` for scripts. Uses `AGENT_BOARD_PUBLIC_URL` when no address is given.
+- The Web UI's **Setup & DNS** tab shows the helper and the check instead of four raw `cloudflared` commands.
+
+### Security
+- `public-check` fails if the public address signs a visitor in without a token, which is what a proxy that drops `X-Forwarded-For` and `CF-Connecting-IP` would do while `--local-admin` is on.
+
 ## v0.5.0 — 2026-12-13
 
 The Owner's Desk release: the board as one business's command center, run on its own server, with a first screen that says what needs the owner.
