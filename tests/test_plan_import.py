@@ -207,18 +207,26 @@ class TestImportToStore(unittest.TestCase):
 
     def test_import_key_is_unique_in_the_database(self) -> None:
         self.store.import_plan(self.parsed)
-        with sqlite3.connect(self.db) as conn:
-            key = conn.execute("SELECT import_key FROM tasks WHERE import_key IS NOT NULL LIMIT 1").fetchone()[0]
-            with self.assertRaises(sqlite3.IntegrityError):
-                conn.execute(
-                    "INSERT INTO tasks(id, title, created_at, import_key) VALUES ('t_dupe', 'x', 0, ?)", (key,)
-                )
+        conn = sqlite3.connect(self.db)
+        try:
+            with conn:
+                key = conn.execute("SELECT import_key FROM tasks WHERE import_key IS NOT NULL LIMIT 1").fetchone()[0]
+                with self.assertRaises(sqlite3.IntegrityError):
+                    conn.execute(
+                        "INSERT INTO tasks(id, title, created_at, import_key) VALUES ('t_dupe', 'x', 0, ?)", (key,)
+                    )
+        finally:
+            conn.close()
 
     def test_migration_v10_adds_import_key_to_an_older_board(self) -> None:
-        with sqlite3.connect(self.db) as conn:
-            conn.execute("DROP INDEX idx_tasks_import_key")
-            conn.execute("ALTER TABLE tasks DROP COLUMN import_key")
-            conn.execute("DELETE FROM schema_migrations WHERE version=10")
+        conn = sqlite3.connect(self.db)
+        try:
+            with conn:
+                conn.execute("DROP INDEX idx_tasks_import_key")
+                conn.execute("ALTER TABLE tasks DROP COLUMN import_key")
+                conn.execute("DELETE FROM schema_migrations WHERE version=10")
+        finally:
+            conn.close()
         res = run_migrations(self.db, SCHEMA_PATH)
         self.assertEqual(res["current_version"], MIGRATIONS[-1][0])
         self.assertIn({"version": 10, "name": "tasks_import_key"}, res["applied"])

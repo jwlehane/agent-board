@@ -2,6 +2,17 @@
 
 All notable changes to `agent-board` are documented in this file.
 
+## v0.6.2 — 2026-12-15
+
+### Fixed
+- **Unified Agent Types Across Enrollment, Worker Script & Web UI:**
+  - Replaced free-text harness inputs in **One-Time Worker Join Code** (`#jc-harness`) and **Approve Pending Worker** (`#ae-harness`) with dropdowns populated from the live `harnesses` table, and standardized **Workers** tab terminology on **Lanes** and **Agent Types**.
+  - Added `BoardStore.resolve_harness()` and case-insensitive harness normalization + `agent_type` derivation across `board/discovery.py` and `BoardStore.worker_heartbeat()`.
+  - Returned `harness_adapter` and `harness_default_cmd` in `worker-heartbeat` responses and wired `scripts/agent-worker.sh` + `buildConnectionSnippets()` so custom UI-created agent types run using their configured adapter/command.
+- **Automatic Worker-to-Token Role Sync:** `POST /api/workers/<id>/config` now syncs updated primary + fallback roles to matching non-admin, non-human, non-advisor worker tokens by default (`sync_token_roles=true` toggle in **Edit Worker Routing**), preventing silent `403` drift.
+- **Active MCP Agent Coverage in `Today`, Lanes & Agent Types:** Recently active non-advisor MCP/agent tokens (`claude`, `claude-duet`, etc.) now count toward lane and agent-type coverage across `GET /api/today`, `GET /api/lanes`, and `GET /api/harnesses`, eliminating false "uncovered lane" alerts.
+- **Test Hygiene:** Closed SQLite test connections explicitly in `test_today_and_advisor.py` and `test_plan_import.py` to eliminate `ResourceWarning` noise.
+
 ## v0.6.1 — 2026-12-15
 
 Support for a client's desk install.

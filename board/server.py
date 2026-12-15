@@ -368,7 +368,8 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     return
                 allowed = None if reads_all_lanes(ident) else list(ident.get("roles") or [])
                 visible = _parse_int(qs["visible"], "visible", minimum=1, maximum=50) if "visible" in qs else 5
-                self._send_json(HTTPStatus.OK, self.server.store.today(allowed_roles=allowed, visible=visible))
+                toks = list_tokens(self.server.tokens_path)
+                self._send_json(HTTPStatus.OK, self.server.store.today(allowed_roles=allowed, visible=visible, active_tokens=toks))
                 return
 
             if path == "/api/tasks":
@@ -439,14 +440,16 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 ident = self._require_auth(allow_local_ui=True)
                 if not ident:
                     return
-                self._send_json(HTTPStatus.OK, {"lanes": self.server.store.list_lanes()})
+                toks = list_tokens(self.server.tokens_path)
+                self._send_json(HTTPStatus.OK, {"lanes": self.server.store.list_lanes(active_tokens=toks)})
                 return
 
             if path == "/api/harnesses":
                 ident = self._require_auth(allow_local_ui=True)
                 if not ident:
                     return
-                self._send_json(HTTPStatus.OK, {"harnesses": self.server.store.list_harnesses()})
+                toks = list_tokens(self.server.tokens_path)
+                self._send_json(HTTPStatus.OK, {"harnesses": self.server.store.list_harnesses(active_tokens=toks)})
                 return
 
             if path == "/api/tokens":
@@ -848,13 +851,28 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                         return
                     worker_id = unquote(parts[2])
                     paused_val = _parse_bool(body["paused"], "paused") if "paused" in body else None
+                    sync_tokens = _parse_bool(body["sync_token_roles"], "sync_token_roles") if "sync_token_roles" in body else True
                     worker = self.server.store.update_worker_config(
                         worker_id=worker_id,
                         paused=paused_val,
                         roles=body.get("roles") if isinstance(body.get("roles"), list) else None,
                         fallbacks=body.get("fallbacks") if isinstance(body.get("fallbacks"), list) else None,
                     )
-                    self._send_json(HTTPStatus.OK, {"worker": worker})
+                    synced_tokens = []
+                    if sync_tokens and ("roles" in body or "fallbacks" in body):
+                        merged_roles = list(
+                            dict.fromkeys(
+                                [str(r).strip() for r in ((worker.get("roles") or []) + (worker.get("fallbacks") or [])) if str(r).strip()]
+                            )
+                        )
+                        if merged_roles:
+                            for tok_rec in list_tokens(self.server.tokens_path):
+                                if tok_rec.get("admin") or tok_rec.get("human") or tok_rec.get("advisor"):
+                                    continue
+                                if str(tok_rec.get("label") or "").strip().lower() == worker_id.lower():
+                                    update_token(tok_rec["prefix"], roles=merged_roles, path=self.server.tokens_path)
+                                    synced_tokens.append(tok_rec["prefix"])
+                    self._send_json(HTTPStatus.OK, {"worker": worker, "synced_tokens": synced_tokens})
                     return
 
             if path == "/api/import/sprint-plan":

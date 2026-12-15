@@ -288,6 +288,11 @@ class EnrollmentManager:
         if not eff_wid:
             raise BoardError("worker_id is required for enrollment.", 400)
         eff_harness = (matched.get("harness") or harness or "custom").strip()
+        if store is not None:
+            h_def = store.resolve_harness(eff_harness)
+            if h_def is not None:
+                eff_harness = str(h_def["id"])
+                agent_type = str(h_def["agent_type"])
         eff_roles = list(matched["roles"])
         eff_fb = list(matched["fallbacks"])
         eff_label = (matched.get("label") or eff_wid).strip()
@@ -395,6 +400,13 @@ class EnrollmentManager:
             raise BoardError("worker_id must be <= 128 characters.", 400)
         roles = [str(r).strip() for r in (requested_roles or ["general"]) if str(r).strip()] or ["general"]
         fallbacks = [str(r).strip() for r in (requested_fallbacks or []) if str(r).strip()]
+        eff_harness = (harness or "custom").strip()[:64]
+        eff_agent_type = (agent_type or "cli").strip()[:32]
+        if store is not None:
+            h_def = store.resolve_harness(eff_harness)
+            if h_def is not None:
+                eff_harness = str(h_def["id"])
+                eff_agent_type = str(h_def["agent_type"])
         now = time.time()
 
         with self._lock:
@@ -425,8 +437,8 @@ class EnrollmentManager:
                 "worker_id": wid,
                 "hostname": (hostname or "unknown").strip()[:128],
                 "client_ip": (client_ip or "").strip()[:64],
-                "harness": (harness or "custom").strip()[:64],
-                "agent_type": (agent_type or "cli").strip()[:32],
+                "harness": eff_harness,
+                "agent_type": eff_agent_type,
                 "requested_roles": roles,
                 "requested_fallbacks": fallbacks,
                 "mem_avail_mb": mem_avail_mb,
@@ -523,6 +535,12 @@ class EnrollmentManager:
                 assigned_fallbacks = [str(r).strip() for r in fallbacks if str(r).strip()]
 
             eff_harness = (harness or rec["harness"] or "custom").strip()
+            eff_agent_type = rec["agent_type"]
+            if store is not None:
+                h_def = store.resolve_harness(eff_harness)
+                if h_def is not None:
+                    eff_harness = str(h_def["id"])
+                    eff_agent_type = str(h_def["agent_type"])
             eff_label = (label if label is not None else rec["worker_id"]).strip() or rec["worker_id"]
 
             # Grant token scopes covering both primary roles and fallbacks.
@@ -541,6 +559,7 @@ class EnrollmentManager:
             rec["assigned_roles"] = assigned_roles
             rec["assigned_fallbacks"] = assigned_fallbacks
             rec["harness"] = eff_harness
+            rec["agent_type"] = eff_agent_type
             rec["label"] = eff_label
             rec["token_prefix"] = minted["record"]["prefix"]
             rec["handoff_token"] = minted["token"]
@@ -550,7 +569,7 @@ class EnrollmentManager:
 
             worker_id = rec["worker_id"]
             hostname = rec["hostname"]
-            agent_type = rec["agent_type"]
+            agent_type = eff_agent_type
             mem_avail_mb = rec.get("mem_avail_mb")
             meta = dict(rec.get("meta") or {})
             prefix = minted["record"]["prefix"]

@@ -528,8 +528,8 @@
       <div class="card" id="worker-types-card">
         <div class="card-head">
           <div>
-            <h2>Lanes &amp; Worker Types</h2>
-            <p class="desc">Manage specialist lanes (with automatic alias mapping) and agent harnesses/adapters used across workers and onboarding commands.</p>
+            <h2>Lanes &amp; Agent Types</h2>
+            <p class="desc">Manage specialist lanes (with automatic alias mapping) and agent types/adapters used across workers, cards, and onboarding.</p>
           </div>
           <div class="toolbar">
             <button type="button" class="btn btn-primary" id="btn-add-lane">+ Add Lane</button>
@@ -537,7 +537,7 @@
           </div>
         </div>
         <div>
-          <h3 style="margin:0 0 0.45rem;font-size:0.84rem;color:var(--muted);text-transform:uppercase;letter-spacing:0.04em">Lanes / Roles</h3>
+          <h3 style="margin:0 0 0.45rem;font-size:0.84rem;color:var(--muted);text-transform:uppercase;letter-spacing:0.04em">Lanes</h3>
           <div class="table-wrap">
             <table>
               <thead>
@@ -556,7 +556,7 @@
           </div>
         </div>
         <div>
-          <h3 style="margin:0.35rem 0 0.45rem;font-size:0.84rem;color:var(--muted);text-transform:uppercase;letter-spacing:0.04em">Agent Types (Harnesses)</h3>
+          <h3 style="margin:0.35rem 0 0.45rem;font-size:0.84rem;color:var(--muted);text-transform:uppercase;letter-spacing:0.04em">Agent Types</h3>
           <div class="table-wrap">
             <table>
               <thead>
@@ -589,7 +589,7 @@
               <tr>
                 <th>Prefix</th>
                 <th>Label</th>
-                <th>Harness</th>
+                <th>Agent Type</th>
                 <th>Roles</th>
                 <th>Rights</th>
                 <th>Last Used</th>
@@ -793,7 +793,7 @@
             <input id="aw-label" required placeholder="e.g. macbook-claude, cursor-ide, claude-duet">
           </div>
           <div class="field">
-            <label for="aw-harness">Agent / Harness Brand</label>
+            <label for="aw-harness">Agent Type</label>
             <select id="aw-harness"></select>
           </div>
           <div class="field">
@@ -888,8 +888,8 @@
         </div>
         <div class="grid-2">
           <div class="field">
-            <label for="ae-harness">Harness</label>
-            <input id="ae-harness" required placeholder="e.g. agy, claude, codex">
+            <label for="ae-harness">Agent Type</label>
+            <select id="ae-harness" required></select>
           </div>
           <div class="field">
             <label for="ae-label">Token Label</label>
@@ -920,8 +920,8 @@
             <input id="jc-label" placeholder="e.g. gateway, dev-claude">
           </div>
           <div class="field">
-            <label for="jc-harness">Harness (optional)</label>
-            <input id="jc-harness" placeholder="e.g. agy, claude, codex">
+            <label for="jc-harness">Agent Type (optional)</label>
+            <select id="jc-harness"></select>
           </div>
         </div>
         <div class="grid-2">
@@ -972,6 +972,9 @@
           <label for="ew-fallbacks">Fallback Roles (optional, comma-separated)</label>
           <input id="ew-fallbacks" list="lanes-datalist" placeholder="e.g. general">
         </div>
+        <label style="display:flex;align-items:center;gap:0.45rem;font-size:0.84rem;cursor:pointer">
+          <input type="checkbox" id="ew-sync-token" checked> Also sync matching worker token lanes
+        </label>
         <p style="margin:0;font-size:0.78rem;color:var(--muted)">Updated roles take effect automatically on the worker's next poll/heartbeat.</p>
       </div>
       <div class="modal-foot">
@@ -2039,21 +2042,37 @@ Authorization: Bearer abt_<your-scoped-token>`;
     }
 
     function populateAgentSelect() {
-      const sel = document.getElementById('aw-harness');
-      const prev = sel.value;
       const catalog = getHarnessCatalog();
-      const list = awTypeFilter === 'all' ? catalog : catalog.filter((a) => a.type === awTypeFilter);
       const groups = [
         ['cli', 'CLI Pull-Workers'],
         ['gui', 'GUI / IDE Agents'],
         ['cloud', 'Cloud / Hosted Agents'],
       ];
-      sel.innerHTML = groups.map(([t, lbl]) => {
-        const items = list.filter((a) => a.type === t);
-        if (!items.length) return '';
-        return `<optgroup label="${lbl}">${items.map((a) => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join('')}</optgroup>`;
+      const buildOptions = (items) => groups.map(([t, lbl]) => {
+        const sub = items.filter((a) => a.type === t);
+        if (!sub.length) return '';
+        return `<optgroup label="${lbl}">${sub.map((a) => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join('')}</optgroup>`;
       }).join('');
-      if (list.some((a) => a.id === prev)) sel.value = prev;
+
+      const sel = document.getElementById('aw-harness');
+      const prev = sel.value;
+      const awList = awTypeFilter === 'all' ? catalog : catalog.filter((a) => a.type === awTypeFilter);
+      sel.innerHTML = buildOptions(awList);
+      if (awList.some((a) => a.id === prev)) sel.value = prev;
+
+      const aeSel = document.getElementById('ae-harness');
+      if (aeSel) {
+        const prevAe = aeSel.value;
+        aeSel.innerHTML = buildOptions(catalog);
+        if (catalog.some((a) => a.id === prevAe)) aeSel.value = prevAe;
+      }
+
+      const jcSel = document.getElementById('jc-harness');
+      if (jcSel) {
+        const prevJc = jcSel.value;
+        jcSel.innerHTML = `<option value="">Auto (let worker report)</option>${buildOptions(catalog)}`;
+        if (catalog.some((a) => a.id === prevJc)) jcSel.value = prevJc;
+      }
       updateAgentDesc();
     }
 
@@ -2066,7 +2085,10 @@ Authorization: Bearer abt_<your-scoped-token>`;
 
     function buildConnectionSnippets(agent, url, token, label, roles, withAvmc = false) {
       const avmcFlag = withAvmc ? ' --with-avmc' : '';
-      const cliSnippet = `bash worker-install.sh --url "${url}" --token "${token}" --worker-id "${label}" --role "${roles}" --harness "${agent.id}"${avmcFlag}`;
+      const cmdPrefix = agent.adapter === 'custom' && agent.default_cmd
+        ? `CUSTOM_AGENT_CMD="${String(agent.default_cmd).replaceAll('"', '\\"')}" `
+        : '';
+      const cliSnippet = `${cmdPrefix}bash worker-install.sh --url "${url}" --token "${token}" --worker-id "${label}" --role "${roles}" --harness "${agent.id}"${avmcFlag}`;
       const stdioSnippet = JSON.stringify({
         mcpServers: {
           'agent-board': {
@@ -2920,7 +2942,18 @@ Authorization: Bearer abt_<your-scoped-token>`;
           document.getElementById('ae-summary').textContent = `Host: ${p.hostname}${p.client_ip ? ` (${p.client_ip})` : ''} · Verify code: ${p.code}`;
           document.getElementById('ae-roles').value = (p.requested_roles || ['general']).join(', ');
           document.getElementById('ae-fallbacks').value = (p.requested_fallbacks || []).join(', ');
-          document.getElementById('ae-harness').value = p.harness || 'custom';
+          const aeHarnessEl = document.getElementById('ae-harness');
+          const reqH = (p.harness || 'custom').trim();
+          const matchedOpt = Array.from(aeHarnessEl.options).find((o) => o.value.toLowerCase() === reqH.toLowerCase());
+          if (matchedOpt) {
+            aeHarnessEl.value = matchedOpt.value;
+          } else {
+            const opt = document.createElement('option');
+            opt.value = reqH;
+            opt.textContent = `${reqH} (unregistered)`;
+            aeHarnessEl.appendChild(opt);
+            aeHarnessEl.value = reqH;
+          }
           document.getElementById('ae-label').value = p.worker_id || '';
           document.getElementById('ae-status').textContent = '';
           document.getElementById('approve-enroll-dialog').showModal();
@@ -3034,10 +3067,12 @@ Authorization: Bearer abt_<your-scoped-token>`;
       const wid = document.getElementById('ew-id').value;
       const roles = document.getElementById('ew-roles').value.split(',').map((s) => s.trim()).filter(Boolean);
       const fallbacks = document.getElementById('ew-fallbacks').value.split(',').map((s) => s.trim()).filter(Boolean);
+      const syncTokenRoles = document.getElementById('ew-sync-token') ? document.getElementById('ew-sync-token').checked : true;
       try {
-        await api('POST', `/api/workers/${encodeURIComponent(wid)}/config`, { roles, fallbacks });
+        const res = await api('POST', `/api/workers/${encodeURIComponent(wid)}/config`, { roles, fallbacks, sync_token_roles: syncTokenRoles });
         document.getElementById('edit-worker-dialog').close();
-        showToast(`Updated routing for ${wid}`);
+        const syncedN = (res.synced_tokens || []).length;
+        showToast(syncedN ? `Updated routing for ${wid} & synced ${syncedN} token(s)` : `Updated routing for ${wid}`);
         await refreshAll();
       } catch (err) {
         document.getElementById('ew-status').textContent = err.message;

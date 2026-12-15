@@ -308,8 +308,12 @@ class TestTodayOnARealBoard(unittest.TestCase):
 
     def test_unreadable_source_on_a_real_board(self) -> None:
         ids = self._scenario()
-        with sqlite3.connect(self.db) as conn:
-            conn.execute("DROP TABLE workers")
+        conn = sqlite3.connect(self.db)
+        try:
+            with conn:
+                conn.execute("DROP TABLE workers")
+        finally:
+            conn.close()
         out = self.store.today(now=int(time.time()) + 2 * DAY)
         self.assertTrue(out["blind"])
         self.assertEqual(out["top"][0]["kind"], "blind")
@@ -339,9 +343,13 @@ class TestTodayOnARealBoard(unittest.TestCase):
             self.store.record_health_check("Bad Name!", True)
 
     def test_migration_v9_adds_health_checks_to_an_older_board(self) -> None:
-        with sqlite3.connect(self.db) as conn:
-            conn.execute("DROP TABLE health_checks")
-            conn.execute("DELETE FROM schema_migrations WHERE version=9")
+        conn = sqlite3.connect(self.db)
+        try:
+            with conn:
+                conn.execute("DROP TABLE health_checks")
+                conn.execute("DELETE FROM schema_migrations WHERE version=9")
+        finally:
+            conn.close()
         res = run_migrations(self.db, SCHEMA_PATH)
         self.assertEqual(res["current_version"], MIGRATIONS[-1][0])
         self.assertIn({"version": 9, "name": "health_checks_table"}, res["applied"])

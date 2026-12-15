@@ -1500,6 +1500,38 @@ class BoardStore:
     # ------------------------------------------------------------------
     # Workers Fleet Registry & Pull-Based Config
     # ------------------------------------------------------------------
+    @staticmethod
+    def _active_token_entries(
+        active_tokens: Optional[List[Dict[str, Any]]],
+        now: int,
+        window_sec: int = 86400,
+    ) -> List[Dict[str, Any]]:
+        """Project recently used non-advisor agent tokens (MCP / CLI) as active coverage."""
+        out: List[Dict[str, Any]] = []
+        for tok in active_tokens or []:
+            if tok.get("advisor"):
+                continue
+            lu = tok.get("last_used_at")
+            if lu is None or (now - int(lu)) > window_sec:
+                continue
+            h = str(tok.get("harness") or "").strip().lower()
+            if h in ("", "web-ui", "cli", "generic"):
+                continue
+            roles = [str(r).strip().lower() for r in (tok.get("roles") or []) if str(r).strip()]
+            if not roles:
+                continue
+            ident_id = str(tok.get("label") or tok.get("prefix") or "").strip()
+            if not ident_id:
+                continue
+            out.append({
+                "id": ident_id,
+                "harness": h,
+                "lanes": roles,
+                "online": True,
+                "paused": False,
+            })
+        return out
+
     def worker_heartbeat(
         self,
         worker_id: str,
@@ -1529,6 +1561,24 @@ class BoardStore:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                eff_h = (harness or "").strip()
+                h_row = (
+                    conn.execute(
+                        "SELECT id, agent_type, adapter, default_cmd FROM harnesses WHERE lower(id)=?",
+                        (eff_h.lower(),),
+                    ).fetchone()
+                    if eff_h
+                    else None
+                )
+                adapter_name = "custom"
+                default_cmd_val = ""
+                if h_row:
+                    harness = str(h_row["id"])
+                    if atype == "cli" and h_row["agent_type"] in ("cli", "gui", "cloud"):
+                        atype = str(h_row["agent_type"])
+                    adapter_name = str(h_row["adapter"] or "custom")
+                    default_cmd_val = str(h_row["default_cmd"] or "")
+
                 existing = conn.execute("SELECT * FROM workers WHERE id=?", (worker_id,)).fetchone()
                 if existing:
                     # Preserve server-side roles/fallbacks if an admin updated them remotely
@@ -1589,7 +1639,10 @@ class BoardStore:
                     )
                 conn.execute("COMMIT")
                 row = conn.execute("SELECT * FROM workers WHERE id=?", (worker_id,)).fetchone()
-                return self._format_worker(row, now)
+                out = self._format_worker(row, now)
+                out["harness_adapter"] = adapter_name
+                out["harness_default_cmd"] = default_cmd_val
+                return out
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
@@ -1929,6 +1982,7 @@ class BoardStore:
         allowed_roles: Optional[List[str]] = None,
         now: Optional[int] = None,
         visible: int = today_mod.VISIBLE,
+        active_tokens: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Read each source on its own and rank them with ``board.today.build``.
 
@@ -1973,7 +2027,7 @@ class BoardStore:
                     snapshots["cards"] = {"error": str(exc)}
 
                 try:
-                    snapshots["workers"] = [
+                    workers_snap = [
                         {
                             "id": str(w["id"]),
                             "harness": str(w["harness"] or ""),
@@ -1983,6 +2037,11 @@ class BoardStore:
                         }
                         for w in conn.execute("SELECT * FROM workers").fetchall()
                     ]
+                    online_ids = {w["id"].lower() for w in workers_snap if w.get("online")}
+                    for tok_entry in self._active_token_entries(active_tokens, now_ts):
+                        if tok_entry["id"].lower() not in online_ids:
+                            workers_snap.append(tok_entry)
+                    snapshots["workers"] = workers_snap
                 except (sqlite3.Error, ValueError, TypeError) as exc:
                     snapshots["workers"] = {"error": str(exc)}
 
@@ -2517,7 +2576,7 @@ class BoardStore:
                     409,
                 )
 
-    def list_lanes(self) -> List[Dict[str, Any]]:
+    def list_lanes(self, active_tokens: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
         """Defined lanes, each with ``ready_cards`` and ``online_workers`` covering it.
 
         A lane with ready cards and zero online workers is work parked where nothing
@@ -2532,11 +2591,16 @@ class BoardStore:
                     str(r["role"]).lower(): int(r["n"])
                     for r in conn.execute("SELECT role, COUNT(*) AS n FROM tasks WHERE status='ready' GROUP BY role").fetchall()
                 }
-                online_lanes = [
-                    self._worker_lanes(w)
+                online_rows = [
+                    w
                     for w in conn.execute("SELECT * FROM workers WHERE paused=0").fetchall()
                     if self._worker_online(w, now)
                 ]
+                online_ids = {str(w["id"]).lower() for w in online_rows}
+                online_lanes = [self._worker_lanes(w) for w in online_rows]
+                for tok_entry in self._active_token_entries(active_tokens, now):
+                    if tok_entry["id"].lower() not in online_ids:
+                        online_lanes.append(tok_entry["lanes"])
                 out = []
                 for r in rows:
                     lane = self._format_lane(r)
@@ -2721,7 +2785,20 @@ class BoardStore:
             "updated_at": int(row["updated_at"]),
         }
 
-    def list_harnesses(self) -> List[Dict[str, Any]]:
+    def resolve_harness(self, harness_id: str) -> Optional[Dict[str, Any]]:
+        """Resolve an agent type / harness ID case-insensitively."""
+        key = (harness_id or "").strip().lower()
+        if not key:
+            return None
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute("SELECT * FROM harnesses WHERE lower(id)=?", (key,)).fetchone()
+                return self._format_harness(row) if row else None
+            finally:
+                conn.close()
+
+    def list_harnesses(self, active_tokens: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
         with self._lock:
             conn = self._connect()
             try:
@@ -2733,13 +2810,21 @@ class BoardStore:
                 now = int(time.time())
                 online: Dict[str, int] = {}
                 idle: Dict[str, int] = {}
+                online_ids = set()
                 for w in conn.execute("SELECT * FROM workers").fetchall():
                     if not self._worker_online(w, now) or w["paused"]:
                         continue
+                    online_ids.add(str(w["id"]).lower())
                     key = str(w["harness"] or "").lower()
                     online[key] = online.get(key, 0) + 1
                     if (w["status"] or "idle") == "idle":
                         idle[key] = idle.get(key, 0) + 1
+                for tok_entry in self._active_token_entries(active_tokens, now):
+                    if tok_entry["id"].lower() in online_ids:
+                        continue
+                    key = tok_entry["harness"]
+                    online[key] = online.get(key, 0) + 1
+                    idle[key] = idle.get(key, 0) + 1
                 waiting = {
                     str(r["h"]).lower(): int(r["n"])
                     for r in conn.execute(
