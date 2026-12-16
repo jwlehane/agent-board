@@ -1,0 +1,169 @@
+"""Tests for existing-worker join codes, lane coverage attribution, and mobile/chip-picker UI."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+REPO_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_DIR))
+
+from board.server import AgentBoardServer  # noqa: E402
+from board.store import BoardStore  # noqa: E402
+from board.tokens import issue_token, list_tokens, touch_token_usage  # noqa: E402
+
+
+def _http(url: str, method: str = "GET", body=None, token: str = ""):
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = Request(url, data=data, headers=headers, method=method)
+    try:
+        with urlopen(req, timeout=5) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode("utf-8"))
+
+
+class TestWorkersJoinCodeAndUx(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.db_path = self.root / "board.db"
+        self.tokens_path = self.root / "tokens.json"
+        self.store = BoardStore(self.db_path)
+        self.admin_tok = issue_token(["*"], harness="cli", label="ops-admin", admin=True, path=self.tokens_path)["token"]
+        self.worker_tok = issue_token(["backend"], harness="claude", label="non-admin-w", admin=False, path=self.tokens_path)["token"]
+
+        self.srv = AgentBoardServer(
+            ("127.0.0.1", 0),
+            self.store,
+            self.tokens_path,
+            local_admin=False,
+        )
+        self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def tearDown(self) -> None:
+        self.srv.shutdown()
+        self.srv.server_close()
+        self._tmp.cleanup()
+
+    def test_existing_worker_join_code_endpoint_and_replace_tokens(self) -> None:
+        self.store.worker_heartbeat(
+            "worker-rejoin",
+            "host-a",
+            "claude",
+            roles=["backend"],
+            fallbacks=["general"],
+        )
+        # Admin override sets config_updated_at > 0 so re-enrolling must still update lanes cleanly
+        self.store.update_worker_config("worker-rejoin", roles=["backend", "qa"], fallbacks=["general"])
+
+        old_worker_tok = issue_token(["backend"], harness="claude", label="worker-rejoin", admin=False, path=self.tokens_path)
+        admin_same_lbl = issue_token(["*"], harness="cli", label="worker-rejoin", admin=True, path=self.tokens_path)
+        human_same_lbl = issue_token(["*"], harness="web-ui", label="worker-rejoin", human=True, path=self.tokens_path)
+
+        st_403, _ = _http(f"{self.base}/api/workers/worker-rejoin/join-code", "POST", {}, token=self.worker_tok)
+        self.assertEqual(st_403, 403)
+
+        st_404, _ = _http(f"{self.base}/api/workers/does-not-exist/join-code", "POST", {}, token=self.admin_tok)
+        self.assertEqual(st_404, 404)
+
+        st, jc = _http(
+            f"{self.base}/api/workers/worker-rejoin/join-code",
+            "POST",
+            {"replace_tokens": True},
+            token=self.admin_tok,
+        )
+        self.assertEqual(st, 201, jc)
+        self.assertEqual(jc["worker_id"], "worker-rejoin")
+        self.assertEqual(jc["harness"], "claude")
+        self.assertEqual(jc["roles"], ["backend", "qa"])
+        self.assertEqual(jc["fallbacks"], ["general"])
+        self.assertTrue(jc["replace_tokens"])
+        self.assertIn("--join-code", jc["command"])
+        self.assertIn("--worker-id \"worker-rejoin\"", jc["command"])
+
+        # Mint a second join code with updated roles + replace_tokens=True and redeem it
+        st2, jc2 = _http(
+            f"{self.base}/api/workers/worker-rejoin/join-code",
+            "POST",
+            {"roles": ["backend", "review"], "fallbacks": [], "replace_tokens": True},
+            token=self.admin_tok,
+        )
+        self.assertEqual(st2, 201, jc2)
+
+        st_red, red = _http(
+            f"{self.base}/api/workers/enroll",
+            "POST",
+            {
+                "worker_id": "worker-rejoin",
+                "hostname": "host-b",
+                "harness": "claude",
+                "join_code": jc2["code"],
+            },
+        )
+        self.assertEqual(st_red, 200, red)
+        self.assertEqual(red["status"], "approved")
+        self.assertEqual(red["roles"], ["backend", "review"])
+        self.assertEqual(red["fallbacks"], [])
+        self.assertIn(old_worker_tok["record"]["prefix"], red["revoked_tokens"])
+
+        prefixes = {t["prefix"] for t in list_tokens(self.tokens_path)}
+        self.assertNotIn(old_worker_tok["record"]["prefix"], prefixes)
+        self.assertIn(red["token_prefix"], prefixes)
+        self.assertIn(admin_same_lbl["record"]["prefix"], prefixes)
+        self.assertIn(human_same_lbl["record"]["prefix"], prefixes)
+
+        updated_w = self.store.get_worker("worker-rejoin")
+        self.assertIsNotNone(updated_w)
+        self.assertEqual(updated_w["roles"], ["backend", "review"])
+        self.assertEqual(updated_w["fallbacks"], [])
+
+    def test_lanes_include_covering_workers_and_wildcard_flags(self) -> None:
+        self.store.create_lane("ops-lane", display_name="Ops Lane")
+        self.store.worker_heartbeat("dedicated-w", "h1", "agy", roles=["ops-lane"], fallbacks=[])
+        duet_tok = issue_token(["*"], harness="claude-duet", label="cloud-duet", admin=False, path=self.tokens_path)
+        touch_token_usage(duet_tok["record"]["prefix"], self.tokens_path, min_interval_sec=0)
+
+        st, res = _http(f"{self.base}/api/lanes", token=self.admin_tok)
+        self.assertEqual(st, 200)
+        lanes = {l["name"]: l for l in res["lanes"]}
+        ops = lanes["ops-lane"]
+        self.assertEqual(ops["online_workers"], 2)
+        cov = {c["id"]: c for c in ops["covering_workers"]}
+        self.assertEqual(cov["dedicated-w"]["wildcard"], False)
+        self.assertEqual(cov["dedicated-w"]["kind"], "worker")
+        self.assertEqual(cov["cloud-duet"]["wildcard"], True)
+        self.assertEqual(cov["cloud-duet"]["kind"], "token")
+
+    def test_frontend_uses_chip_pickers_mobile_tables_and_join_code_action(self) -> None:
+        html_txt = (REPO_DIR / "board" / "web" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('<datalist id="lanes-datalist"></datalist>', html_txt)
+        for field_id in ("ew-roles", "ew-fallbacks", "et-roles", "aw-roles", "jc-roles", "jc-fallbacks", "ae-roles", "ae-fallbacks"):
+            self.assertIn(f'data-lane-picker="{field_id}"', html_txt)
+            self.assertNotIn(f'id="{field_id}" list="lanes-datalist"', html_txt)
+
+        for needle in (
+            "@container (width < 720px)",
+            'class="responsive-table"',
+            "data-join-worker=",
+            "btn-toggle-all-harnesses",
+            "jc-replace-tokens",
+            "setup-status-card",
+        ):
+            self.assertIn(needle, html_txt)
+
+
+if __name__ == "__main__":
+    unittest.main()

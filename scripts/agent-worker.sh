@@ -269,6 +269,8 @@ fi
 # Merge server-configured roles/fallbacks if updated remotely
 SERVER_ROLES="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); r=d.get("roles") or []; fb=d.get("fallbacks") or []; print(",".join(r + [x for x in fb if x not in r]))' <<< "$HB_OUT" 2>/dev/null || true)"
 CLAIM_ROLES="${SERVER_ROLES:-${WORKER_ROLES}${WORKER_FALLBACKS:+,$WORKER_FALLBACKS}}"
+HB_HARNESS_ADAPTER="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print((d.get("harness_adapter") or "").strip())' <<< "$HB_OUT" 2>/dev/null || true)"
+HB_DEFAULT_CMD="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print((d.get("harness_default_cmd") or "").strip())' <<< "$HB_OUT" 2>/dev/null || true)"
 
 # 2. Pre-claim RAM safety floor & optional 1s fail-open avmc admission check
 if (( MEM_MB < MIN_MEM_MB )); then
@@ -407,8 +409,14 @@ if [[ "$ADAPTER_NAME" == "agy-headless" ]]; then
   ADAPTER_NAME="agy"
 fi
 ADAPTER="$REPO_DIR/adapters/${ADAPTER_NAME}.sh"
+if [[ ! -x "$ADAPTER" && -n "$HB_HARNESS_ADAPTER" && -x "$REPO_DIR/adapters/${HB_HARNESS_ADAPTER}.sh" ]]; then
+  ADAPTER="$REPO_DIR/adapters/${HB_HARNESS_ADAPTER}.sh"
+fi
 if [[ ! -x "$ADAPTER" ]]; then
   ADAPTER="$REPO_DIR/adapters/custom.sh"
+fi
+if [[ -z "${CUSTOM_AGENT_CMD:-}" && -n "$HB_DEFAULT_CMD" ]]; then
+  export CUSTOM_AGENT_CMD="$HB_DEFAULT_CMD"
 fi
 
 export PROMPT_FILE CARD_ID RUN_ID CARD_ROLE CARD_PRIORITY CARD_TIER RUN_LOG BOARD_CLI

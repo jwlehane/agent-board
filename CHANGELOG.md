@@ -28,6 +28,29 @@ A backup is now enough to rebuild a desk on a new server, and putting one back i
 ### Fixed
 - `doctor` checked `127.0.0.1:8731` whatever the board's configured address. It now checks `AGENT_BOARD_HOST:AGENT_BOARD_PORT`, so a desk on another port no longer reports UNREACHABLE.
 
+## v0.7.0 — 2026-12-15
+
+### Added
+- **Existing-Worker Join Codes (`POST /api/workers/<worker_id>/join-code`):** Admins can mint a 15-minute single-use join code pre-populated with an existing worker's harness, primary lanes, and fallback lanes (`#join-code-dialog` via 1-tap `Join Code` button per worker row), with optional automatic revocation of older tokens for that worker on redemption (`replace_tokens=true`).
+- **Lane Coverage Attribution (`covering_workers`):** `GET /api/lanes` now includes each covering worker/agent (`id`, `kind`, `wildcard`) so operators can see which agents cover a lane and distinguish dedicated workers from `*` wildcards.
+- **Unified Connected Fleet & Live Setup Status:** Merged heartbeat workers and active non-system MCP/CLI agent tokens in **Connected Fleet & Agents** with clearer state pills (`Live`, `Active (MCP)`, `Recent (MCP)`, `Awaiting check-in`, `Scheduled`, `Paused`, `Offline`), fleet summary counters, and a live **Board Connection Status** card at the top of **Setup & DNS**.
+
+### Changed
+- **Mobile-First Workers Tab (`board/web/index.html`):** Added container-query stacked-card layouts (`@container (width < 720px)`) across Pending Workers, Connected Fleet, Lanes, Agent Types, Issued Tokens, and Approver Links tables, plus `40px` coarse-pointer touch targets and collapsible Agent Types templates (`Show all templates`).
+- **Tappable Multi-Select Lane Chip Pickers:** Replaced `<input list="lanes-datalist">` fields across Edit Worker, Edit Token, Add Worker / Connect Agent, One-Time Join Code, and Approve Worker modals with multi-select lane chip grids, `* All lanes` toggle where supported, and inline `+ add custom lane` entry.
+- **Re-Enrollment Lane Sync:** Redeeming a join code for an existing worker now syncs server-side primary/fallback lanes (`update_worker_config`) even if an admin previously edited them remotely.
+
+## v0.6.2 — 2026-12-15
+
+### Fixed
+- **Unified Agent Types Across Enrollment, Worker Script & Web UI:**
+  - Replaced free-text harness inputs in **One-Time Worker Join Code** (`#jc-harness`) and **Approve Pending Worker** (`#ae-harness`) with dropdowns populated from the live `harnesses` table, and standardized **Workers** tab terminology on **Lanes** and **Agent Types**.
+  - Added `BoardStore.resolve_harness()` and case-insensitive harness normalization + `agent_type` derivation across `board/discovery.py` and `BoardStore.worker_heartbeat()`.
+  - Returned `harness_adapter` and `harness_default_cmd` in `worker-heartbeat` responses and wired `scripts/agent-worker.sh` + `buildConnectionSnippets()` so custom UI-created agent types run using their configured adapter/command.
+- **Automatic Worker-to-Token Role Sync:** `POST /api/workers/<id>/config` now syncs updated primary + fallback roles to matching non-admin, non-human, non-advisor worker tokens by default (`sync_token_roles=true` toggle in **Edit Worker Routing**), preventing silent `403` drift.
+- **Active MCP Agent Coverage in `Today`, Lanes & Agent Types:** Recently active non-advisor MCP/agent tokens (`claude`, `claude-duet`, etc.) now count toward lane and agent-type coverage across `GET /api/today`, `GET /api/lanes`, and `GET /api/harnesses`, eliminating false "uncovered lane" alerts.
+- **Test Hygiene:** Closed SQLite test connections explicitly in `test_today_and_advisor.py` and `test_plan_import.py` to eliminate `ResourceWarning` noise.
+
 ## v0.6.1 — 2026-12-15
 
 Support for a client's desk install.

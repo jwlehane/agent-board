@@ -368,7 +368,8 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     return
                 allowed = None if reads_all_lanes(ident) else list(ident.get("roles") or [])
                 visible = _parse_int(qs["visible"], "visible", minimum=1, maximum=50) if "visible" in qs else 5
-                self._send_json(HTTPStatus.OK, self.server.store.today(allowed_roles=allowed, visible=visible))
+                toks = list_tokens(self.server.tokens_path)
+                self._send_json(HTTPStatus.OK, self.server.store.today(allowed_roles=allowed, visible=visible, active_tokens=toks))
                 return
 
             if path == "/api/tasks":
@@ -439,14 +440,16 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 ident = self._require_auth(allow_local_ui=True)
                 if not ident:
                     return
-                self._send_json(HTTPStatus.OK, {"lanes": self.server.store.list_lanes()})
+                toks = list_tokens(self.server.tokens_path)
+                self._send_json(HTTPStatus.OK, {"lanes": self.server.store.list_lanes(active_tokens=toks)})
                 return
 
             if path == "/api/harnesses":
                 ident = self._require_auth(allow_local_ui=True)
                 if not ident:
                     return
-                self._send_json(HTTPStatus.OK, {"harnesses": self.server.store.list_harnesses()})
+                toks = list_tokens(self.server.tokens_path)
+                self._send_json(HTTPStatus.OK, {"harnesses": self.server.store.list_harnesses(active_tokens=toks)})
                 return
 
             if path == "/api/tokens":
@@ -801,6 +804,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     return
                 ttl_min = _parse_int(body["ttl_minutes"], "ttl_minutes", minimum=1, maximum=1440) if "ttl_minutes" in body else 15
                 req_app = _parse_bool(body["require_approval"], "require_approval") if "require_approval" in body else False
+                rep_toks = _parse_bool(body["replace_tokens"], "replace_tokens") if "replace_tokens" in body else False
                 res = self.server.enrollment.create_join_code(
                     roles=body.get("roles") or "general",
                     fallbacks=body.get("fallbacks"),
@@ -808,9 +812,13 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     label=str(body.get("label") or ""),
                     ttl_sec=ttl_min * 60,
                     require_approval=req_app,
+                    replace_tokens=rep_toks,
                     created_by=author,
                 )
-                res["board_url"] = self._base_url()
+                base_url = self._base_url()
+                res["board_url"] = base_url
+                wid_flag = f' --worker-id "{res["label"]}"' if res.get("label") else ""
+                res["command"] = f'agent-worker --enroll --url "{base_url}" --join-code "{res["code"]}"{wid_flag}'
                 self._send_json(HTTPStatus.CREATED, res)
                 return
 
@@ -841,6 +849,42 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.OK, res)
                     return
 
+            if path.startswith("/api/workers/") and path.endswith("/join-code"):
+                parts = path.strip("/").split("/")
+                if len(parts) == 4:
+                    if not self._require_admin(ident):
+                        return
+                    worker_id = unquote(parts[2])
+                    worker = self.server.store.get_worker(worker_id)
+                    if worker is None:
+                        raise BoardError(f"Worker '{worker_id}' not found.", 404)
+                    roles_arg = body.get("roles") if body.get("roles") else (worker.get("roles") or ["general"])
+                    fb_arg = body.get("fallbacks") if "fallbacks" in body else (worker.get("fallbacks") or [])
+                    harness_arg = str(body.get("harness") or worker.get("harness") or "")
+                    label_arg = str(body.get("label") or worker["id"])
+                    ttl_min = _parse_int(body["ttl_minutes"], "ttl_minutes", minimum=1, maximum=1440) if "ttl_minutes" in body else 15
+                    req_app = _parse_bool(body["require_approval"], "require_approval") if "require_approval" in body else False
+                    rep_toks = _parse_bool(body["replace_tokens"], "replace_tokens") if "replace_tokens" in body else False
+                    res = self.server.enrollment.create_join_code(
+                        roles=roles_arg,
+                        fallbacks=fb_arg,
+                        harness=harness_arg,
+                        label=label_arg,
+                        ttl_sec=ttl_min * 60,
+                        require_approval=req_app,
+                        replace_tokens=rep_toks,
+                        created_by=author,
+                    )
+                    base_url = self._base_url()
+                    res["worker_id"] = worker["id"]
+                    res["board_url"] = base_url
+                    res["command"] = (
+                        f'agent-worker --enroll --url "{base_url}" --join-code "{res["code"]}" '
+                        f'--worker-id "{worker["id"]}"'
+                    )
+                    self._send_json(HTTPStatus.CREATED, res)
+                    return
+
             if path.startswith("/api/workers/") and path.endswith("/config"):
                 parts = path.strip("/").split("/")
                 if len(parts) == 4:
@@ -848,13 +892,28 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                         return
                     worker_id = unquote(parts[2])
                     paused_val = _parse_bool(body["paused"], "paused") if "paused" in body else None
+                    sync_tokens = _parse_bool(body["sync_token_roles"], "sync_token_roles") if "sync_token_roles" in body else True
                     worker = self.server.store.update_worker_config(
                         worker_id=worker_id,
                         paused=paused_val,
                         roles=body.get("roles") if isinstance(body.get("roles"), list) else None,
                         fallbacks=body.get("fallbacks") if isinstance(body.get("fallbacks"), list) else None,
                     )
-                    self._send_json(HTTPStatus.OK, {"worker": worker})
+                    synced_tokens = []
+                    if sync_tokens and ("roles" in body or "fallbacks" in body):
+                        merged_roles = list(
+                            dict.fromkeys(
+                                [str(r).strip() for r in ((worker.get("roles") or []) + (worker.get("fallbacks") or [])) if str(r).strip()]
+                            )
+                        )
+                        if merged_roles:
+                            for tok_rec in list_tokens(self.server.tokens_path):
+                                if tok_rec.get("admin") or tok_rec.get("human") or tok_rec.get("advisor"):
+                                    continue
+                                if str(tok_rec.get("label") or "").strip().lower() == worker_id.lower():
+                                    update_token(tok_rec["prefix"], roles=merged_roles, path=self.server.tokens_path)
+                                    synced_tokens.append(tok_rec["prefix"])
+                    self._send_json(HTTPStatus.OK, {"worker": worker, "synced_tokens": synced_tokens})
                     return
 
             if path == "/api/import/sprint-plan":
