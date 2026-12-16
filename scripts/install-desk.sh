@@ -109,6 +109,19 @@ if [[ "$CREATE_USER" -eq 1 ]] && ! id -u "$SVC_USER" >/dev/null 2>&1; then
 fi
 SVC_GROUP="$(id -gn "$SVC_USER")"
 
+# An upgrade stops the board first, so it never runs old code against a database
+# the new code has migrated, or new code half copied. Step 9 starts it again.
+HAVE_SYSTEMD=0
+if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then HAVE_SYSTEMD=1; fi
+if [[ "$HAVE_SYSTEMD" -eq 1 ]] && systemctl is-active --quiet agent-board.service 2>/dev/null; then
+  if [[ "$START" -eq 1 ]]; then
+    systemctl stop agent-board.service
+    echo "✓ Stopped agent-board.service for the upgrade"
+  else
+    echo "! agent-board.service is running and --no-start leaves it on the old code. Restart it: systemctl restart agent-board" >&2
+  fi
+fi
+
 # 2. Code: root-owned, world-readable, not writable by the service user.
 mkdir -p "$APP_DIR" "$DATA_DIR" "$BACKUP_DIR" "$ETC_DIR" "$UNIT_DIR" "$BIN_DIR"
 STAGE="$(mktemp -d "$PREFIX/opt/.agent-board-stage.XXXXXX" 2>/dev/null || mktemp -d)"
@@ -313,7 +326,7 @@ fi
 
 # 9. Start services, then prove the backup pipeline works once.
 if [[ "$START" -eq 1 ]]; then
-  if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+  if [[ "$HAVE_SYSTEMD" -eq 1 ]]; then
     systemctl daemon-reload
     systemctl enable --now agent-board.service agent-board-backup.timer agent-board-drill.timer
     systemctl restart agent-board.service
