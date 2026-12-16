@@ -334,6 +334,31 @@ def _local_board_url() -> str:
     return f"http://{host}:{os.environ.get('AGENT_BOARD_PORT') or 8731}"
 
 
+def _local_listen_url() -> str:
+    """Where this machine's board listens (AGENT_BOARD_HOST/PORT), not its public address."""
+    host = (os.environ.get("AGENT_BOARD_HOST") or "127.0.0.1").strip()
+    if host in ("0.0.0.0", "::", ""):
+        host = "127.0.0.1"
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"http://{host}:{os.environ.get('AGENT_BOARD_PORT') or 8731}"
+
+
+def _board_answers(url: str, timeout: float = 2.0) -> bool:
+    try:
+        with urlopen(Request(url.rstrip("/") + "/health", method="GET"), timeout=timeout) as resp:
+            return 200 <= resp.status < 300
+    except Exception:
+        return False
+
+
+def _fmt_utc(ts: Any) -> str:
+    try:
+        return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(int(ts)))
+    except (TypeError, ValueError):
+        return "unknown time"
+
+
 DESK_UPDATE_STEPS = "git pull --ff-only in the checkout you installed from, then sudo bash install.sh --profile desk"
 DESK_UPDATE_HINT = (
     "This is a desk install: 'agent-board update' is for the personal install. "
@@ -850,6 +875,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     sp_drill = sub.add_parser("drill", help="Restore the newest backup into a scratch dir and check it against the board")
     sp_drill.add_argument("--dest", default=None, help="Backup directory (same default as backup)")
+    sp_rest = sub.add_parser("restore", help="Make a backup the live board again (stop the board first)")
+    sp_rest.add_argument("backup", nargs="?", default=None,
+                         help="Backup file name in the backup directory, or a path (default: the newest)")
+    sp_rest.add_argument("--dest", default=None, help="Backup directory (same default as backup)")
+    sp_rest.add_argument("--list", action="store_true", dest="list_backups", help="List the backups and exit")
+    sp_rest.add_argument("--tokens", choices=list(backup_mod.TOKEN_MODES), default="auto",
+                         help="auto: keep this machine's tokens if it has any, else restore the backup's; "
+                              "keep: never touch them; backup: replace them with the backup's")
+    sp_rest.add_argument("--yes", action="store_true", help="Restore without asking")
     sp_imp = sub.add_parser("import", help="Import a plan into lanes and cards")
     imp_sub = sp_imp.add_subparsers(dest="imp_cmd", required=True)
     imp_sp = imp_sub.add_parser(
@@ -1079,11 +1113,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 name, label, max_age = backup_mod.DRILL_CHECK, "Restore drill", backup_mod.DRILL_MAX_AGE_SEC
             try:
                 if args.cmd == "backup":
-                    res_b = backup_mod.backup(db_p, dest_p, keep=args.keep, copy_cmd=args.copy_cmd)
+                    res_b = backup_mod.backup(db_p, dest_p, keep=args.keep, copy_cmd=args.copy_cmd,
+                                              tokens_path=default_tokens_path())
                     m = res_b["manifest"]
-                    detail = f"{m['file']}: {m['cards']} cards, {m['bytes']} bytes" + (
+                    tok_m = m.get("tokens")
+                    detail = (f"{m['file']}: {m['cards']} cards, {m['bytes']} bytes, "
+                              + (f"{tok_m['count']} tokens" if tok_m else "no token file") + (
                         f", copied with {res_b['copied_with']}" if res_b["copied_with"] else ""
-                    )
+                    ))
                 else:
                     res_b = backup_mod.drill(db_p, dest_p)
                     detail = (
@@ -1099,6 +1136,62 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(json.dumps(res_b, indent=2))
             else:
                 print(f"OK: {label}. {detail}")
+            return 0
+
+        if args.cmd == "restore":
+            dest_p = Path(args.dest) if args.dest else None
+            if args.list_backups:
+                items = backup_mod.describe_backups(dest_p)
+                if args.as_json:
+                    print(json.dumps(items, indent=2))
+                elif not items:
+                    print(f"No backups in {dest_p or backup_mod.default_backup_dir()}.")
+                else:
+                    for it in items:
+                        if it["ok"]:
+                            tok = f", {it['tokens']} tokens" if it["tokens"] is not None else ", no token file"
+                            print(f"{it['file']}  {_fmt_utc(it['taken_at'])}  {it['cards']} cards{tok}")
+                        else:
+                            print(f"{it['file']}  NOT USABLE: {it.get('problem', '')}")
+                return 0
+            db_p = Path(args.db) if args.db else default_db_path()
+            listen = _local_listen_url()
+            if _board_answers(listen):
+                raise BoardError(
+                    f"The board is running at {listen}. Stop it first (sudo systemctl stop agent-board), "
+                    "then run restore again.", 409)
+            try:
+                src = backup_mod.find_backup(dest_p, args.backup)
+                manifest = backup_mod.verified_manifest(src)
+            except RuntimeError as exc:
+                raise BoardError(str(exc), 400) from exc
+            if not args.yes:
+                prompt = (f"Replace the board at {db_p} with {src.name} ({manifest.get('cards')} cards, taken "
+                          f"{_fmt_utc(manifest.get('taken_at'))})? The current files are kept aside. [y/N] ")
+                if not sys.stdin.isatty():
+                    raise BoardError("Restore replaces the live board. Run it in a terminal, or add --yes.", 2)
+                if input(prompt).strip().lower() not in ("y", "yes"):
+                    print("Nothing changed.")
+                    return 1
+            try:
+                res_r = backup_mod.restore(db_p, src, tokens_path=default_tokens_path(), tokens_mode=args.tokens)
+            except (RuntimeError, OSError) as exc:
+                raise BoardError(f"Restore failed, nothing changed: {exc}", 400) from exc
+            if args.as_json:
+                print(json.dumps(res_r, indent=2))
+                return 0
+            print(f"Restored {res_r['backup']} (taken {_fmt_utc(res_r['taken_at'])}): {res_r['cards']} cards.")
+            if res_r["moved_aside"]:
+                print(f"The board it replaced is in {res_r['moved_aside']}.")
+            print({
+                "kept": f"Tokens: kept this machine's {res_r['tokens_count']}.",
+                "restored": f"Tokens: restored {res_r['tokens_count']} from the backup.",
+                "none": "Tokens: none.",
+            }[res_r["tokens"]])
+            for w in res_r["warnings"]:
+                print(f"! {w}")
+            print("Next: sudo systemctl start agent-board, then: sudo agent-board doctor, "
+                  "sudo agent-board backup and sudo agent-board drill.")
             return 0
 
         if args.cmd == "discover":
@@ -1162,11 +1255,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             tok_p = default_tokens_path()
             tok_mode = oct(stat.S_IMODE(tok_p.stat().st_mode)) if tok_p.is_file() else None
             safe_url = _redact_url(args.url) if args.url else ""
-            probe_url = (safe_url or "http://127.0.0.1:8731").rstrip("/")
+            probe_url = (safe_url or _local_listen_url()).rstrip("/")
             health_ok = False
             health_detail = ""
             try:
-                raw_probe = (args.url or "http://127.0.0.1:8731").rstrip("/")
+                raw_probe = (args.url or _local_listen_url()).rstrip("/")
                 with urlopen(Request(raw_probe + "/health", method="GET"), timeout=3) as resp:
                     health_detail = resp.read().decode("utf-8", errors="replace").strip()
                     health_ok = resp.status == 200

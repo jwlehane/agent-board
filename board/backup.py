@@ -6,9 +6,15 @@ a scratch directory and checks it against the live board. Both record their
 result as a health check, and Today turns a failed or overdue check into an
 item for the owner.
 
-``backup`` can also hand the finished file to a copy command, so it lands in
+A backup is up to three files: ``board-<UTC>.db``, the token registry as
+``board-<UTC>.tokens.json`` (SHA-256 hashes and short prefixes only, never a
+usable token), and the ``board-<UTC>.json`` manifest with both checksums.
+``restore`` puts one back as the live board.
+
+``backup`` can also hand each finished file to a copy command, so it lands in
 storage the client owns. The command is split like a shell line but never run
-through a shell; ``{file}`` is replaced by the backup's path. Examples:
+through a shell; ``{file}`` is replaced by the file's path. It runs once per
+file, the manifest last. Examples:
 
     rclone copy {file} client-drive:agent-board-backups
     aws s3 cp {file} s3://client-bucket/agent-board/
@@ -35,6 +41,8 @@ BACKUP_MAX_AGE_SEC = 2 * 86400  # nightly, with a day's grace
 DRILL_MAX_AGE_SEC = 8 * 86400  # weekly, with a day's grace
 DEFAULT_KEEP = 14
 _NAME_RE = re.compile(r"^board-(\d{8}T\d{6}Z)\.db$")
+TOKENS_SUFFIX = ".tokens.json"
+TOKEN_MODES = ("auto", "keep", "backup")
 
 
 def default_backup_dir() -> Path:
@@ -66,6 +74,75 @@ def _integrity(conn: sqlite3.Connection) -> str:
     return str(row[0]) if row else "no result"
 
 
+def tokens_file_for(db_backup: Path) -> Path:
+    """``board-<UTC>.db`` -> ``board-<UTC>.tokens.json``."""
+    return db_backup.with_name(db_backup.name[: -len(".db")] + TOKENS_SUFFIX)
+
+
+def _parse_registry(raw: bytes, where: str) -> Dict[str, Any]:
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise RuntimeError(f"{where} is not a readable token registry: {exc}") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("tokens"), list):
+        raise RuntimeError(f"{where} is not a token registry (no \"tokens\" list).")
+    return data
+
+
+def _write_private(path: Path, raw: bytes) -> None:
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_bytes(raw)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def _run_copy(copy_cmd: str, path: Path) -> str:
+    argv = [part.replace("{file}", str(path)) for part in shlex.split(copy_cmd)]
+    if not any(str(path) in part for part in argv):
+        argv.append(str(path))
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=600)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f"The local backup worked, but the copy command could not run: {exc}") from exc
+    if proc.returncode != 0:
+        tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-1:] or [""]
+        raise RuntimeError(
+            f"The local backup worked, but the copy command failed on {path.name} (exit {proc.returncode}): {tail[0][:200]}"
+        )
+    return argv[0]
+
+
+def verified_manifest(db_backup: Path) -> Dict[str, Any]:
+    """Read ``db_backup``'s manifest and check the file against it."""
+    man_path = db_backup.with_suffix(".json")
+    try:
+        manifest = json.loads(man_path.read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            raise ValueError("not a JSON object")
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(
+            f"{db_backup.name} has no readable manifest ({exc}). It is {man_path.name}, next to the backup."
+        ) from exc
+    if _sha256(db_backup) != manifest.get("sha256"):
+        raise RuntimeError(f"{db_backup.name} changed after it was written: its checksum no longer matches the manifest.")
+    return manifest
+
+
+def _verified_tokens(db_backup: Path, manifest: Dict[str, Any]) -> Optional[bytes]:
+    """The backup's token registry, checked against the manifest; ``None`` if it has none."""
+    info = manifest.get("tokens")
+    if not info:
+        return None
+    tok_path = tokens_file_for(db_backup)
+    try:
+        raw = tok_path.read_bytes()
+    except OSError as exc:
+        raise RuntimeError(f"{db_backup.name}'s token file {tok_path.name} is missing or unreadable ({exc}).") from exc
+    if hashlib.sha256(raw).hexdigest() != info.get("sha256"):
+        raise RuntimeError(f"{tok_path.name} changed after it was written: its checksum no longer matches the manifest.")
+    return raw
+
+
 def list_backups(dest: Path) -> List[Path]:
     if not dest.is_dir():
         return []
@@ -78,9 +155,11 @@ def backup(
     keep: int = DEFAULT_KEEP,
     copy_cmd: str = "",
     now: Optional[int] = None,
+    tokens_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Write ``board-<UTC>.db`` and its ``.json`` manifest to ``dest``; prune to ``keep``.
+    """Write ``board-<UTC>.db``, the token registry and the ``.json`` manifest to ``dest``; prune to ``keep``.
 
+    ``tokens_path`` is the live ``tokens.json``; a missing file means no tokens yet.
     Raises ``RuntimeError`` with a plain reason when any step fails, including the
     copy command. The caller records the result.
     """
@@ -88,6 +167,13 @@ def backup(
     db_path = Path(db_path)
     if not db_path.is_file():
         raise RuntimeError(f"No board database at {db_path}.")
+    # Read the registry once, before anything is written: it is replaced atomically,
+    # so one read is a consistent copy, and a broken registry fails the whole backup.
+    tok_raw: Optional[bytes] = None
+    tok_count = 0
+    if tokens_path is not None and Path(tokens_path).is_file():
+        tok_raw = Path(tokens_path).read_bytes()
+        tok_count = len(_parse_registry(tok_raw, str(tokens_path))["tokens"])
     dest.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(dest, 0o700)
@@ -124,6 +210,10 @@ def backup(
 
     os.chmod(tmp, 0o600)
     os.replace(tmp, out)
+    tok_out: Optional[Path] = None
+    if tok_raw is not None:
+        tok_out = tokens_file_for(out)
+        _write_private(tok_out, tok_raw)
     manifest = {
         "file": out.name,
         "taken_at": ts,
@@ -132,32 +222,27 @@ def backup(
         "card_ids_sha256": hashlib.sha256("\n".join(ids).encode("utf-8")).hexdigest(),
         "sha256": _sha256(out),
         "bytes": out.stat().st_size,
+        "tokens": (
+            {"file": tok_out.name, "sha256": hashlib.sha256(tok_raw).hexdigest(), "count": tok_count}
+            if tok_out is not None and tok_raw is not None
+            else None
+        ),
     }
     man_path = out.with_suffix(".json")
-    man_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    os.chmod(man_path, 0o600)
+    _write_private(man_path, (json.dumps(manifest, indent=2) + "\n").encode("utf-8"))
 
     copied = ""
     if copy_cmd.strip():
-        argv = [part.replace("{file}", str(out)) for part in shlex.split(copy_cmd)]
-        if not any(str(out) in part for part in argv):
-            argv.append(str(out))
-        try:
-            proc = subprocess.run(argv, capture_output=True, text=True, timeout=600)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise RuntimeError(f"The local backup worked, but the copy command could not run: {exc}") from exc
-        if proc.returncode != 0:
-            tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-1:] or [""]
-            raise RuntimeError(
-                f"The local backup worked, but the copy command failed (exit {proc.returncode}): {tail[0][:200]}"
-            )
-        copied = argv[0]
+        # The manifest goes last: once it is offsite, the files it names are too.
+        for path in [out] + ([tok_out] if tok_out is not None else []) + [man_path]:
+            copied = _run_copy(copy_cmd, path)
 
     pruned: List[str] = []
     if keep > 0:
         for old in list_backups(dest)[:-keep]:
             old.unlink(missing_ok=True)
             old.with_suffix(".json").unlink(missing_ok=True)
+            tokens_file_for(old).unlink(missing_ok=True)
             pruned.append(old.name)
     return {"path": str(out), "manifest": manifest, "copied_with": copied, "pruned": pruned}
 
@@ -174,14 +259,9 @@ def drill(db_path: Path, dest: Optional[Path] = None, scratch_root: Optional[Pat
     if not backups:
         raise RuntimeError(f"No backups found in {dest}. Run: agent-board backup")
     newest = backups[-1]
-    man_path = newest.with_suffix(".json")
-    try:
-        manifest = json.loads(man_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise RuntimeError(f"{newest.name} has no readable manifest ({exc}).") from exc
-    actual = _sha256(newest)
-    if actual != manifest.get("sha256"):
-        raise RuntimeError(f"{newest.name} changed after it was written: its checksum no longer matches the manifest.")
+    manifest = verified_manifest(newest)
+    tok_raw = _verified_tokens(newest, manifest)
+    tok_count = len(_parse_registry(tok_raw, tokens_file_for(newest).name)["tokens"]) if tok_raw is not None else None
 
     with tempfile.TemporaryDirectory(dir=str(scratch_root) if scratch_root else None, prefix="agent-board-drill-") as tmpd:
         restored = Path(tmpd) / "restored.db"
@@ -217,4 +297,191 @@ def drill(db_path: Path, dest: Optional[Path] = None, scratch_root: Optional[Pat
         "restored_cards": len(restored_ids),
         "expected_cards": len(expected),
         "by_status": by_status,
+        "tokens": tok_count,
+    }
+
+
+def describe_backups(dest: Optional[Path] = None) -> List[Dict[str, Any]]:
+    """Every backup in ``dest``, oldest first, with whether it still matches its manifest."""
+    dest = Path(dest) if dest else default_backup_dir()
+    out: List[Dict[str, Any]] = []
+    for path in list_backups(dest):
+        item: Dict[str, Any] = {"file": path.name, "taken_at": None, "cards": None, "tokens": None, "ok": False}
+        try:
+            manifest = verified_manifest(path)
+            tok_raw = _verified_tokens(path, manifest)
+            item.update(taken_at=manifest.get("taken_at"), cards=manifest.get("cards"), ok=True)
+            if tok_raw is not None:
+                item["tokens"] = len(_parse_registry(tok_raw, tokens_file_for(path).name)["tokens"])
+        except RuntimeError as exc:
+            item["problem"] = str(exc)
+        out.append(item)
+    return out
+
+
+def find_backup(dest: Optional[Path] = None, name: Optional[str] = None) -> Path:
+    """The backup to restore: ``name`` (a file in ``dest``, or a path), else the newest in ``dest``."""
+    dest = Path(dest) if dest else default_backup_dir()
+    if name:
+        given = Path(name)
+        path = given if (given.is_absolute() or len(given.parts) > 1) else dest / given
+        if not path.is_file():
+            raise RuntimeError(f"No backup at {path}. See them with: agent-board restore --list")
+        if not path.name.endswith(".db"):
+            raise RuntimeError(f"{path.name} is not a board backup (board-<time>.db).")
+        return path
+    backups = list_backups(dest)
+    if not backups:
+        raise RuntimeError(f"No backups found in {dest}.")
+    return backups[-1]
+
+
+def _chown_like(path: Path, ref: Path) -> None:
+    """As root, give ``path`` the owner of ``ref`` so the board's own user can open it."""
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return
+    st = ref.stat()
+    os.chown(path, st.st_uid, st.st_gid)
+
+
+def restore(
+    db_path: Path,
+    backup_path: Path,
+    tokens_path: Optional[Path] = None,
+    tokens_mode: str = "auto",
+    now: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Make ``backup_path`` the live board. The board must not be running.
+
+    The backup is checked first (manifest checksum, SQLite integrity), so a bad
+    backup changes nothing. The current database (with its ``-wal`` and ``-shm``
+    files) is moved into ``before-restore-<UTC>/`` next to it, never deleted.
+
+    Tokens (``tokens_mode``):
+      - ``auto``: keep the live ``tokens.json`` if it holds any token; otherwise
+        (a new server) put the backup's back.
+      - ``keep``: never touch the live tokens.
+      - ``backup``: replace the live tokens with the backup's.
+    Putting old tokens back revives any token revoked since the backup was taken;
+    the result lists those it can see and says to revoke them again.
+    """
+    if tokens_mode not in TOKEN_MODES:
+        raise RuntimeError(f"Unknown tokens mode {tokens_mode!r}; use one of {', '.join(TOKEN_MODES)}.")
+    db_path = Path(db_path)
+    backup_path = Path(backup_path)
+    manifest = verified_manifest(backup_path)
+    tok_raw = _verified_tokens(backup_path, manifest)
+    backup_tokens = _parse_registry(tok_raw, tokens_file_for(backup_path).name)["tokens"] if tok_raw is not None else None
+
+    live_tok = Path(tokens_path) if tokens_path is not None else None
+    live_tokens: Optional[List[Any]] = None
+    if live_tok is not None and live_tok.is_file():
+        try:
+            live_tokens = _parse_registry(live_tok.read_bytes(), str(live_tok))["tokens"]
+        except RuntimeError:
+            live_tokens = None  # unreadable: treat like no tokens, and keep the file aside
+    if tokens_mode == "keep":
+        tokens_action = "kept" if live_tokens is not None else "none"
+    elif tokens_mode == "backup":
+        if backup_tokens is None:
+            raise RuntimeError(f"{backup_path.name} has no token file to restore. Use --tokens keep.")
+        tokens_action = "restored"
+    elif live_tokens:
+        tokens_action = "kept"
+    else:
+        tokens_action = "restored" if backup_tokens is not None else "none"
+    if tokens_action == "restored" and live_tok is None:
+        raise RuntimeError("No token file path is set (AGENT_BOARD_TOKENS), so the tokens cannot be restored.")
+
+    data_dir = db_path.parent
+    data_dir.mkdir(parents=True, exist_ok=True)
+    ts = int(time.time()) if now is None else int(now)
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(ts))
+    tmp = data_dir / f".restore-{stamp}.db.tmp"
+    shutil.copyfile(backup_path, tmp)
+    os.chmod(tmp, 0o600)
+    try:
+        conn = sqlite3.connect(f"file:{tmp}?mode=ro", uri=True)
+        try:
+            check = _integrity(conn)
+            cards = len(_card_ids(conn))
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(f"{backup_path.name} could not be read as a board: {exc}") from exc
+    if check != "ok":
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(f"{backup_path.name} failed SQLite's integrity check: {check}")
+
+    aside = data_dir / f"before-restore-{stamp}"
+    to_move = [Path(str(db_path) + sfx) for sfx in ("", "-wal", "-shm")]
+    if tokens_action == "restored" and live_tok is not None:
+        to_move.append(live_tok)
+    to_move = [p for p in to_move if p.exists()]
+    moved: List[tuple] = []
+    try:
+        if to_move:
+            aside.mkdir(mode=0o700)
+            _chown_like(aside, data_dir)
+            for src in to_move:
+                dst = aside / src.name
+                os.replace(src, dst)
+                moved.append((src, dst))
+        os.replace(tmp, db_path)
+        _chown_like(db_path, data_dir)
+        if tokens_action == "restored" and live_tok is not None and tok_raw is not None:
+            live_tok.parent.mkdir(parents=True, exist_ok=True)
+            _write_private(live_tok, tok_raw)
+            _chown_like(live_tok, live_tok.parent)
+    except OSError:
+        # Put back what was moved, so a failed restore leaves the board as it was.
+        if db_path.exists() and not tmp.exists() and moved:
+            db_path.unlink(missing_ok=True)
+        for src, dst in reversed(moved):
+            try:
+                os.replace(dst, src)
+            except OSError:
+                pass
+        tmp.unlink(missing_ok=True)
+        try:
+            aside.rmdir()
+        except OSError:
+            pass
+        raise
+
+    revived: List[Dict[str, Any]] = []
+    warnings: List[str] = []
+    if tokens_action == "restored" and backup_tokens is not None:
+        if live_tokens:  # replacing real tokens: name each one the backup brings back
+            live_prefixes = {str(t.get("prefix")) for t in live_tokens if isinstance(t, dict)}
+            revived = [
+                {"prefix": str(t.get("prefix")), "label": str(t.get("label") or "")}
+                for t in backup_tokens
+                if isinstance(t, dict) and str(t.get("prefix")) not in live_prefixes
+            ]
+            if revived:
+                warnings.append(
+                    f"{len(revived)} token(s) were revoked after this backup and work again: "
+                    + ", ".join(f"{r['prefix']} ({r['label']})" if r["label"] else r["prefix"] for r in revived)
+                    + ". Revoke them again: agent-board token revoke PREFIX"
+                )
+        else:
+            taken = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(int(manifest.get("taken_at") or 0)))
+            warnings.append(
+                f"Any token revoked after {taken} works again. Check them with 'agent-board token list' "
+                "and revoke any that should not."
+            )
+    if backup_tokens is None and tokens_action == "none":
+        warnings.append("This backup has no token file and there are no tokens here: issue new ones (agent-board token invite).")
+    return {
+        "backup": backup_path.name,
+        "taken_at": manifest.get("taken_at"),
+        "cards": cards,
+        "moved_aside": str(aside) if moved else None,
+        "tokens": tokens_action,
+        "tokens_count": len(backup_tokens) if tokens_action == "restored" and backup_tokens is not None
+        else (len(live_tokens) if live_tokens is not None else 0),
+        "revived_tokens": revived,
+        "warnings": warnings,
     }

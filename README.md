@@ -121,7 +121,7 @@ What it sets up, beyond a plain install:
 - **The owner's approver link.** The installer prints a one-time link instead of a token. Open it on your phone and it creates your human approver token there, ready for your password manager. No admin token is written to disk.
 - **A wrapper** at `/usr/local/bin/agent-board` that runs the CLI as the service user, so `sudo agent-board today` works.
 
-It finishes by taking the first backup and running the first drill, and exits with an error if either fails. Re-running it upgrades the code in place and keeps the data and settings (host, port, public URL, copy command). To update a desk: `git pull --ff-only` in the checkout, then run the installer again; `agent-board update` is for the personal install. Supporting a client's desk (health checks, what to do when something fails, restoring a backup, moving to a new server, removing it) is in [the runbook](docs/runbook.md). To put it on HTTPS for Claude on the web and your phone, see [the next section](#put-it-on-https-for-claude-on-the-web-and-your-phone).
+It finishes by taking the first backup and running the first drill, and exits with an error if either fails. Re-running it upgrades the code in place and keeps the data and settings (host, port, public URL, copy command). To update a desk: `git pull --ff-only` in the checkout, then run the installer again; `agent-board update` is for the personal install. Supporting a client's desk (health checks, what to do when something fails, `agent-board restore`, moving to a new server, removing it) is in [the runbook](docs/runbook.md). To put it on HTTPS for Claude on the web and your phone, see [the next section](#put-it-on-https-for-claude-on-the-web-and-your-phone).
 
 ### Put It on HTTPS for Claude on the Web and Your Phone
 
@@ -301,7 +301,7 @@ Cards in a lane nobody has defined still work; the board warns you. Set `AGENT_B
 
 - **Safe SQLite backups:** Every schema update (`board/migrations.py`) automatically saves a hot SQLite `.backup()` copy (`board.db.bak-v<ver>-<ts>`) before changing tables.
 
-- **Backups you have tested:** `agent-board backup` writes a self-contained copy of the board (`0600`) with a manifest of its checksum and card count, keeps the newest 14 (`--keep`), and can hand each one to a copy command for offsite storage (`--copy-cmd 'rclone copy {file} drive:board'`; run directly, never through a shell). `agent-board drill` restores the newest backup into a scratch folder, runs SQLite's integrity check, and checks that every card on the live board that was created before the backup is in it. Both record their result, and **Today** and `agent-board doctor` show a failed run, or one that has not run in 2 days (backup) or 8 days (drill). The desk profile schedules both for you.
+- **Backups you have tested:** `agent-board backup` writes a self-contained copy of the board (`0600`), a copy of the token registry (hashes only, never a usable token) and a manifest of both checksums and the card count, keeps the newest 14 (`--keep`), and can hand each file to a copy command for offsite storage (`--copy-cmd 'rclone copy {file} drive:board'`; run directly, never through a shell; the manifest goes last). `agent-board drill` restores the newest backup into a scratch folder, runs SQLite's integrity check, and checks that every card on the live board that was created before the backup is in it. Both record their result, and **Today** and `agent-board doctor` show a failed run, or one that has not run in 2 days (backup) or 8 days (drill). The desk profile schedules both for you. `agent-board restore` puts a backup back as the live board: see below.
 
 - **One-command updater:** Run `agent-board update` (`update.sh`) to verify a clean git folder, back up the database, pull updates, run migrations, restart services, and verify health.
 
@@ -362,6 +362,7 @@ Pass `--url` and `--token` (or set `AGENT_BOARD_URL` and `AGENT_BOARD_TOKEN`) to
 | `agent-board import sprint-plan FILE [--dry-run] [--plan NAME] [--no-create-lanes]` | Turn a Markdown plan into lanes and cards; safe to run again |
 | `agent-board backup [--dest DIR] [--keep 14] [--copy-cmd CMD]` | Write a verified backup with a manifest, prune old ones, optionally copy it offsite |
 | `agent-board drill [--dest DIR]` | Restore the newest backup to a scratch folder and check it against the live board |
+| `agent-board restore [BACKUP] [--list] [--tokens auto\|keep\|backup] [--yes]` | With the board stopped, check a backup (default: the newest) and make it the live board. The replaced files go to `before-restore-<time>/`. Tokens: `auto` keeps this machine's if it has any, else restores the backup's |
 | `agent-board migrate [--dry-run]` | Preview or apply database upgrades with automatic backup |
 | `agent-board update [--force]` | Back up SQLite, pull `origin/main`, migrate, restart services, run `doctor` |
 | `agent-board token invite [--label NAME] [--hours 24] [--roles R] [--no-admin]` | Create a one-time approver link: opening it gives a person their human approver token in their browser. Needs a human approver token, or an interactive terminal on the server |
@@ -386,7 +387,7 @@ Pass `--url` and `--token` (or set `AGENT_BOARD_URL` and `AGENT_BOARD_TOKEN`) to
 | `AGENT_BOARD_LOCAL_ADMIN` | `1` | Set to `0` (or `--no-local-admin`) to require a token even on `localhost` |
 | `AGENT_BOARD_LOCAL_HUMAN` | `0` | Set to `1` (or `--local-human`) to let loopback local admin approve. Only on a machine no agent runs on |
 | `AGENT_BOARD_STRICT_LANES` | `0` | Set to `1` to refuse cards in lanes nobody has defined (otherwise they get a warning) |
-| `AGENT_BOARD_BACKUP_DIR` | `~/.local/share/agent-board/backups` | Where `agent-board backup` writes and `drill` reads (desk profile: `/var/lib/agent-board/backups`) |
+| `AGENT_BOARD_BACKUP_DIR` | `~/.local/share/agent-board/backups` | Where `agent-board backup` writes and `drill` and `restore` read (desk profile: `/var/lib/agent-board/backups`) |
 | `AGENT_BOARD_BACKUP_COPY_CMD` | *(unset)* | Default `--copy-cmd` for backups. `{file}` is replaced by the backup's path; run without a shell |
 | `AGENT_BOARD_PAIR_MAX_ROUNDS` | `3` | Review rounds a `pair` card may end in "changes requested" before it is blocked for a person to decide |
 | `PAIR_REVIEWS` | `1` | Set to `0` so `agent-worker.sh` only builds and never reviews `pair` cards |
