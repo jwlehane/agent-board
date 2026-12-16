@@ -804,6 +804,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     return
                 ttl_min = _parse_int(body["ttl_minutes"], "ttl_minutes", minimum=1, maximum=1440) if "ttl_minutes" in body else 15
                 req_app = _parse_bool(body["require_approval"], "require_approval") if "require_approval" in body else False
+                rep_toks = _parse_bool(body["replace_tokens"], "replace_tokens") if "replace_tokens" in body else False
                 res = self.server.enrollment.create_join_code(
                     roles=body.get("roles") or "general",
                     fallbacks=body.get("fallbacks"),
@@ -811,9 +812,13 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     label=str(body.get("label") or ""),
                     ttl_sec=ttl_min * 60,
                     require_approval=req_app,
+                    replace_tokens=rep_toks,
                     created_by=author,
                 )
-                res["board_url"] = self._base_url()
+                base_url = self._base_url()
+                res["board_url"] = base_url
+                wid_flag = f' --worker-id "{res["label"]}"' if res.get("label") else ""
+                res["command"] = f'agent-worker --enroll --url "{base_url}" --join-code "{res["code"]}"{wid_flag}'
                 self._send_json(HTTPStatus.CREATED, res)
                 return
 
@@ -842,6 +847,42 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                         reason=str(body.get("reason") or "Denied by board administrator"),
                     )
                     self._send_json(HTTPStatus.OK, res)
+                    return
+
+            if path.startswith("/api/workers/") and path.endswith("/join-code"):
+                parts = path.strip("/").split("/")
+                if len(parts) == 4:
+                    if not self._require_admin(ident):
+                        return
+                    worker_id = unquote(parts[2])
+                    worker = self.server.store.get_worker(worker_id)
+                    if worker is None:
+                        raise BoardError(f"Worker '{worker_id}' not found.", 404)
+                    roles_arg = body.get("roles") if body.get("roles") else (worker.get("roles") or ["general"])
+                    fb_arg = body.get("fallbacks") if "fallbacks" in body else (worker.get("fallbacks") or [])
+                    harness_arg = str(body.get("harness") or worker.get("harness") or "")
+                    label_arg = str(body.get("label") or worker["id"])
+                    ttl_min = _parse_int(body["ttl_minutes"], "ttl_minutes", minimum=1, maximum=1440) if "ttl_minutes" in body else 15
+                    req_app = _parse_bool(body["require_approval"], "require_approval") if "require_approval" in body else False
+                    rep_toks = _parse_bool(body["replace_tokens"], "replace_tokens") if "replace_tokens" in body else False
+                    res = self.server.enrollment.create_join_code(
+                        roles=roles_arg,
+                        fallbacks=fb_arg,
+                        harness=harness_arg,
+                        label=label_arg,
+                        ttl_sec=ttl_min * 60,
+                        require_approval=req_app,
+                        replace_tokens=rep_toks,
+                        created_by=author,
+                    )
+                    base_url = self._base_url()
+                    res["worker_id"] = worker["id"]
+                    res["board_url"] = base_url
+                    res["command"] = (
+                        f'agent-worker --enroll --url "{base_url}" --join-code "{res["code"]}" '
+                        f'--worker-id "{worker["id"]}"'
+                    )
+                    self._send_json(HTTPStatus.CREATED, res)
                     return
 
             if path.startswith("/api/workers/") and path.endswith("/config"):

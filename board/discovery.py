@@ -37,7 +37,7 @@ from urllib.request import Request, urlopen
 
 from board import __version__
 from board.store import BoardError, BoardStore
-from board.tokens import issue_token
+from board.tokens import issue_token, list_tokens, revoke_token
 
 DISCOVERY_MAGIC_REQ = "agent-board-discover-v1"
 DISCOVERY_MAGIC_RESP = "agent-board-beacon-v1"
@@ -176,6 +176,7 @@ class EnrollmentManager:
         label: str = "",
         ttl_sec: int = 900,
         require_approval: bool = False,
+        replace_tokens: bool = False,
         created_by: str = "",
     ) -> Dict[str, Any]:
         """Mint a single-use worker join code (safe over HTTPS/tunnels; strictly non-human, non-admin)."""
@@ -204,6 +205,7 @@ class EnrollmentManager:
             "harness": (harness or "").strip()[:64],
             "label": (label or "").strip()[:128],
             "require_approval": bool(require_approval),
+            "replace_tokens": bool(replace_tokens),
             "created_by": (created_by or "").strip()[:128],
             "created_at": now,
             "expires_at": now + ttl,
@@ -222,6 +224,7 @@ class EnrollmentManager:
             "harness": rec["harness"],
             "label": rec["label"],
             "require_approval": rec["require_approval"],
+            "replace_tokens": rec["replace_tokens"],
             "expires_in_sec": ttl,
             "created_by": rec["created_by"],
         }
@@ -238,6 +241,7 @@ class EnrollmentManager:
                     "harness": jc["harness"],
                     "label": jc["label"],
                     "require_approval": bool(jc["require_approval"]),
+                    "replace_tokens": bool(jc.get("replace_tokens", False)),
                     "created_by": jc["created_by"],
                     "created_at": int(jc["created_at"]),
                     "expires_in_sec": max(0, int(jc["expires_at"] - now)),
@@ -323,6 +327,24 @@ class EnrollmentManager:
             human=False,
             path=tokens_path,
         )
+        revoked_prefixes: List[str] = []
+        if matched.get("replace_tokens"):
+            match_names = {eff_wid.lower(), eff_label.lower()} - {""}
+            new_pref = minted["record"]["prefix"]
+            for tok in list_tokens(tokens_path):
+                if tok.get("admin") or tok.get("human") or tok.get("advisor"):
+                    continue
+                pref = str(tok.get("prefix") or "")
+                if not pref or pref == new_pref:
+                    continue
+                if str(tok.get("label") or "").strip().lower() in match_names:
+                    if revoke_token(pref, path=tokens_path):
+                        revoked_prefixes.append(pref)
+                    if store is not None:
+                        try:
+                            store.revoke_oauth_by_parent_prefix(pref)
+                        except Exception:
+                            pass
         if store is not None:
             try:
                 store.worker_heartbeat(
@@ -337,6 +359,11 @@ class EnrollmentManager:
                     agent_type=agent_type,
                     meta=dict(meta) if isinstance(meta, dict) else {},
                 )
+                store.update_worker_config(
+                    worker_id=eff_wid,
+                    roles=eff_roles,
+                    fallbacks=eff_fb,
+                )
             except Exception:
                 pass
         return {
@@ -348,6 +375,7 @@ class EnrollmentManager:
             "fallbacks": eff_fb,
             "harness": eff_harness,
             "board_url": board_url.rstrip("/") if board_url else "",
+            "revoked_tokens": revoked_prefixes,
         }
 
     @staticmethod

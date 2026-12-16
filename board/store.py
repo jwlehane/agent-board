@@ -1696,6 +1696,19 @@ class BoardStore:
             finally:
                 conn.close()
 
+    def get_worker(self, worker_id: str) -> Optional[Dict[str, Any]]:
+        wid = (worker_id or "").strip()
+        if not wid:
+            return None
+        now = int(time.time())
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute("SELECT * FROM workers WHERE id=?", (wid,)).fetchone()
+                return self._format_worker(row, now) if row else None
+            finally:
+                conn.close()
+
     def update_worker_config(
         self,
         worker_id: str,
@@ -2597,18 +2610,40 @@ class BoardStore:
                     if self._worker_online(w, now)
                 ]
                 online_ids = {str(w["id"]).lower() for w in online_rows}
-                online_lanes = [self._worker_lanes(w) for w in online_rows]
+                online_entries = [
+                    {
+                        "id": str(w["id"]),
+                        "lanes": wl,
+                        "wildcard": "*" in wl,
+                        "kind": "worker",
+                    }
+                    for w in online_rows
+                    for wl in (self._worker_lanes(w),)
+                ]
                 for tok_entry in self._active_token_entries(active_tokens, now):
                     if tok_entry["id"].lower() not in online_ids:
-                        online_lanes.append(tok_entry["lanes"])
+                        lanes_set = tok_entry["lanes"]
+                        online_entries.append(
+                            {
+                                "id": str(tok_entry["id"]),
+                                "lanes": lanes_set,
+                                "wildcard": "*" in lanes_set,
+                                "kind": "token",
+                            }
+                        )
                 out = []
                 for r in rows:
                     lane = self._format_lane(r)
                     key = lane["name"].lower()
-                    covering = sum(1 for wl in online_lanes if "*" in wl or key in wl)
+                    covering_workers = [
+                        {"id": e["id"], "kind": e["kind"], "wildcard": e["wildcard"]}
+                        for e in online_entries
+                        if e["wildcard"] or key in e["lanes"]
+                    ]
                     lane["ready_cards"] = ready_counts.get(key, 0)
-                    lane["online_workers"] = covering
-                    lane["uncovered"] = lane["ready_cards"] > 0 and covering == 0
+                    lane["online_workers"] = len(covering_workers)
+                    lane["covering_workers"] = covering_workers
+                    lane["uncovered"] = lane["ready_cards"] > 0 and len(covering_workers) == 0
                     out.append(lane)
                 return out
             finally:

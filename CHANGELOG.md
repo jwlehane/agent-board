@@ -2,6 +2,18 @@
 
 All notable changes to `agent-board` are documented in this file.
 
+## v0.7.0 — 2026-12-15
+
+### Added
+- **Existing-Worker Join Codes (`POST /api/workers/<worker_id>/join-code`):** Admins can mint a 15-minute single-use join code pre-populated with an existing worker's harness, primary lanes, and fallback lanes (`#join-code-dialog` via 1-tap `Join Code` button per worker row), with optional automatic revocation of older tokens for that worker on redemption (`replace_tokens=true`).
+- **Lane Coverage Attribution (`covering_workers`):** `GET /api/lanes` now includes each covering worker/agent (`id`, `kind`, `wildcard`) so operators can see which agents cover a lane and distinguish dedicated workers from `*` wildcards.
+- **Unified Connected Fleet & Live Setup Status:** Merged heartbeat workers and active non-system MCP/CLI agent tokens in **Connected Fleet & Agents** with clearer state pills (`Live`, `Active (MCP)`, `Recent (MCP)`, `Awaiting check-in`, `Scheduled`, `Paused`, `Offline`), fleet summary counters, and a live **Board Connection Status** card at the top of **Setup & DNS**.
+
+### Changed
+- **Mobile-First Workers Tab (`board/web/index.html`):** Added container-query stacked-card layouts (`@container (width < 720px)`) across Pending Workers, Connected Fleet, Lanes, Agent Types, Issued Tokens, and Approver Links tables, plus `40px` coarse-pointer touch targets and collapsible Agent Types templates (`Show all templates`).
+- **Tappable Multi-Select Lane Chip Pickers:** Replaced `<input list="lanes-datalist">` fields across Edit Worker, Edit Token, Add Worker / Connect Agent, One-Time Join Code, and Approve Worker modals with multi-select lane chip grids, `* All lanes` toggle where supported, and inline `+ add custom lane` entry.
+- **Re-Enrollment Lane Sync:** Redeeming a join code for an existing worker now syncs server-side primary/fallback lanes (`update_worker_config`) even if an admin previously edited them remotely.
+
 ## v0.6.2 — 2026-12-15
 
 ### Fixed
