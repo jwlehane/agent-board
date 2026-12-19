@@ -921,9 +921,33 @@ def get_tailscale_peer_ips(include_self: bool = False) -> List[str]:
     return list(dict.fromkeys(ips))
 
 
+def parse_discovery_ports(
+    raw: Optional[str] = None,
+    *,
+    fallback_port: int = DEFAULT_HTTP_PORT,
+) -> List[int]:
+    """Parse comma-separated HTTP ports (e.g. ``AGENT_BOARD_DISCOVERY_PORTS=8731,8732``)."""
+    source = os.environ.get("AGENT_BOARD_DISCOVERY_PORTS", "") if raw is None else raw
+    ports: List[int] = []
+    for part in str(source or "").split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        try:
+            p = int(tok)
+        except ValueError:
+            continue
+        if 1 <= p <= 65535 and p not in ports:
+            ports.append(p)
+    if not ports and 1 <= int(fallback_port) <= 65535:
+        ports.append(int(fallback_port))
+    return ports
+
+
 def discover_boards(
     *,
     http_port: int = DEFAULT_HTTP_PORT,
+    http_ports: Optional[Iterable[int]] = None,
     discovery_port: int = DEFAULT_DISCOVERY_PORT,
     include_localhost: bool = True,
     include_lan: bool = True,
@@ -938,6 +962,21 @@ def discover_boards(
     probe_fn = health_probe or probe_board_health
     candidates: List[Tuple[str, str]] = []  # (url, source)
 
+    if http_ports is not None:
+        ports: List[int] = []
+        for p in http_ports:
+            ip = int(p)
+            if 1 <= ip <= 65535 and ip not in ports:
+                ports.append(ip)
+        if not ports:
+            ports = parse_discovery_ports(fallback_port=http_port)
+    elif os.environ.get("AGENT_BOARD_DISCOVERY_PORTS", "").strip():
+        ports = parse_discovery_ports(fallback_port=http_port)
+        if int(http_port) not in ports and 1 <= int(http_port) <= 65535:
+            ports.insert(0, int(http_port))
+    else:
+        ports = [int(http_port)]
+
     if extra_urls:
         for u in extra_urls:
             clean = str(u).strip().rstrip("/")
@@ -945,7 +984,8 @@ def discover_boards(
                 candidates.append((clean, "manual"))
 
     if include_localhost:
-        candidates.append((f"http://127.0.0.1:{http_port}", "localhost"))
+        for p in ports:
+            candidates.append((f"http://127.0.0.1:{p}", "localhost"))
 
     if include_lan and discovery_port > 0:
         lan_hits = probe_lan_beacons(
@@ -959,7 +999,8 @@ def discover_boards(
     if include_tailscale:
         peers = tailscale_peers if tailscale_peers is not None else get_tailscale_peer_ips(include_self=False)
         for ip in peers:
-            candidates.append((f"http://{ip}:{http_port}", "tailscale"))
+            for p in ports:
+                candidates.append((f"http://{ip}:{p}", "tailscale"))
 
     # Deduplicate candidate URLs while keeping highest-priority source label
     source_rank = {"manual": 0, "localhost": 1, "lan": 2, "tailscale": 3}

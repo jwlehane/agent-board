@@ -51,7 +51,7 @@ REVIEW_VERDICTS = {
     "reject": "changes",
     "release": "release",
 }
-VALID_BLOCK_KINDS = frozenset({"dependency", "needs_input", "capability", "transient"})
+VALID_BLOCK_KINDS = frozenset({"dependency", "needs_input", "capability", "transient", "stale"})
 VALID_AGENT_TYPES = frozenset({"cli", "gui", "cloud"})
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 DEFAULT_LEASE_SEC = 900  # 15 minutes; extended by worker heartbeats
@@ -459,6 +459,18 @@ class BoardStore:
                 row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
                 task_dict = self._enrich_tasks(conn, [dict(row)], now=now)[0]
                 task_dict["warnings"] = warnings
+                if tier == "gate" and not task_dict.get("approved_by"):
+                    emit_event(
+                        "task.gate_pending",
+                        {
+                            "task_id": task_id,
+                            "title": title,
+                            "role": resolved_role,
+                            "tier": "gate",
+                            "priority": priority,
+                            "created_by": created_by,
+                        },
+                    )
                 return task_dict
             except Exception:
                 conn.execute("ROLLBACK")
@@ -617,7 +629,18 @@ class BoardStore:
 
                 chosen = None
                 review_pick = None
-                for rname in resolved_order:
+                # Direct worker assignments cross lane boundaries: if a card is
+                # explicitly assigned to this worker, claim it before lane scans.
+                if claimer_worker:
+                    direct_sql = (
+                        "SELECT * FROM tasks WHERE status='ready' "
+                        "AND lower(COALESCE(assigned_worker, '')) = ? "
+                        "AND (tier != 'gate' OR approved_by IS NOT NULL) "
+                        "AND (COALESCE(assigned_harness, '') = '' OR lower(assigned_harness) = ?) "
+                        "ORDER BY priority DESC, created_at ASC LIMIT 1"
+                    )
+                    chosen = conn.execute(direct_sql, (claimer_worker, claimer_harness)).fetchone()
+                for rname in ([] if chosen else resolved_order):
                     if rname == "*":
                         sql = "SELECT * FROM tasks WHERE status='ready' " + filters + order
                         chosen = conn.execute(sql, (claimer_harness, claimer_worker)).fetchone()
@@ -2126,7 +2149,7 @@ class BoardStore:
         apply: bool = False,
         author: str = "maintenance",
     ) -> Dict[str, Any]:
-        """Identify (or expire to blocked/needs_input) untouched ready tasks older than stale_days."""
+        """Identify (or expire to blocked/stale) untouched non-pinned ready tasks older than stale_days."""
         now = int(time.time())
         days = max(1, int(stale_days))
         cutoff = now - days * 86400
@@ -2139,6 +2162,7 @@ class BoardStore:
                     SELECT t.* FROM tasks t
                     WHERE t.status = 'ready'
                       AND t.created_at < ?
+                      AND lower(t.title) NOT LIKE '[pinned]%'
                       AND NOT EXISTS (SELECT 1 FROM comments c WHERE c.task_id = t.id AND c.created_at >= ?)
                       AND NOT EXISTS (SELECT 1 FROM events e WHERE e.task_id = t.id AND e.created_at >= ?)
                     ORDER BY t.created_at ASC
@@ -2153,7 +2177,7 @@ class BoardStore:
                 reason = f"Auto-expired after {days}d untouched in ready queue"
                 for t in targets:
                     conn.execute(
-                        "UPDATE tasks SET status='blocked', block_kind='needs_input', block_reason=?, "
+                        "UPDATE tasks SET status='blocked', block_kind='stale', block_reason=?, "
                         "updated_at=?, status_changed_at=? WHERE id=?",
                         (reason, now, now, t["id"]),
                     )
@@ -2164,7 +2188,7 @@ class BoardStore:
                     self._log_event(conn, t["id"], "stale_expired", {"stale_days": days, "author": author})
                 conn.execute("COMMIT")
                 for t in targets:
-                    emit_event("task.blocked", {"task_id": t["id"], "title": t["title"], "role": t["role"], "reason": reason})
+                    emit_event("task.blocked", {"task_id": t["id"], "title": t["title"], "role": t["role"], "kind": "stale", "reason": reason})
                 return {"dry_run": False, "stale_days": days, "count": len(targets), "expired_count": len(targets), "tasks": targets}
             except Exception:
                 conn.execute("ROLLBACK")

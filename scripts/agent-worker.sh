@@ -65,6 +65,7 @@ mapping = {
     "heartbeat_sec": "HEARTBEAT_SEC",
     "custom_cmd": "CUSTOM_AGENT_CMD",
     "pair_reviews": "PAIR_REVIEWS",
+    "max_cards_per_run": "WORKER_MAX_CARDS_PER_RUN",
 }
 for k, env_k in mapping.items():
     if d.get(k) not in (None, ""):
@@ -100,6 +101,10 @@ WORKER_ROLES="${WORKER_ROLES:-general}"
 WORKER_FALLBACKS="${WORKER_FALLBACKS:-}"
 MIN_MEM_MB="${MIN_MEM_MB:-512}"
 HEARTBEAT_SEC="${HEARTBEAT_SEC:-240}"
+WORKER_MAX_CARDS_PER_RUN="${WORKER_MAX_CARDS_PER_RUN:-3}"
+if ! [[ "$WORKER_MAX_CARDS_PER_RUN" =~ ^[0-9]+$ ]] || (( WORKER_MAX_CARDS_PER_RUN < 1 )); then
+  WORKER_MAX_CARDS_PER_RUN=1
+fi
 PAIR_REVIEWS="${PAIR_REVIEWS:-1}"
 case "$PAIR_REVIEWS" in
   0|false|False|FALSE|no|No|NO|off|Off|OFF) PAIR_REVIEWS=0 ;;
@@ -272,26 +277,42 @@ CLAIM_ROLES="${SERVER_ROLES:-${WORKER_ROLES}${WORKER_FALLBACKS:+,$WORKER_FALLBAC
 HB_HARNESS_ADAPTER="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print((d.get("harness_adapter") or "").strip())' <<< "$HB_OUT" 2>/dev/null || true)"
 HB_DEFAULT_CMD="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print((d.get("harness_default_cmd") or "").strip())' <<< "$HB_OUT" 2>/dev/null || true)"
 
-# 2. Pre-claim RAM safety floor & optional 1s fail-open avmc admission check
-if (( MEM_MB < MIN_MEM_MB )); then
-  echo "[$(date -Iseconds)] Deferring claim: MemAvailable=${MEM_MB} MiB (< ${MIN_MEM_MB} MiB floor)."
-  exit 0
-fi
-if [[ -n "$AVMC_DEFER_REASON" ]]; then
-  echo "[$(date -Iseconds)] Deferring claim (avmc admission): ${AVMC_DEFER_REASON}"
-  exit 0
-fi
-
-# 3. Atomic claim
+# 2-7. Bounded multi-card drain loop so workers stay proactive without starving other safety checks
 REVIEW_FLAG=()
 if [[ "$PAIR_REVIEWS" == "1" ]]; then
   REVIEW_FLAG=(--reviews)
 fi
-CLAIM_JSON="$("$BOARD_CLI" --json next --roles "$CLAIM_ROLES" --harness "$WORKER_HARNESS" --worker-id "$WORKER_ID" ${REVIEW_FLAG[@]+"${REVIEW_FLAG[@]}"} 2>/dev/null || echo "{}")"
-CARD_ID="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("id",""))' <<< "$CLAIM_JSON" 2>/dev/null || echo "")"
-if [[ -z "$CARD_ID" ]]; then
-  exit 0
-fi
+CARDS_PROCESSED=0
+while (( CARDS_PROCESSED < WORKER_MAX_CARDS_PER_RUN )); do
+  if (( CARDS_PROCESSED > 0 )); then
+    MEM_MB="$(get_mem_avail_mb)"
+    TELEMETRY_JSON="$(collect_host_telemetry 2>/dev/null || echo '{"meta":{},"defer_reason":""}')"
+    WORKER_META_JSON="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(json.dumps(d.get("meta") or {}))' <<< "$TELEMETRY_JSON" 2>/dev/null || echo '{}')"
+    AVMC_DEFER_REASON="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("defer_reason") or "")' <<< "$TELEMETRY_JSON" 2>/dev/null || echo "")"
+    HB_OUT="$("$BOARD_CLI" --json worker-heartbeat       --worker-id "$WORKER_ID" --hostname "$HOST_SHORT" --harness "$WORKER_HARNESS"       --roles "$WORKER_ROLES" --fallbacks "$WORKER_FALLBACKS"       --status idle --mem-avail-mb "$MEM_MB" --meta-json "$WORKER_META_JSON" 2>/dev/null || echo "{}")"
+    PAUSED="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print("1" if d.get("paused") else "0")' <<< "$HB_OUT" 2>/dev/null || echo "0")"
+    if [[ "$PAUSED" == "1" ]]; then
+      echo "[$(date -Iseconds)] Worker '${WORKER_ID}' paused mid-drain; stopping."
+      exit 0
+    fi
+  fi
+
+  # 2. Pre-claim RAM safety floor & optional 1s fail-open avmc admission check
+  if (( MEM_MB < MIN_MEM_MB )); then
+    echo "[$(date -Iseconds)] Deferring claim: MemAvailable=${MEM_MB} MiB (< ${MIN_MEM_MB} MiB floor)."
+    exit 0
+  fi
+  if [[ -n "$AVMC_DEFER_REASON" ]]; then
+    echo "[$(date -Iseconds)] Deferring claim (avmc admission): ${AVMC_DEFER_REASON}"
+    exit 0
+  fi
+
+  # 3. Atomic claim
+  CLAIM_JSON="$("$BOARD_CLI" --json next --roles "$CLAIM_ROLES" --harness "$WORKER_HARNESS" --worker-id "$WORKER_ID" ${REVIEW_FLAG[@]+"${REVIEW_FLAG[@]}"} 2>/dev/null || echo "{}")"
+  CARD_ID="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("id",""))' <<< "$CLAIM_JSON" 2>/dev/null || echo "")"
+  if [[ -z "$CARD_ID" ]]; then
+    exit 0
+  fi
 
 RUN_ID="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("run_id",""))' <<< "$CLAIM_JSON" 2>/dev/null || echo "")"
 CARD_TITLE="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("title",""))' <<< "$CLAIM_JSON" 2>/dev/null || echo "")"
@@ -321,7 +342,7 @@ cleanup() {
     kill "$HB_PID" 2>/dev/null || true
     wait "$HB_PID" 2>/dev/null || true
   fi
-  rm -f "$PROMPT_FILE"
+  if [[ -n "${PROMPT_FILE:-}" ]]; then rm -f "$PROMPT_FILE"; fi
 }
 trap cleanup EXIT
 
@@ -469,6 +490,18 @@ PYEOF
 Last log lines (redacted):
 ${REDACTED_TAIL}"
     fi
+  else
+    DIAG_HINT="exit_code=${ADAPTER_EXIT}"
+    if [[ "$ADAPTER_EXIT" -eq 124 ]]; then
+      DIAG_HINT="adapter timed out (exit=124)"
+    elif [[ "$ADAPTER_EXIT" -eq 137 ]]; then
+      DIAG_HINT="killed by SIGKILL/OOM (exit=137)"
+    elif [[ "$ADAPTER_EXIT" -eq 143 ]]; then
+      DIAG_HINT="terminated by SIGTERM (exit=143)"
+    fi
+    DEADMAN_REASON="${DEADMAN_REASON}
+
+Diagnostics: run log was empty (${DIAG_HINT}, adapter=${ADAPTER:-unknown}, harness=${WORKER_HARNESS})."
   fi
   "$BOARD_CLI" block "$CARD_ID" ${RUN_ID:+--run-id "$RUN_ID"} \
     --kind transient \
@@ -481,3 +514,10 @@ fi
   --roles "$WORKER_ROLES" --fallbacks "$WORKER_FALLBACKS" \
   --status idle --last-action "Finished ${CARD_ID} -> ${FINAL_STATUS:-unknown}" \
   --mem-avail-mb "$(get_mem_avail_mb)" --meta-json "$WORKER_META_JSON" >/dev/null 2>&1 || true
+
+  if [[ -n "${PROMPT_FILE:-}" ]]; then
+    rm -f "$PROMPT_FILE"
+    PROMPT_FILE=""
+  fi
+  CARDS_PROCESSED=$((CARDS_PROCESSED + 1))
+done
