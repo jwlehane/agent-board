@@ -32,6 +32,13 @@ from typing import Any, Dict, List, Optional
 from board import today as today_mod
 from board.migrations import run_migrations
 from board.webhooks import emit_event
+from board.workflows import (
+    enrich_dependencies_conn,
+    find_newly_unblocked_conn,
+    record_dead_end_conn,
+    set_dependencies_conn,
+    update_task_conn,
+)
 
 SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
 VALID_STATUSES = frozenset({"ready", "running", "review", "blocked", "done", "archived"})
@@ -363,7 +370,7 @@ class BoardStore:
             t["handoff_count"] = h_cnt
             t["latest_handoff_conclusion"] = latest_conclusions.get(tid, "")
 
-        return tasks
+        return enrich_dependencies_conn(conn, tasks)
 
     # ------------------------------------------------------------------
     # Tasks CRUD & State Machine
@@ -381,6 +388,7 @@ class BoardStore:
         assigned_harness: str = "",
         assigned_worker: str = "",
         reviewer_type: str = "",
+        depends_on: Any = None,
     ) -> Dict[str, Any]:
         """Create a ready card.
 
@@ -455,6 +463,8 @@ class BoardStore:
                         "reviewer_type": canon_rt,
                     },
                 )
+                if depends_on:
+                    set_dependencies_conn(conn, task_id, depends_on)
                 conn.execute("COMMIT")
                 row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
                 task_dict = self._enrich_tasks(conn, [dict(row)], now=now)[0]
@@ -472,6 +482,34 @@ class BoardStore:
                         },
                     )
                 return task_dict
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def update_task(self, task_id: str, **kwargs: Any) -> Dict[str, Any]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                res = update_task_conn(self, conn, task_id, **kwargs)
+                conn.execute("COMMIT")
+                return res
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def record_dead_end(self, task_id: str, *, author: str, harness: str, approach: str, why_failed: str, evidence: str = "") -> Dict[str, Any]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                res = record_dead_end_conn(conn, task_id, author=author, harness=harness, approach=approach, why_failed=why_failed, evidence=evidence)
+                conn.execute("COMMIT")
+                return res
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
@@ -605,6 +643,8 @@ class BoardStore:
             "AND (tier != 'gate' OR approved_by IS NOT NULL) "
             "AND (COALESCE(assigned_harness, '') = '' OR lower(assigned_harness) = ?) "
             "AND (COALESCE(assigned_worker, '') = '' OR lower(assigned_worker) = ?) "
+            "AND NOT EXISTS (SELECT 1 FROM task_dependencies d JOIN tasks up ON up.id=d.depends_on_id "
+            "WHERE d.task_id=tasks.id AND up.status NOT IN ('done','archived')) "
         )
         order = (
             "ORDER BY priority DESC, "
@@ -637,6 +677,8 @@ class BoardStore:
                         "AND lower(COALESCE(assigned_worker, '')) = ? "
                         "AND (tier != 'gate' OR approved_by IS NOT NULL) "
                         "AND (COALESCE(assigned_harness, '') = '' OR lower(assigned_harness) = ?) "
+                        "AND NOT EXISTS (SELECT 1 FROM task_dependencies d JOIN tasks up ON up.id=d.depends_on_id "
+                        "WHERE d.task_id=tasks.id AND up.status NOT IN ('done','archived')) "
                         "ORDER BY priority DESC, created_at ASC LIMIT 1"
                     )
                     chosen = conn.execute(direct_sql, (claimer_worker, claimer_harness)).fetchone()
@@ -693,6 +735,9 @@ class BoardStore:
                 task_dict = self._enrich_tasks(
                     conn, [dict(conn.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone())], now=now
                 )[0]
+                task_dict["dead_ends"] = [
+                    dict(r) for r in conn.execute("SELECT * FROM dead_ends WHERE task_id=? ORDER BY id DESC", (tid,)).fetchall()
+                ]
                 task_dict["run_id"] = run_id
                 task_dict["claim_kind"] = "build"
                 return task_dict
@@ -890,9 +935,12 @@ class BoardStore:
                         (now, evidence[:300], int(run_id), task_id),
                     )
                 self._log_event(conn, task_id, "completed", {"author": author, "evidence": evidence[:200]}, run_id)
+                newly_unblocked = find_newly_unblocked_conn(conn, task_id)
                 conn.execute("COMMIT")
                 emit_event("task.done", {"task_id": task_id, "title": row["title"], "role": row["role"], "author": author})
-                return {"ok": True, "task_id": task_id, "status": "done"}
+                for u in newly_unblocked:
+                    emit_event("task.unblocked", {"task_id": u["id"], "unblocked_by": task_id, "role": u["role"], "title": u["title"]})
+                return {"ok": True, "task_id": task_id, "status": "done", "unblocked": [u["id"] for u in newly_unblocked]}
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
@@ -1010,6 +1058,7 @@ class BoardStore:
                     (task_id, approver, f"[Approved] {note or 'Approved by a human.'}", now),
                 )
                 self._log_event(conn, task_id, "approved", {"approver": approver, "status": new_status})
+                newly_unblocked = find_newly_unblocked_conn(conn, task_id) if new_status == "done" else []
                 conn.execute("COMMIT")
                 emit_event(
                     "task.approved",
@@ -1021,6 +1070,8 @@ class BoardStore:
                         "status": new_status,
                     },
                 )
+                for u in newly_unblocked:
+                    emit_event("task.unblocked", {"task_id": u["id"], "unblocked_by": task_id, "role": u["role"], "title": u["title"]})
                 return {"ok": True, "task_id": task_id, "status": new_status, "approved_by": approver}
             except Exception:
                 conn.execute("ROLLBACK")
@@ -1273,6 +1324,7 @@ class BoardStore:
                     self._log_event(
                         conn, task_id, "pair_approved", {"builder": builder, "reviewer": worker, "round": row["review_round"]}, run_id
                     )
+                    newly_unblocked = find_newly_unblocked_conn(conn, task_id)
                     conn.execute("COMMIT")
                     emit_event(
                         "task.approved",
@@ -1285,6 +1337,8 @@ class BoardStore:
                             "pair": {"builder": builder, "reviewer": worker},
                         },
                     )
+                    for u in newly_unblocked:
+                        emit_event("task.unblocked", {"task_id": u["id"], "unblocked_by": task_id, "role": u["role"], "title": u["title"]})
                     result.update({"status": "done", "approved_by": approved_by})
                     return result
 

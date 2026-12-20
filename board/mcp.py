@@ -399,6 +399,11 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional specific worker id; only that worker may claim the card.",
                 },
+                "depends_on": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional upstream task IDs that must finish (done/archived) before this card becomes claimable.",
+                },
             },
             "required": ["title"],
         },
@@ -588,6 +593,64 @@ MCP_TOOLS: List[Dict[str, Any]] = [
         "description": "List connected worker nodes, their harness/brand, status, uptime, and last action.",
         "inputSchema": {"type": "object", "properties": {}},
     },
+    {
+        "name": "board_update",
+        "description": "Edit a task card's lane, title, body, priority, tier, acceptance criteria, repo, or depends_on IDs.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "role": {"type": "string"},
+                "title": {"type": "string"},
+                "body": {"type": "string"},
+                "priority": {"type": "integer", "minimum": 0, "maximum": 5},
+                "tier": {"type": "string", "enum": ["silent", "notify", "pair", "gate"]},
+                "acceptance": {"type": "string"},
+                "repo": {"type": "string"},
+                "agent_type": {"type": "string"},
+                "assigned_worker": {"type": "string"},
+                "depends_on": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["task_id"],
+        },
+    },
+    {
+        "name": "board_dead_end",
+        "description": "Record a failed approach on a card so future agents do not repeat it.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "approach": {"type": "string"},
+                "why_failed": {"type": "string"},
+                "evidence": {"type": "string"},
+            },
+            "required": ["task_id", "approach", "why_failed"],
+        },
+    },
+    {
+        "name": "board_schedules",
+        "description": "List recurring routines (schedules) configured on the board.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "board_schedule_create",
+        "description": "Create a recurring routine that automatically spawns a task card on a UTC cadence (admin only).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "cadence": {"type": "string", "description": "every:6h | daily@09:00 | weekdays@13:00 | weekly:mon@12:00 | monthly:1@08:00 (UTC)"},
+                "title_template": {"type": "string", "description": "Supports {date} and {iso_date} placeholders."},
+                "body_template": {"type": "string"},
+                "role": {"type": "string", "default": "general"},
+                "tier": {"type": "string", "enum": ["silent", "notify", "pair", "gate"], "default": "notify"},
+                "priority": {"type": "integer", "minimum": 0, "maximum": 5, "default": 1},
+                "skip_if_open": {"type": "boolean", "default": True},
+            },
+            "required": ["name", "cadence", "title_template"],
+        },
+    },
 ]
 
 
@@ -655,6 +718,7 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
             assigned_harness=str(args.get("agent_type") or ""),
             assigned_worker=str(args.get("assigned_worker") or ""),
             reviewer_type=str(args.get("reviewer_type") or ""),
+            depends_on=args.get("depends_on"),
         )
 
     if name == "board_assign":
@@ -792,6 +856,67 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
 
     if name == "board_workers":
         return store.list_workers()
+
+    if name == "board_update":
+        detail = store.get_task_detail(str(args["task_id"]))
+        if not authorized_for_role(identity, detail["task"]["role"]):
+            raise BoardError("Token not authorized for this task's role.", 403)
+        if "role" in args and args["role"] is not None:
+            target_role = str(args["role"]).strip()
+            resolved_target = store.resolve_lane(target_role)
+            if not (authorized_for_role(identity, target_role) or authorized_for_role(identity, resolved_target)):
+                raise BoardError(f"Token not authorized to move tasks into role '{target_role}'.", 403)
+        return store.update_task(
+            str(args["task_id"]),
+            role=str(args["role"]) if args.get("role") is not None else None,
+            title=str(args["title"]) if args.get("title") is not None else None,
+            body=str(args["body"]) if args.get("body") is not None else None,
+            priority=_mcp_int(args.get("priority"), 1, "priority") if "priority" in args and args["priority"] is not None else None,
+            tier=str(args["tier"]) if args.get("tier") is not None else None,
+            acceptance=str(args["acceptance"]) if args.get("acceptance") is not None else None,
+            repo=str(args["repo"]) if args.get("repo") is not None else None,
+            assigned_harness=str(args["agent_type"]) if args.get("agent_type") is not None else None,
+            assigned_worker=str(args["assigned_worker"]) if args.get("assigned_worker") is not None else None,
+            depends_on=args.get("depends_on"),
+            has_depends_on=("depends_on" in args),
+            author=author,
+            is_human=False,
+        )
+
+    if name == "board_dead_end":
+        detail = store.get_task_detail(str(args["task_id"]))
+        if not authorized_for_role(identity, detail["task"]["role"]):
+            raise BoardError("Token not authorized for this task's role.", 403)
+        return store.record_dead_end(
+            str(args["task_id"]),
+            author=author,
+            harness=harness,
+            approach=str(args["approach"]),
+            why_failed=str(args["why_failed"]),
+            evidence=str(args.get("evidence") or ""),
+        )
+
+    if name == "board_schedules":
+        from board.schedules import ScheduleManager
+
+        return {"schedules": ScheduleManager(store).list_schedules()}
+
+    if name == "board_schedule_create":
+        if not is_admin:
+            raise BoardError("Creating schedules requires an admin token.", 403)
+        from board.schedules import ScheduleManager
+
+        return ScheduleManager(store).create_schedule(
+            name=str(args["name"]),
+            cadence=str(args["cadence"]),
+            title_template=str(args["title_template"]),
+            body_template=str(args.get("body_template") or ""),
+            role=str(args.get("role") or "general"),
+            tier=str(args.get("tier") or "notify"),
+            priority=_mcp_int(args.get("priority"), 1, "priority"),
+            skip_if_open=bool(args.get("skip_if_open", True)),
+            created_by=author,
+        )
 
     raise BoardError(f"Unknown MCP tool: {name}", 404)
 

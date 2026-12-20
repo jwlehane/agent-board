@@ -322,6 +322,30 @@ CARD_TIER="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or
 CLAIM_KIND="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("claim_kind") or "build")' <<< "$CLAIM_JSON" 2>/dev/null || echo "build")"
 CARD_BUILDER="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("builder_worker") or "")' <<< "$CLAIM_JSON" 2>/dev/null || echo "")"
 CARD_ROUND="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(int(d.get("review_round") or 0))' <<< "$CLAIM_JSON" 2>/dev/null || echo "0")"
+EXTRA_CONTEXT="$("$PYTHON_BIN" -c '
+import json, sys
+d = json.loads(sys.stdin.read() or "{}")
+lines = []
+ups = d.get("upstream_handoffs") or []
+if ups:
+    lines.append("Upstream handoffs from completed dependencies:")
+    for u in ups:
+        tid = u.get("task_id", "")
+        utitle = u.get("title", "")
+        concl = u.get("conclusion", "")
+        arts = u.get("artifacts", "")
+        lines.append("- " + str(tid) + " (" + str(utitle) + "): " + str(concl))
+        if arts:
+            lines.append("  Artifacts: " + str(arts))
+des = d.get("dead_ends") or []
+if des:
+    lines.append("Known dead ends (DO NOT repeat these approaches):")
+    for de in des:
+        app = de.get("approach", "")
+        why = de.get("why_failed", "")
+        lines.append("- " + str(app) + " -- failed because: " + str(why))
+print("\n".join(lines))
+' <<< "$CLAIM_JSON" 2>/dev/null || echo "")"
 
 echo "[$(date -Iseconds)] Claimed ${CARD_ID} as ${CLAIM_KIND} (run=${RUN_ID}, role=${CARD_ROLE}): ${CARD_TITLE}"
 
@@ -395,6 +419,7 @@ Protocol:
    - \`## Details / Constraints\` (key files, limits, links)
    - \`## Decision / Action Needed\` (specific review or approval needed, if any)
 ${PAIR_NOTE}
+${EXTRA_CONTEXT}
 4. Close out the task before exiting using ONE of:
    - Complete (silent and notify tasks only):
      ${BOARD_CLI} complete ${CARD_ID} --run-id ${RUN_ID} --evidence "<concise summary or PR URL>"

@@ -30,6 +30,7 @@ import hashlib
 import json
 import os
 import socket
+import threading
 import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -56,6 +57,7 @@ from board.mcp import (
 )
 from board.demo import seed_business_demo
 from board.importer import parse_sprint_plan
+from board.schedules import ScheduleManager
 from board.store import BoardError, BoardStore, default_archive_days, default_db_path
 from board.tokens import (
     authorized_for_role,
@@ -125,6 +127,7 @@ class AgentBoardServer(ThreadingHTTPServer):
         auto_approve_enrollment: bool = False,
         allow_remote_enroll: bool = False,
         discovery_port: int = 0,
+        scheduler_interval_sec: float = 60.0,
     ):
         super().__init__(server_address, BoardHTTPHandler)
         self.store = store
@@ -145,6 +148,21 @@ class AgentBoardServer(ThreadingHTTPServer):
         self.enrollment_enabled = bool(enrollment_enabled)
         self.allow_remote_enroll = bool(allow_remote_enroll)
         self.enrollment = EnrollmentManager(auto_approve=auto_approve_enrollment)
+        self.schedules = ScheduleManager(store)
+        self._scheduler_stop = threading.Event()
+        self._scheduler_thread: Optional[threading.Thread] = None
+        if scheduler_interval_sec and float(scheduler_interval_sec) > 0:
+            interval = float(scheduler_interval_sec)
+
+            def _sched_loop() -> None:
+                while not self._scheduler_stop.wait(interval):
+                    try:
+                        self.schedules.tick_due_schedules()
+                    except Exception:
+                        pass
+
+            self._scheduler_thread = threading.Thread(target=_sched_loop, name="agent-board-scheduler", daemon=True)
+            self._scheduler_thread.start()
         self.beacon: Optional[DiscoveryBeacon] = None
         if discovery_port and int(discovery_port) > 0:
             beacon = DiscoveryBeacon(
@@ -159,6 +177,7 @@ class AgentBoardServer(ThreadingHTTPServer):
                 self.beacon = beacon
 
     def server_close(self) -> None:
+        self._scheduler_stop.set()
         if self.beacon is not None:
             self.beacon.stop()
             self.beacon = None
@@ -321,6 +340,14 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_path.read_bytes())
                 return
 
+            if path == "/app.css":
+                css_path = WEB_DIR / "app.css"
+                if not css_path.is_file():
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "app.css not found"})
+                    return
+                self._send_bytes(HTTPStatus.OK, "text/css; charset=utf-8", css_path.read_bytes())
+                return
+
             if path == "/.well-known/oauth-protected-resource":
                 self._send_json(HTTPStatus.OK, oauth_protected_resource(self._base_url()))
                 return
@@ -464,6 +491,13 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 if not ident or not self._require_admin(ident):
                     return
                 self._send_json(HTTPStatus.OK, {"invites": list_invites(self.server.tokens_path)})
+                return
+
+            if path == "/api/schedules":
+                ident = self._require_auth(allow_local_ui=True)
+                if not ident:
+                    return
+                self._send_json(HTTPStatus.OK, {"schedules": self.server.schedules.list_schedules()})
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})
@@ -637,6 +671,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     assigned_harness=str(body.get("assigned_harness") or ""),
                     assigned_worker=str(body.get("assigned_worker") or ""),
                     reviewer_type=str(body.get("reviewer_type") or ""),
+                    depends_on=body.get("depends_on"),
                 )
                 self._send_json(HTTPStatus.CREATED, {"task": task, "warnings": task.get("warnings", [])})
                 return
@@ -688,6 +723,15 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                         res = self.server.store.heartbeat_task(task_id, run_id=run_id, lease_sec=lease_sec)
                     elif verb == "comment":
                         res = self.server.store.add_comment(task_id, author=author, body=str(body.get("body") or ""))
+                    elif verb == "dead-end":
+                        res = self.server.store.record_dead_end(
+                            task_id,
+                            author=author,
+                            harness=harness,
+                            approach=str(body.get("approach") or ""),
+                            why_failed=str(body.get("why_failed") or ""),
+                            evidence=str(body.get("evidence") or ""),
+                        )
                     elif verb == "handoff":
                         res = self.server.store.handoff_task(
                             task_id=task_id,
@@ -1149,6 +1193,41 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.CREATED, res)
                 return
 
+            if path == "/api/schedules":
+                if not self._require_admin(ident):
+                    return
+                prio = _parse_int(body["priority"], "priority") if "priority" in body else 1
+                skip_open = _parse_bool(body["skip_if_open"], "skip_if_open") if "skip_if_open" in body else True
+                enabled = _parse_bool(body["enabled"], "enabled") if "enabled" in body else True
+                sched = self.server.schedules.create_schedule(
+                    name=str(body.get("name") or ""),
+                    cadence=str(body.get("cadence") or ""),
+                    title_template=str(body.get("title_template") or ""),
+                    body_template=str(body.get("body_template") or ""),
+                    role=str(body.get("role") or "general"),
+                    tier=str(body.get("tier") or "notify"),
+                    priority=prio,
+                    assigned_harness=str(body.get("assigned_harness") or ""),
+                    assigned_worker=str(body.get("assigned_worker") or ""),
+                    repo=str(body.get("repo") or ""),
+                    acceptance=str(body.get("acceptance") or ""),
+                    skip_if_open=skip_open,
+                    enabled=enabled,
+                    created_by=author,
+                )
+                self._send_json(HTTPStatus.CREATED, {"schedule": sched})
+                return
+
+            if path.startswith("/api/schedules/") and path.endswith("/run"):
+                parts = path.strip("/").split("/")
+                if len(parts) == 4:
+                    if not self._require_admin(ident):
+                        return
+                    sid = unquote(parts[2])
+                    res = self.server.schedules.run_schedule_now(sid, author=author, force=True)
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
             if path == "/api/invites":
                 # Same people who may mint a human token directly: a human approver with admin.
                 if not self._require_admin(ident) or not self._require_human(ident, "Creating an approver link"):
@@ -1190,9 +1269,61 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
         path = parsed.path
         try:
             ident = self._require_auth(allow_local_ui=True)
-            if not ident or not self._require_admin(ident):
+            if not ident:
+                return
+            if self._refuse_advisor_write(ident, path):
                 return
             parts = path.strip("/").split("/")
+            if path.startswith("/api/tasks/") and len(parts) == 3:
+                task_id = unquote(parts[2])
+                detail = self.server.store.get_task_detail(task_id)
+                cur_role = detail["task"]["role"]
+                if not authorized_for_role(ident, cur_role):
+                    raise BoardError("Token not authorized for this task's role.", 403)
+                body = self._read_json()
+                author = ident.get("label") or ident.get("harness") or "agent"
+                if "role" in body and body["role"] is not None:
+                    target_role = str(body["role"]).strip()
+                    resolved_target = self.server.store.resolve_lane(target_role)
+                    if not (authorized_for_role(ident, target_role) or authorized_for_role(ident, resolved_target)):
+                        raise BoardError(f"Token not authorized to move tasks into role '{target_role}'.", 403)
+                prio_val = _parse_int(body["priority"], "priority") if "priority" in body and body["priority"] not in (None, "") else None
+                res = self.server.store.update_task(
+                    task_id,
+                    role=str(body["role"]) if "role" in body and body["role"] is not None else None,
+                    title=str(body["title"]) if "title" in body and body["title"] is not None else None,
+                    body=str(body["body"]) if "body" in body and body["body"] is not None else None,
+                    priority=prio_val,
+                    tier=str(body["tier"]) if "tier" in body and body["tier"] is not None else None,
+                    acceptance=str(body["acceptance"]) if "acceptance" in body and body["acceptance"] is not None else None,
+                    repo=str(body["repo"]) if "repo" in body and body["repo"] is not None else None,
+                    assigned_harness=str(body["assigned_harness"]) if "assigned_harness" in body and body["assigned_harness"] is not None else None,
+                    assigned_worker=str(body["assigned_worker"]) if "assigned_worker" in body and body["assigned_worker"] is not None else None,
+                    depends_on=body.get("depends_on"),
+                    has_depends_on=("depends_on" in body),
+                    author=author,
+                    is_human=is_human(ident),
+                )
+                self._send_json(HTTPStatus.OK, res)
+                return
+            if not self._require_admin(ident):
+                return
+            if path.startswith("/api/schedules/") and len(parts) == 3:
+                sid = unquote(parts[2])
+                body = self._read_json()
+                fields_s: Dict[str, Any] = {}
+                for key in ("name", "cadence", "role", "tier", "title_template", "body_template", "acceptance", "repo", "assigned_harness", "assigned_worker"):
+                    if key in body:
+                        fields_s[key] = body[key]
+                if "priority" in body and body["priority"] not in (None, ""):
+                    fields_s["priority"] = _parse_int(body["priority"], "priority")
+                if "skip_if_open" in body:
+                    fields_s["skip_if_open"] = _parse_bool(body["skip_if_open"], "skip_if_open")
+                if "enabled" in body:
+                    fields_s["enabled"] = _parse_bool(body["enabled"], "enabled")
+                sched = self.server.schedules.update_schedule(sid, **fields_s)
+                self._send_json(HTTPStatus.OK, {"ok": True, "schedule": sched})
+                return
             if path.startswith("/api/lanes/") and len(parts) == 3:
                 lane_name = unquote(parts[2])
                 body = self._read_json()
@@ -1308,6 +1439,11 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
             if path.startswith("/api/harnesses/") and len(parts) == 3:
                 hid = unquote(parts[2])
                 res = self.server.store.delete_harness(hid)
+                self._send_json(HTTPStatus.OK, res)
+                return
+            if path.startswith("/api/schedules/") and len(parts) == 3:
+                sid = unquote(parts[2])
+                res = self.server.schedules.delete_schedule(sid)
                 self._send_json(HTTPStatus.OK, res)
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})

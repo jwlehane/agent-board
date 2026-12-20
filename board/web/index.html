@@ -11,453 +11,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Agent Board — Multi-Agent Kanban &amp; Worker Monitor</title>
-  <style>
-    :root {
-      color-scheme: dark light;
-      --bg: #0b1120;
-      --surface: #111827;
-      --surface-2: #1e293b;
-      --border: #334155;
-      --text: #f8fafc;
-      --muted: #94a3b8;
-      --accent: #38bdf8;
-      --ok: #10b981;
-      --warn: #f59e0b;
-      --danger: #ef4444;
-      --radius: 12px;
-      --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    }
-
-    @media (prefers-color-scheme: light) {
-      :root {
-        --bg: #f1f5f9;
-        --surface: #ffffff;
-        --surface-2: #f8fafc;
-        --border: #cbd5e1;
-        --text: #0f172a;
-        --muted: #475569;
-        --accent: #0284c7;
-        --ok: #059669;
-        --warn: #d97706;
-        --danger: #dc2626;
-      }
-    }
-
-    *, *::before, *::after { box-sizing: border-box; }
-    body {
-      margin: 0;
-      min-block-size: 100dvh;
-      background: var(--bg);
-      color: var(--text);
-      font-family: var(--font-sans);
-      line-height: 1.45;
-      overflow-wrap: break-word;
-      padding: 0.9rem clamp(0.75rem, 2.2vw, 1.75rem) 2rem;
-    }
-    h1, h2, h3 { text-wrap: balance; }
-    :where(code, a) { overflow-wrap: anywhere; }
-
-    .shell { inline-size: 100%; max-inline-size: 1440px; margin-inline: auto; display: grid; gap: 1rem; min-inline-size: 0; }
-
-    header.topbar {
-      display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem;
-      background: var(--surface); border: 1px solid var(--border);
-      border-radius: var(--radius); padding: 0.75rem 1rem;
-    }
-    .brand h1 { margin: 0; font-size: 1.1rem; line-height: 1.2; }
-    .brand p { margin: 0.15rem 0 0; font-size: 0.78rem; color: var(--muted); }
-
-    nav.tabs { display: flex; gap: 0.35rem; margin-inline-start: auto; flex-wrap: wrap; }
-    .tab-btn, .btn {
-      appearance: none; cursor: pointer; font-family: inherit; font-size: 0.82rem; font-weight: 600;
-      border: 1px solid var(--border); background: var(--surface-2); color: var(--text);
-      border-radius: 8px; padding: 0.42rem 0.78rem; transition: border-color 0.15s ease;
-    }
-    .tab-btn[aria-selected="true"], .btn-primary {
-      background: color-mix(in srgb, var(--accent) 18%, var(--surface-2));
-      border-color: var(--accent); color: var(--accent);
-    }
-    .btn-danger {
-      border-color: color-mix(in srgb, var(--danger) 55%, var(--border));
-      color: var(--danger);
-    }
-    .btn-sm { padding: 0.25rem 0.55rem; font-size: 0.74rem; }
-    .btn:hover:not(:disabled), .tab-btn:hover { border-color: var(--accent); }
-    .btn:disabled { opacity: 0.5; cursor: wait; }
-
-    .pill {
-      display: inline-flex; align-items: center; gap: 0.35rem;
-      padding: 0.18rem 0.55rem; border-radius: 999px; font-size: 0.72rem; font-weight: 600;
-      border: 1px solid var(--border); background: var(--surface-2); color: var(--text);
-      font-family: var(--font-mono); white-space: nowrap;
-    }
-    .pill[data-tone="ok"] { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, var(--border)); }
-    .pill[data-tone="warn"] { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, var(--border)); }
-    .pill[data-tone="danger"] { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, var(--border)); }
-    .pill[data-tone="pair"] { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
-    .dot { inline-size: 7px; block-size: 7px; border-radius: 50%; background: currentColor; }
-
-    .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; }
-    .toolbar input, .toolbar select, .field input, .field select, .field textarea {
-      background: var(--surface); color: var(--text); border: 1px solid var(--border);
-      border-radius: 8px; padding: 0.42rem 0.65rem; font-family: inherit; font-size: 0.84rem;
-    }
-    .field { display: grid; gap: 0.25rem; }
-    .field label { font-size: 0.78rem; font-weight: 600; }
-    .field textarea { min-block-size: 84px; resize: vertical; font-family: var(--font-sans); }
-
-    /* Kanban Columns */
-    .mobile-col-bar {
-      display: none;
-      gap: 0.4rem;
-      overflow-x: auto;
-      overscroll-behavior-x: contain;
-      padding-block: 0.1rem;
-      min-inline-size: 0;
-    }
-    .mobile-col-btn {
-      appearance: none; cursor: pointer; font-family: inherit; font-size: 0.78rem; font-weight: 600;
-      border: 1px solid var(--border); background: var(--surface); color: var(--muted);
-      border-radius: 999px; padding: 0.35rem 0.75rem; white-space: nowrap; flex: 0 0 auto;
-      transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
-    }
-    .mobile-col-btn:hover { border-color: var(--accent); color: var(--text); }
-    .mobile-col-btn[aria-pressed="true"] {
-      background: color-mix(in srgb, var(--accent) 18%, var(--surface-2));
-      border-color: var(--accent); color: var(--accent);
-    }
-    .kanban {
-      display: grid; gap: 0.85rem;
-      grid-template-columns: repeat(5, minmax(0, 1fr));
-      align-items: start;
-      min-inline-size: 0;
-    }
-    .kanban[data-cols="6"] { grid-template-columns: repeat(6, minmax(0, 1fr)); }
-    .col {
-      background: var(--surface); border: 1px solid var(--border);
-      border-radius: var(--radius); padding: 0.75rem; display: grid; gap: 0.6rem;
-      min-inline-size: 0;
-    }
-    .col-head { display: flex; align-items: center; justify-content: space-between; gap: 0.4rem; }
-    .col-head h2 { margin: 0; font-size: 0.88rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
-    .col-cards {
-      display: flex; flex-direction: column; gap: 0.55rem;
-      max-block-size: calc(100dvh - 240px);
-      overflow-y: auto;
-      overscroll-behavior: contain;
-      padding-inline-end: 2px;
-      min-inline-size: 0;
-    }
-    .task-card {
-      flex: 0 0 auto;
-      background: var(--surface-2); border: 1px solid var(--border);
-      border-radius: 10px; padding: 0.7rem 0.75rem; display: grid; gap: 0.4rem;
-      cursor: pointer; text-align: start; color: inherit; font-family: inherit;
-      min-inline-size: 0; inline-size: 100%; overflow-x: hidden;
-    }
-    .task-card:hover { border-color: var(--accent); }
-    .task-title {
-      margin: 0; font-size: 0.86rem; font-weight: 650;
-      overflow-wrap: anywhere; word-break: break-word; line-height: 1.35;
-    }
-    .task-meta {
-      display: flex; flex-wrap: wrap; gap: 0.35rem; align-items: center;
-      font-size: 0.72rem; color: var(--muted); font-family: var(--font-mono);
-      min-inline-size: 0;
-    }
-    .task-meta > * {
-      max-inline-size: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-    }
-    .task-meta .pill { display: inline-block; }
-    .task-preview {
-      margin: 0; font-size: 0.76rem; color: var(--muted);
-      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-      line-height: 1.3;
-    }
-    .task-foot {
-      display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem;
-      font-size: 0.7rem; color: var(--muted); font-family: var(--font-mono);
-      padding-block-start: 0.2rem; border-block-start: 1px dashed color-mix(in srgb, var(--border) 60%, transparent);
-    }
-    .task-foot-counts { margin-inline-start: auto; display: inline-flex; gap: 0.35rem; align-items: center; }
-    .lane-swatch {
-      display: inline-block; inline-size: 7px; block-size: 7px; border-radius: 50%;
-      margin-inline-end: 0.25rem; vertical-align: middle;
-    }
-
-    /* Markdown prose & Card Detail enhancements */
-    .md-prose {
-      background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px;
-      padding: 0.85rem 1rem; font-family: var(--font-sans); font-size: 0.88rem; line-height: 1.6;
-      color: var(--text); overflow-wrap: anywhere;
-    }
-    .md-prose > :first-child { margin-block-start: 0; }
-    .md-prose > :last-child { margin-block-end: 0; }
-    .md-prose h3, .md-prose h4, .md-prose h5 {
-      margin: 0.85rem 0 0.35rem; font-size: 0.92rem; font-weight: 700; color: var(--text);
-    }
-    .md-prose h3 { font-size: 0.98rem; border-block-end: 1px solid color-mix(in srgb, var(--border) 65%, transparent); padding-block-end: 0.2rem; }
-    .md-prose p { margin: 0.45rem 0; }
-    .md-prose ul, .md-prose ol { margin: 0.4rem 0; padding-inline-start: 1.35rem; display: grid; gap: 0.22rem; }
-    .md-prose code {
-      font-family: var(--font-mono); font-size: 0.8em;
-      background: color-mix(in srgb, var(--border) 40%, var(--surface));
-      padding: 0.1rem 0.35rem; border-radius: 5px;
-    }
-    .md-prose pre.md-code {
-      margin: 0.55rem 0; padding: 0.7rem 0.85rem; border-radius: 8px;
-      background: #050811; color: #e2e8f0; border: 1px solid var(--border);
-      font-family: var(--font-mono); font-size: 0.76rem; overflow-x: auto; white-space: pre;
-    }
-    .md-prose pre.md-code code { background: transparent; padding: 0; font-size: inherit; color: inherit; }
-    .md-prose a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
-
-    .callout-banner {
-      padding: 0.7rem 0.9rem; border-radius: 10px; font-size: 0.83rem;
-      display: grid; gap: 0.25rem; border: 1px solid var(--border);
-    }
-    .callout-banner[data-tone="review"] {
-      background: color-mix(in srgb, var(--accent) 12%, var(--surface-2));
-      border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
-    }
-    .callout-banner[data-tone="blocked"] {
-      background: color-mix(in srgb, var(--danger) 12%, var(--surface-2));
-      border-color: color-mix(in srgb, var(--danger) 55%, var(--border));
-    }
-    .timing-strip {
-      display: flex; flex-wrap: wrap; gap: 0.4rem 0.8rem;
-      padding: 0.5rem 0.75rem; border-radius: 8px;
-      background: var(--surface-2); border: 1px solid var(--border);
-      font-size: 0.74rem; color: var(--muted); font-family: var(--font-mono);
-    }
-    .timing-strip strong { color: var(--text); font-weight: 600; }
-    .handoff-card {
-      padding: 0.7rem 0.85rem; border: 1px solid var(--accent); border-radius: 10px;
-      background: var(--surface-2); font-size: 0.82rem; display: grid; gap: 0.35rem;
-    }
-    .handoff-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.4rem; align-items: center; }
-    .handoff-card p { margin: 0; line-height: 1.45; }
-    .comment-item {
-      padding: 0.55rem 0.7rem; border: 1px solid var(--border); border-radius: 8px;
-      background: var(--surface-2); display: grid; gap: 0.25rem;
-    }
-    .comment-item.comment-audit {
-      padding: 0.35rem 0.65rem; background: transparent;
-      border-style: dashed; opacity: 0.86; font-size: 0.76rem;
-    }
-    .comment-head {
-      display: flex; justify-content: space-between; align-items: center; gap: 0.5rem;
-      font-family: var(--font-mono); font-size: 0.71rem; color: var(--muted);
-    }
-    .telemetry-pills { display: flex; flex-wrap: wrap; gap: 0.25rem; margin-block-start: 0.3rem; }
-    .telemetry-pills .pill { font-size: 0.66rem; padding: 0.1rem 0.42rem; }
-    .btn-show-more { inline-size: 100%; text-align: center; }
-
-    /* Today: the few things only a person can move */
-    .today {
-      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
-      padding: 0.65rem 0.75rem; display: grid; gap: 0.45rem;
-    }
-    .today-head { display: flex; align-items: baseline; gap: 0.55rem; flex-wrap: wrap; }
-    .today-head h2 { margin: 0; font-size: 1rem; }
-    .today-head .desc { font-size: 0.76rem; }
-    .today-head .chip { margin-inline-start: auto; }
-    .today-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.35rem; }
-    .today-item > button {
-      inline-size: 100%; box-sizing: border-box; text-align: start; font: inherit; color: var(--text);
-      display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0.15rem 0.5rem; align-items: center;
-      padding: 0.42rem 0.55rem; border: 1px solid var(--border); border-radius: 10px;
-      background: var(--surface-2); cursor: pointer;
-    }
-    .today-item > button:hover, .today-item > button:focus-visible { border-color: var(--accent); outline: none; }
-    .today-item .pill { font-size: 0.66rem; padding: 0.08rem 0.45rem; white-space: nowrap; }
-    .today-title { font-size: 0.85rem; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .today-why {
-      grid-column: 1 / -1; font-size: 0.75rem; color: var(--muted);
-      display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
-    }
-    .today-item[data-tier="health"] > button { border-color: color-mix(in srgb, var(--danger) 55%, var(--border)); }
-    .today-item[data-tier="approval"] > button { border-color: color-mix(in srgb, var(--warn) 45%, var(--border)); }
-    .today-empty { margin: 0; font-size: 0.82rem; color: var(--ok); }
-    .today-error { margin: 0; font-size: 0.82rem; color: var(--danger); }
-
-    @media (max-width: 600px) {
-      #subtitle, #today-sub { display: none; }
-      .today { padding: 0.55rem 0.6rem; }
-    }
-
-    @media (max-width: 959px) {
-      .mobile-col-bar { display: flex; }
-      .kanban, .kanban[data-cols="6"] { grid-template-columns: minmax(0, 1fr); }
-      .kanban .col[data-mobile-hidden="true"] { display: none; }
-      .col-cards { max-block-size: none; overflow-y: visible; padding-inline-end: 0; }
-    }
-
-    /* Cards & Tables */
-    .card {
-      background: var(--surface); border: 1px solid var(--border);
-      border-radius: var(--radius); padding: 1rem; display: grid; gap: 0.75rem;
-      min-inline-size: 0;
-    }
-    .card-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.6rem; }
-    .card-head h2 { margin: 0; font-size: 0.96rem; }
-    .table-wrap { overflow-x: auto; container-type: inline-size; max-inline-size: 100%; }
-    table { inline-size: 100%; border-collapse: collapse; font-size: 0.8rem; }
-    th, td { padding: 0.5rem 0.6rem; border-block-end: 1px solid var(--border); text-align: start; vertical-align: middle; }
-    th { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.03em; color: var(--muted); }
-    .mono { font-family: var(--font-mono); }
-
-    @container (width < 720px) {
-      table.responsive-table,
-      table.responsive-table tbody,
-      table.responsive-table tr,
-      table.responsive-table th,
-      table.responsive-table td { display: block; }
-      table.responsive-table thead { display: none; }
-      table.responsive-table tbody tr {
-        border: 1px solid var(--border); border-radius: 10px;
-        background: var(--surface-2); padding: 0.65rem 0.75rem; margin-block-end: 0.65rem;
-      }
-      table.responsive-table tbody tr.empty-row {
-        border: 0; background: transparent; padding: 0.5rem; margin-block-end: 0;
-      }
-      table.responsive-table tbody th[scope="row"] {
-        padding: 0 0 0.45rem; border-block-end: 1px solid var(--border);
-        margin-block-end: 0.35rem; font-size: 0.88rem;
-        text-transform: none; letter-spacing: 0; color: var(--text);
-      }
-      table.responsive-table tbody td[data-label] {
-        display: flex; justify-content: space-between; align-items: flex-start; gap: 0.65rem;
-        padding: 0.3rem 0; border-block-end: 1px dashed color-mix(in srgb, var(--border) 55%, transparent);
-        text-align: end;
-      }
-      table.responsive-table tbody td[data-label]::before {
-        content: attr(data-label);
-        font-size: 0.7rem; font-weight: 600; text-transform: uppercase;
-        letter-spacing: 0.03em; color: var(--muted); text-align: start; flex-shrink: 0;
-      }
-      table.responsive-table tbody td.cell-actions {
-        display: flex; flex-wrap: wrap; gap: 0.4rem;
-        padding: 0.5rem 0 0; border-block-end: 0; text-align: start;
-      }
-      table.responsive-table tbody td.cell-actions::before { display: none; }
-    }
-
-    @media (pointer: coarse) {
-      :where(.btn, .chip, .lane-pick-chip, select, input:not([type="checkbox"], [type="radio"])) {
-        min-block-size: 40px;
-      }
-      label:has(input[type="checkbox"], input[type="radio"]) {
-        display: inline-flex; align-items: center; min-block-size: 36px;
-      }
-    }
-
-    .fleet-summary, .setup-status-grid {
-      display: flex; flex-wrap: wrap; gap: 0.45rem; align-items: center;
-    }
-
-    .lane-picker {
-      display: grid; gap: 0.45rem; padding: 0.55rem 0.65rem;
-      border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2);
-    }
-    .lane-chip-grid { display: flex; flex-wrap: wrap; gap: 0.35rem; }
-    .lane-pick-chip {
-      appearance: none; cursor: pointer; font-family: var(--font-mono); font-size: 0.74rem; font-weight: 600;
-      border: 1px solid var(--border); background: var(--surface); color: var(--muted);
-      border-radius: 999px; padding: 0.24rem 0.62rem; display: inline-flex; align-items: center; gap: 0.25rem;
-    }
-    .lane-pick-chip:hover { border-color: var(--accent); color: var(--text); }
-    .lane-pick-chip[aria-pressed="true"] {
-      color: var(--accent); border-color: var(--accent);
-      background: color-mix(in srgb, var(--accent) 16%, var(--surface));
-    }
-    .lane-pick-chip[aria-pressed="true"]::before { content: "✓ "; font-weight: 700; }
-    .lane-custom-row { display: flex; gap: 0.4rem; align-items: center; }
-    .lane-custom-row input { flex: 1 1 auto; min-inline-size: 0; font-size: 0.78rem; padding: 0.3rem 0.55rem; }
-
-    .dns-grid {
-      display: grid; gap: 0.65rem;
-      grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
-    }
-    .dns-link {
-      display: grid; gap: 0.2rem; padding: 0.75rem 0.85rem; text-decoration: none;
-      background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; color: var(--text);
-    }
-    .dns-link:hover { border-color: var(--accent); }
-    .dns-link strong { font-size: 0.86rem; color: var(--accent); }
-    .dns-link span { font-size: 0.75rem; color: var(--muted); }
-
-    pre.codebox {
-      margin: 0; padding: 0.8rem 0.9rem; border-radius: 8px;
-      background: #050811; color: #e2e8f0; border: 1px solid var(--border);
-      font-family: var(--font-mono); font-size: 0.76rem; overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere;
-    }
-
-    dialog.modal {
-      inline-size: min(760px, 95dvw); max-block-size: 88dvh;
-      border: 1px solid var(--border); border-radius: var(--radius);
-      background: var(--surface); color: var(--text); padding: 0;
-    }
-    dialog.modal:modal { overscroll-behavior: contain; }
-    dialog.modal::backdrop { background: rgba(2, 6, 23, 0.72); backdrop-filter: blur(3px); overflow: hidden; overscroll-behavior: contain; }
-    .modal-inner { display: grid; grid-template-rows: auto 1fr auto; max-block-size: 88dvh; }
-    .modal-head, .modal-foot {
-      display: flex; align-items: center; justify-content: space-between; gap: 0.6rem;
-      padding: 0.8rem 1rem; border-block-end: 1px solid var(--border);
-    }
-    .modal-foot { border-block-end: 0; border-block-start: 1px solid var(--border); }
-    .modal-head h3 { margin: 0; font-size: 0.96rem; }
-    .modal-body { padding: 1rem; overflow-y: auto; display: grid; gap: 0.85rem; overscroll-behavior: contain; }
-
-    .grid-2 { display: grid; gap: 0.75rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); }
-    .auth-banner {
-      background: color-mix(in srgb, var(--warn) 14%, var(--surface));
-      border: 1px solid color-mix(in srgb, var(--warn) 50%, var(--border));
-      border-radius: var(--radius); padding: 0.85rem 1rem;
-      display: flex; flex-wrap: wrap; align-items: center; gap: 0.65rem;
-    }
-    .desc { margin: 0; font-size: 0.8rem; color: var(--muted); }
-    .chip-group { display: inline-flex; flex-wrap: wrap; gap: 0.3rem; }
-    .chip {
-      appearance: none; cursor: pointer; font-family: inherit; font-size: 0.74rem; font-weight: 600;
-      border: 1px solid var(--border); background: var(--surface-2); color: var(--muted);
-      border-radius: 999px; padding: 0.22rem 0.65rem;
-    }
-    .chip[aria-pressed="true"] {
-      color: var(--accent); border-color: var(--accent);
-      background: color-mix(in srgb, var(--accent) 14%, var(--surface-2));
-    }
-    details.tip-box {
-      border: 1px solid var(--border); border-radius: 10px;
-      background: var(--surface-2); padding: 0.55rem 0.8rem; font-size: 0.8rem;
-    }
-    details.tip-box summary { cursor: pointer; font-weight: 650; color: var(--text); user-select: none; }
-    details.tip-box p, details.tip-box ul { margin: 0.45rem 0 0; color: var(--muted); }
-    .docs-tabs { display: flex; flex-wrap: wrap; gap: 0.35rem; border-block-end: 1px solid var(--border); padding-block-end: 0.65rem; }
-    .code-wrap { position: relative; }
-    .code-wrap pre.codebox { padding-inline-end: 4.6rem; }
-    .copy-btn {
-      position: absolute; inset-block-start: 0.4rem; inset-inline-end: 0.45rem;
-      padding: 0.18rem 0.48rem; font-size: 0.7rem; opacity: 0.88;
-    }
-    .welcome-box {
-      background: color-mix(in srgb, var(--accent) 10%, var(--surface));
-      border: 1px dashed color-mix(in srgb, var(--accent) 55%, var(--border));
-      border-radius: var(--radius); padding: 1.15rem 1.25rem;
-      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.85rem;
-    }
-    .toast {
-      position: fixed; inset-block-end: 1rem; inset-inline-end: 1rem; z-index: 999;
-      background: var(--surface); color: var(--text); border: 1px solid var(--accent);
-      border-radius: 10px; padding: 0.55rem 0.9rem; font-size: 0.8rem; font-weight: 600;
-      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
-    }
-    footer.brand-foot { text-align: center; font-size: 0.75rem; color: var(--muted); }
-    footer.brand-foot a { color: var(--accent); text-decoration: none; }
-    footer.brand-foot a:hover { text-decoration: underline; }
-    [hidden] { display: none !important; }
-  </style>
+  <link rel="stylesheet" href="/app.css">
 </head>
 <body>
   <div class="shell">
@@ -650,6 +204,33 @@
         </div>
       </div>
 
+      <div class="card" id="schedules-card">
+        <div class="card-head">
+          <div>
+            <h2>Recurring Routines</h2>
+            <p class="desc">Proactively spawn tasks on a UTC cadence with anti-pileup (<code>skip_if_open</code>) so recurring ops and dev checks never silently drop.</p>
+          </div>
+          <div class="toolbar">
+            <button type="button" class="btn btn-primary" id="btn-add-schedule" hidden>+ Add Routine</button>
+          </div>
+        </div>
+        <div tabindex="0" role="region" aria-label="Recurring routines" class="table-wrap">
+          <table class="responsive-table">
+            <thead>
+              <tr>
+                <th>Routine</th>
+                <th>Cadence (UTC)</th>
+                <th>Lane &amp; Tier</th>
+                <th>Next Run</th>
+                <th>Status</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="schedules-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
       <div class="card" id="tokens-card">
         <div class="card-head">
           <h2>Issued Scoped Tokens</h2>
@@ -837,10 +418,65 @@
           <label for="nt-acceptance">Acceptance Criteria (optional)</label>
           <input id="nt-acceptance" name="acceptance" placeholder="e.g. All unit tests pass and PR opened">
         </div>
+        <div class="field">
+          <label for="nt-depends-on">Depends on task IDs (optional, comma-separated)</label>
+          <input id="nt-depends-on" name="depends_on" placeholder="e.g. t_abc1234567, t_def8901234">
+        </div>
       </div>
       <div class="modal-foot">
         <span id="nt-status" class="mono" style="font-size:0.76rem;color:var(--muted)"></span>
         <button type="submit" class="btn btn-primary">Create Task</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- ADD / EDIT RECURRING ROUTINE MODAL -->
+  <dialog id="schedule-dialog" class="modal" aria-labelledby="sch-title">
+    <form class="modal-inner" id="schedule-form">
+      <div class="modal-head">
+        <h3 id="sch-title">Add Recurring Routine</h3>
+        <button type="button" class="btn btn-sm" data-close="schedule-dialog">Close</button>
+      </div>
+      <div class="modal-body">
+        <div class="grid-2">
+          <div class="field">
+            <label for="sch-name">Name</label>
+            <input id="sch-name" required placeholder="e.g. Weekly dependency audit">
+          </div>
+          <div class="field">
+            <label for="sch-cadence">Cadence (UTC)</label>
+            <input id="sch-cadence" required placeholder="weekly:mon@12:00">
+          </div>
+          <div class="field">
+            <label for="sch-role">Lane</label>
+            <input id="sch-role" list="lanes-datalist" value="general" required>
+          </div>
+          <div class="field">
+            <label for="sch-tier">Tier</label>
+            <select id="sch-tier">
+              <option value="notify">notify</option>
+              <option value="silent">silent</option>
+              <option value="pair">pair</option>
+              <option value="gate">gate</option>
+            </select>
+          </div>
+        </div>
+        <p class="desc" style="margin:0">Examples: <code>every:6h</code>, <code>every:30m</code>, <code>daily@09:00</code>, <code>weekdays@13:00</code>, <code>weekly:mon@12:00</code>, <code>monthly:1@08:00</code>.</p>
+        <div class="field">
+          <label for="sch-title-tmpl">Card Title Template (supports <code>{date}</code>)</label>
+          <input id="sch-title-tmpl" required placeholder="e.g. Weekly dependency audit ({date})">
+        </div>
+        <div class="field">
+          <label for="sch-body-tmpl">Card Instructions (optional Markdown)</label>
+          <textarea id="sch-body-tmpl" rows="3" placeholder="## Summary&#10;What to check each run."></textarea>
+        </div>
+        <label style="display:flex;align-items:center;gap:0.45rem;font-size:0.82rem;cursor:pointer">
+          <input type="checkbox" id="sch-skip-open" checked> Skip spawning if previous card is still open (anti-pileup)
+        </label>
+      </div>
+      <div class="modal-foot">
+        <span id="sch-status" class="mono" style="font-size:0.76rem;color:var(--muted)"></span>
+        <button type="submit" class="btn btn-primary">Create Routine</button>
       </div>
     </form>
   </dialog>
@@ -1483,6 +1119,7 @@
     let currentTokens = [];
     let currentLanes = [];
     let currentHarnesses = [];
+    let currentSchedules = [];
     let lastMintedWorkerCtx = null;
     let workerTypeFilter = 'all';
     let awTypeFilter = 'all';
@@ -2069,6 +1706,9 @@ Authorization: Bearer abt_<your-scoped-token>`;
               <span>p${esc(t.priority)}</span>
               ${assignmentChip(t)}
               ${pairChip(t)}
+              ${(t.status === 'ready' && Array.isArray(t.unmet_dependencies) && t.unmet_dependencies.length)
+                ? `<span class="pill" data-tone="warn" title="Waiting on upstream task(s): ${esc(t.unmet_dependencies.map((u) => u.id).join(', '))}">waiting on ${t.unmet_dependencies.length} dep${t.unmet_dependencies.length === 1 ? '' : 's'}</span>`
+                : ''}
               ${t.harness ? `<span>@${esc(t.harness)}</span>` : ''}
             </div>
             ${previewHtml}
@@ -2683,17 +2323,37 @@ Authorization: Bearer abt_<your-scoped-token>`;
           </details>`
         : '';
 
+      const unmetDeps = Array.isArray(t.unmet_dependencies) ? t.unmet_dependencies : [];
+      const allDeps = Array.isArray(t.depends_on) ? t.depends_on : [];
+      const blocksList = Array.isArray(t.blocks) ? t.blocks : [];
+      const depsHtml = (allDeps.length || blocksList.length)
+        ? `<div style="display:flex;flex-wrap:wrap;align-items:center;gap:0.4rem;font-size:0.8rem">
+            ${allDeps.length ? `<strong>Depends on:</strong> ${allDeps.map((depId) => {
+              const isUnmet = unmetDeps.some((u) => u.id === depId);
+              return `<span class="pill" data-tone="${isUnmet ? 'warn' : 'ok'}">${esc(depId)}${isUnmet ? ' (open)' : ' (done)'}</span>`;
+            }).join(' ')}` : ''}
+            ${blocksList.length ? `<strong>Blocks:</strong> ${blocksList.map((bid) => `<span class="pill">${esc(bid)}</span>`).join(' ')}` : ''}
+          </div>`
+        : '';
+
+      const moveLaneOpts = currentLanes.map((ln) => `<option value="${esc(ln.name)}"${ln.name === t.role ? ' selected' : ''}>${esc(ln.name)}</option>`).join('');
+      const moveLaneHtml = (!isAdvisor && t.status !== 'done' && t.status !== 'archived' && currentLanes.length)
+        ? `<select id="td-lane-sel" aria-label="Move to lane">${moveLaneOpts}</select><button type="button" class="btn btn-sm" id="td-move-lane">Move Lane</button>`
+        : '';
+
       document.getElementById('td-body').innerHTML = `
         ${calloutHtml}
         <div class="task-meta">
           <span class="pill">${esc(t.status)}</span>
           <span class="pill">${esc(t.role)}</span>
+          ${moveLaneHtml}
           <span class="pill" data-tone="${tierToneOf(t.tier)}">${esc(t.tier)}</span>
           <span>priority ${esc(t.priority)}</span>
           ${t.repo ? `<span>repo: ${esc(t.repo)}</span>` : ''}
           ${t.worker_id ? `<span>worker: ${esc(t.worker_id)}</span>` : ''}
           ${t.approved_by ? `<span class="pill" data-tone="ok">approved by ${esc(t.approved_by)}</span>` : ''}
         </div>
+        ${depsHtml}
         <div class="timing-strip">${timingParts.join('')}</div>
         ${t.tier === 'pair' ? `<div style="display:flex;flex-wrap:wrap;align-items:center;gap:0.45rem;font-size:0.82rem">
           <strong>Pair:</strong>
@@ -2755,6 +2415,18 @@ Authorization: Bearer abt_<your-scoped-token>`;
           showToast(err.message);
         }
       };
+      document.getElementById('td-move-lane')?.addEventListener('click', async () => {
+        const newRole = document.getElementById('td-lane-sel')?.value || '';
+        if (!newRole || newRole === t.role) return;
+        try {
+          await api('PATCH', `/api/tasks/${encodeURIComponent(taskId)}`, { role: newRole });
+          showToast(`Moved ${taskId} to ${newRole}`);
+          await openTaskDetail(taskId);
+          await refreshAll();
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
       document.getElementById('td-approve')?.addEventListener('click', async () => {
         if (isHuman) {
           try {
@@ -2872,11 +2544,12 @@ Authorization: Bearer abt_<your-scoped-token>`;
         }
 
         const tasksUrl = showArchived ? '/api/tasks?include_archived=1&limit=500' : '/api/tasks';
-        const [tRes, wRes, lRes, hRes, todayRes] = await Promise.all([
+        const [tRes, wRes, lRes, hRes, sRes, todayRes] = await Promise.all([
           api('GET', tasksUrl),
           api('GET', '/api/workers'),
           api('GET', '/api/lanes').catch(() => ({ lanes: [] })),
           api('GET', '/api/harnesses').catch(() => ({ harnesses: [] })),
+          api('GET', '/api/schedules').catch(() => ({ schedules: [] })),
           api('GET', '/api/today?visible=5').then((d) => ({ ok: d }), (err) => ({ err: err.message || String(err) })),
         ]);
         todayData = todayRes.ok || null;
@@ -2885,8 +2558,11 @@ Authorization: Bearer abt_<your-scoped-token>`;
         currentTasks = tRes.tasks || [];
         renderLanes(lRes.lanes || []);
         renderHarnesses(hRes.harnesses || []);
+        renderSchedules(sRes.schedules || []);
         renderBoard();
         renderWorkers(wRes.workers || []);
+        const schBtn = document.getElementById('btn-add-schedule');
+        if (schBtn) schBtn.hidden = !isAdmin;
         const jcBtn = document.getElementById('btn-worker-join-code');
         if (jcBtn) jcBtn.hidden = !isAdmin;
         if (isAdmin) {
@@ -3241,6 +2917,7 @@ Authorization: Bearer abt_<your-scoped-token>`;
     document.getElementById('new-task-form').addEventListener('submit', async (e) => {
       e.preventDefault();
       const fd = new FormData(e.target);
+      const depsRaw = String(fd.get('depends_on') || '').split(',').map((s) => s.trim()).filter(Boolean);
       try {
         const res = await api('POST', '/api/tasks', {
           title: fd.get('title'),
@@ -3253,6 +2930,7 @@ Authorization: Bearer abt_<your-scoped-token>`;
           assigned_harness: fd.get('assigned_harness') || '',
           assigned_worker: fd.get('assigned_worker') || '',
           reviewer_type: fd.get('tier') === 'pair' ? (fd.get('reviewer_type') || '') : '',
+          depends_on: depsRaw,
         });
         e.target.reset();
         syncReviewerField();
@@ -3887,6 +3565,88 @@ Authorization: Bearer abt_<your-scoped-token>`;
         await refreshAll();
       } catch (err) {
         document.getElementById('hn-status').textContent = err.message;
+      }
+    });
+
+    function renderSchedules(schedules) {
+      currentSchedules = Array.isArray(schedules) ? schedules : [];
+      const tbody = document.getElementById('schedules-tbody');
+      if (!tbody) return;
+      if (!currentSchedules.length) {
+        tbody.innerHTML = `<tr class="empty-row"><td colspan="6" style="color:var(--muted);text-align:center;padding:0.75rem">No recurring routines yet. Click "+ Add Routine" to automate daily/weekly work.</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = currentSchedules.map((s) => {
+        const actions = isAdmin
+          ? `<div style="display:flex;gap:0.35rem;flex-wrap:wrap">
+               <button type="button" class="btn btn-sm btn-primary" data-run-schedule="${esc(s.id)}">Run Now</button>
+               <button type="button" class="btn btn-sm" data-toggle-schedule="${esc(s.id)}" data-enabled="${s.enabled ? '1' : '0'}">${s.enabled ? 'Pause' : 'Resume'}</button>
+               <button type="button" class="btn btn-sm btn-danger" data-delete-schedule="${esc(s.id)}">Delete</button>
+             </div>`
+          : '—';
+        return `<tr>
+          <th scope="row"><strong>${esc(s.name)}</strong><br><span style="font-size:0.72rem;color:var(--muted)">${esc(s.title_template)}</span></th>
+          <td data-label="Cadence" class="mono">${esc(s.cadence)}</td>
+          <td data-label="Lane &amp; Tier"><span class="pill">${esc(s.role)}</span> <span class="pill" data-tone="${tierToneOf(s.tier)}">${esc(s.tier)}</span></td>
+          <td data-label="Next Run" class="mono">${esc(fmtAbsTime(s.next_run_at))}</td>
+          <td data-label="Status"><span class="pill" data-tone="${s.enabled ? 'ok' : 'warn'}">${s.enabled ? 'active' : 'paused'}</span></td>
+          <td class="cell-actions">${actions}</td>
+        </tr>`;
+      }).join('');
+    }
+
+    document.getElementById('btn-add-schedule')?.addEventListener('click', () => {
+      document.getElementById('sch-status').textContent = '';
+      document.getElementById('schedule-form').reset();
+      document.getElementById('sch-skip-open').checked = true;
+      document.getElementById('schedule-dialog').showModal();
+    });
+
+    document.getElementById('schedule-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try {
+        await api('POST', '/api/schedules', {
+          name: document.getElementById('sch-name').value.trim(),
+          cadence: document.getElementById('sch-cadence').value.trim(),
+          role: document.getElementById('sch-role').value.trim() || 'general',
+          tier: document.getElementById('sch-tier').value,
+          title_template: document.getElementById('sch-title-tmpl').value.trim(),
+          body_template: document.getElementById('sch-body-tmpl').value,
+          skip_if_open: document.getElementById('sch-skip-open').checked,
+        });
+        document.getElementById('schedule-dialog').close();
+        showToast('Created recurring routine');
+        await refreshAll();
+      } catch (err) {
+        document.getElementById('sch-status').textContent = err.message;
+      }
+    });
+
+    document.getElementById('schedules-tbody')?.addEventListener('click', async (e) => {
+      try {
+        const runBtn = e.target.closest('[data-run-schedule]');
+        if (runBtn) {
+          const res = await api('POST', `/api/schedules/${encodeURIComponent(runBtn.dataset.runSchedule)}/run`, {});
+          showToast(`Spawned ${res.task?.id || 'card'}`);
+          await refreshAll();
+          return;
+        }
+        const togBtn = e.target.closest('[data-toggle-schedule]');
+        if (togBtn) {
+          const enabled = togBtn.dataset.enabled !== '1';
+          await api('PATCH', `/api/schedules/${encodeURIComponent(togBtn.dataset.toggleSchedule)}`, { enabled });
+          showToast(enabled ? 'Routine resumed' : 'Routine paused');
+          await refreshAll();
+          return;
+        }
+        const delBtn = e.target.closest('[data-delete-schedule]');
+        if (delBtn) {
+          await api('DELETE', `/api/schedules/${encodeURIComponent(delBtn.dataset.deleteSchedule)}`);
+          showToast('Routine deleted');
+          await refreshAll();
+        }
+      } catch (err) {
+        showToast(err.message);
       }
     });
 

@@ -193,7 +193,7 @@ class TestStandupSweepAndWebhooks(unittest.TestCase):
                 received.append((dict(self.headers), raw))
                 self.send_response(200)
                 self.end_headers()
-                if len(received) >= 3:
+                if len(received) >= 4:
                     all_done.set()
 
         hook_srv = ThreadingHTTPServer(("127.0.0.1", 0), HookHandler)
@@ -220,7 +220,7 @@ class TestStandupSweepAndWebhooks(unittest.TestCase):
                     conclusion="Approve merge",
                 )
                 self.srv.store.approve_task(t_app["id"], approver="lead-admin", note="LGTM")
-                self.assertTrue(all_done.wait(timeout=3.0), f"Expected 3 webhooks, got {len(received)}")
+                self.assertTrue(all_done.wait(timeout=3.0), f"Expected 4 webhooks, got {len(received)}")
         finally:
             hook_srv.shutdown()
             hook_srv.server_close()
@@ -235,6 +235,7 @@ class TestStandupSweepAndWebhooks(unittest.TestCase):
         self.assertIn("task.blocked", events_by_name)
         self.assertEqual(events_by_name["task.blocked"]["kind"], "needs_input")
         self.assertEqual(events_by_name["task.blocked"]["reason"], "Missing env var")
+        self.assertIn("task.gate_pending", events_by_name)
         self.assertIn("task.review", events_by_name)
         self.assertIn("task.approved", events_by_name)
         self.assertEqual(events_by_name["task.approved"]["approver"], "lead-admin")

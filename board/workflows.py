@@ -1,0 +1,388 @@
+"""board/workflows.py — Task DAG dependencies, card editing, and dead-end memory (stdlib only)."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from typing import Any, Dict, List, Optional
+
+
+def _normalize_dep_ids(raw: Any) -> List[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        items = [x.strip() for x in raw.split(",") if x.strip()]
+    elif isinstance(raw, list):
+        items = [str(x).strip() for x in raw if str(x).strip()]
+    else:
+        from board.store import BoardError
+
+        raise BoardError("depends_on must be a list of task IDs or comma-separated string.", 400)
+    out: List[str] = []
+    seen = set()
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def _creates_cycle(conn: sqlite3.Connection, task_id: str, candidate_upstreams: List[str]) -> bool:
+    """Return True if setting task_id -> candidate_upstreams introduces a cycle."""
+    # Walk upstream from candidate_upstreams; reaching task_id means a cycle.
+    stack = list(candidate_upstreams)
+    visited = set()
+    while stack:
+        cur = stack.pop()
+        if cur == task_id:
+            return True
+        if cur in visited:
+            continue
+        visited.add(cur)
+        rows = conn.execute(
+            "SELECT depends_on_id FROM task_dependencies WHERE task_id=?",
+            (cur,),
+        ).fetchall()
+        for r in rows:
+            stack.append(str(r[0]))
+    return False
+
+
+def set_dependencies_conn(conn: sqlite3.Connection, task_id: str, depends_on: Any) -> List[str]:
+    """Validate and replace dependencies for task_id inside an active transaction."""
+    from board.store import BoardError
+
+    dep_ids = _normalize_dep_ids(depends_on)
+    if task_id in dep_ids:
+        raise BoardError("A task cannot depend on itself.", 400)
+
+    for dep_id in dep_ids:
+        exists = conn.execute("SELECT 1 FROM tasks WHERE id=?", (dep_id,)).fetchone()
+        if not exists:
+            raise BoardError(f"Dependency task '{dep_id}' not found.", 404)
+
+    if dep_ids and _creates_cycle(conn, task_id, dep_ids):
+        raise BoardError("Dependency rejected: creates a circular dependency cycle.", 400)
+
+    now = int(time.time())
+    conn.execute("DELETE FROM task_dependencies WHERE task_id=?", (task_id,))
+    for dep_id in dep_ids:
+        conn.execute(
+            "INSERT INTO task_dependencies(task_id, depends_on_id, created_at) VALUES (?, ?, ?)",
+            (task_id, dep_id, now),
+        )
+    return dep_ids
+
+
+def enrich_dependencies_conn(conn: sqlite3.Connection, tasks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Attach depends_on, unmet_dependencies, blocks, and upstream_handoffs to task dicts."""
+    if not tasks:
+        return tasks
+
+    task_ids = [str(t["id"]) for t in tasks if t.get("id")]
+    if not task_ids:
+        return tasks
+
+    placeholders = ",".join("?" for _ in task_ids)
+    # Upstream edges: task_id waits on depends_on_id
+    up_rows = conn.execute(
+        f"""
+        SELECT d.task_id, d.depends_on_id, u.title, u.status
+        FROM task_dependencies d
+        LEFT JOIN tasks u ON u.id = d.depends_on_id
+        WHERE d.task_id IN ({placeholders})
+        ORDER BY d.created_at ASC
+        """,
+        task_ids,
+    ).fetchall()
+
+    # Downstream edges: downstream task_id waits on this task
+    down_rows = conn.execute(
+        f"""
+        SELECT depends_on_id, task_id
+        FROM task_dependencies
+        WHERE depends_on_id IN ({placeholders})
+        ORDER BY created_at ASC
+        """,
+        task_ids,
+    ).fetchall()
+
+    deps_by_task: Dict[str, List[str]] = {}
+    unmet_by_task: Dict[str, List[Dict[str, str]]] = {}
+    completed_upstreams = set()
+    for r in up_rows:
+        tid = str(r["task_id"])
+        uid = str(r["depends_on_id"])
+        ust = str(r["status"] or "missing")
+        utitle = str(r["title"] or "")
+        deps_by_task.setdefault(tid, []).append(uid)
+        if ust not in ("done", "archived"):
+            unmet_by_task.setdefault(tid, []).append({"id": uid, "title": utitle, "status": ust})
+        else:
+            completed_upstreams.add(uid)
+
+    blocks_by_task: Dict[str, List[str]] = {}
+    for r in down_rows:
+        blocks_by_task.setdefault(str(r["depends_on_id"]), []).append(str(r["task_id"]))
+
+    handoff_by_upstream: Dict[str, Dict[str, Any]] = {}
+    if completed_upstreams:
+        up_list = list(completed_upstreams)
+        u_ph = ",".join("?" for _ in up_list)
+        h_rows = conn.execute(
+            f"""
+            SELECT h.task_id, h.author, h.harness, h.observation, h.conclusion, h.artifacts, h.created_at, t.title
+            FROM handoffs h
+            JOIN tasks t ON t.id = h.task_id
+            WHERE h.task_id IN ({u_ph})
+            ORDER BY h.id DESC
+            """,
+            up_list,
+        ).fetchall()
+        for hr in h_rows:
+            uid = str(hr["task_id"])
+            if uid not in handoff_by_upstream:
+                handoff_by_upstream[uid] = {
+                    "task_id": uid,
+                    "title": str(hr["title"] or ""),
+                    "author": str(hr["author"] or ""),
+                    "harness": str(hr["harness"] or ""),
+                    "observation": str(hr["observation"] or ""),
+                    "conclusion": str(hr["conclusion"] or ""),
+                    "artifacts": str(hr["artifacts"] or ""),
+                    "created_at": int(hr["created_at"] or 0),
+                }
+
+    for t in tasks:
+        tid = str(t.get("id") or "")
+        deps = deps_by_task.get(tid, [])
+        t["depends_on"] = deps
+        t["unmet_dependencies"] = unmet_by_task.get(tid, [])
+        t["blocks"] = blocks_by_task.get(tid, [])
+        t["upstream_handoffs"] = [handoff_by_upstream[u] for u in deps if u in handoff_by_upstream]
+
+    return tasks
+
+
+def find_newly_unblocked_conn(conn: sqlite3.Connection, completed_task_id: str) -> List[Dict[str, str]]:
+    """Return downstream ready tasks whose remaining unmet dependencies dropped to zero."""
+    rows = conn.execute(
+        """
+        SELECT t.id, t.title, t.role
+        FROM task_dependencies d
+        JOIN tasks t ON t.id = d.task_id
+        WHERE d.depends_on_id = ?
+          AND t.status = 'ready'
+          AND NOT EXISTS (
+              SELECT 1
+              FROM task_dependencies d2
+              JOIN tasks up ON up.id = d2.depends_on_id
+              WHERE d2.task_id = t.id
+                AND up.status NOT IN ('done', 'archived')
+          )
+        """,
+        (completed_task_id,),
+    ).fetchall()
+    return [{"id": str(r["id"]), "title": str(r["title"]), "role": str(r["role"])} for r in rows]
+
+
+def update_task_conn(
+    store: Any,
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    role: Optional[str] = None,
+    title: Optional[str] = None,
+    body: Optional[str] = None,
+    priority: Optional[int] = None,
+    tier: Optional[str] = None,
+    acceptance: Optional[str] = None,
+    repo: Optional[str] = None,
+    assigned_harness: Optional[str] = None,
+    assigned_worker: Optional[str] = None,
+    depends_on: Any = None,
+    has_depends_on: bool = False,
+    author: str = "human",
+    is_human: bool = False,
+) -> Dict[str, Any]:
+    """Update editable fields, lane routing, and dependencies with gate-approval safety."""
+    from board.store import BoardError, VALID_TIERS
+
+    row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+    if not row:
+        raise BoardError(f"Task '{task_id}' not found.", 404)
+
+    now = int(time.time())
+    warnings: List[str] = []
+    changes: List[str] = []
+
+    new_role = str(row["role"])
+    if role is not None:
+        raw_role = role.strip()
+        if not raw_role:
+            raise BoardError("role cannot be empty.", 400)
+        resolved = store._resolve_lane_conn(conn, raw_role)
+        if resolved != new_role:
+            changes.append(f"lane {new_role} -> {resolved}")
+            new_role = resolved
+            warnings.extend(store._check_lane_defined_conn(conn, new_role))
+
+    new_title = str(row["title"])
+    if title is not None:
+        t_clean = title.strip()
+        if not t_clean:
+            raise BoardError("title cannot be empty.", 400)
+        if t_clean != new_title:
+            new_title = t_clean
+            changes.append("title updated")
+
+    new_body = str(row["body"] or "")
+    if body is not None and body != new_body:
+        new_body = body
+        changes.append("body updated")
+
+    new_priority = int(row["priority"])
+    if priority is not None:
+        p_clean = max(0, min(5, int(priority)))
+        if p_clean != new_priority:
+            changes.append(f"priority {new_priority} -> {p_clean}")
+            new_priority = p_clean
+
+    old_tier = str(row["tier"])
+    new_tier = old_tier
+    if tier is not None:
+        t_low = tier.strip().lower()
+        if t_low not in VALID_TIERS:
+            raise BoardError(f"Invalid tier '{tier}'. Must be one of: {', '.join(sorted(VALID_TIERS))}.", 400)
+        if t_low != new_tier:
+            changes.append(f"tier {new_tier} -> {t_low}")
+            new_tier = t_low
+
+    new_acceptance = str(row["acceptance"] or "")
+    if acceptance is not None and acceptance != new_acceptance:
+        new_acceptance = acceptance
+        changes.append("acceptance updated")
+
+    new_repo = str(row["repo"] or "")
+    if repo is not None and repo.strip() != new_repo:
+        new_repo = repo.strip()
+        changes.append(f"repo -> {new_repo or '(none)'}")
+
+    cur_h = str(row["assigned_harness"] or "")
+    cur_w = str(row["assigned_worker"] or "")
+    new_h, new_w = cur_h, cur_w
+    if assigned_harness is not None or assigned_worker is not None or role is not None:
+        eff_h = cur_h if assigned_harness is None else assigned_harness
+        eff_w = cur_w if assigned_worker is None else assigned_worker
+        canon_h, canon_w, assign_warnings = store._resolve_assignment_conn(conn, new_role, eff_h, eff_w)
+        warnings.extend(assign_warnings)
+        new_h = canon_h or ""
+        new_w = canon_w or ""
+        if new_h != cur_h or new_w != cur_w:
+            changes.append(f"assignment -> {store.describe_assignment(new_h, new_w)}")
+
+    # Security guard: moving into gate tier or mutating gated instructions as a non-human
+    # clears prior human approval so nothing slips past a gate unreviewed.
+    new_approved_by = row["approved_by"]
+    new_approved_at = row["approved_at"]
+    content_changed = (
+        (title is not None and new_title != str(row["title"]))
+        or (body is not None and new_body != str(row["body"] or ""))
+        or (acceptance is not None and new_acceptance != str(row["acceptance"] or ""))
+    )
+    if (new_tier == "gate" and old_tier != "gate") or (new_tier == "gate" and content_changed and not is_human):
+        if new_approved_by is not None:
+            new_approved_by = None
+            new_approved_at = None
+            changes.append("gate approval reset")
+
+    if has_depends_on:
+        dep_ids = set_dependencies_conn(conn, task_id, depends_on)
+        changes.append(f"depends_on -> {', '.join(dep_ids) if dep_ids else '(none)'}")
+
+    conn.execute(
+        "UPDATE tasks SET role=?, title=?, body=?, priority=?, tier=?, acceptance=?, repo=?, "
+        "assigned_harness=?, assigned_worker=?, approved_by=?, approved_at=?, updated_at=? WHERE id=?",
+        (
+            new_role,
+            new_title,
+            new_body,
+            new_priority,
+            new_tier,
+            new_acceptance,
+            new_repo,
+            new_h or None,
+            new_w or None,
+            new_approved_by,
+            new_approved_at,
+            now,
+            task_id,
+        ),
+    )
+
+    if changes:
+        summary = "; ".join(changes)
+        conn.execute(
+            "INSERT INTO comments(task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
+            (task_id, author or "human", f"[Updated] {summary}", now),
+        )
+        store._log_event(conn, task_id, "updated", {"author": author, "changes": changes})
+
+    updated_row = dict(conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone())
+    enriched = store._enrich_tasks(conn, [updated_row], now=now)[0]
+    return {"ok": True, "task": enriched, "warnings": warnings}
+
+
+def record_dead_end_conn(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    author: str,
+    harness: str,
+    approach: str,
+    why_failed: str,
+    evidence: str = "",
+) -> Dict[str, Any]:
+    """Record a failed approach so future agents avoid repeating it."""
+    from board.store import BoardError
+
+    exists = conn.execute("SELECT 1 FROM tasks WHERE id=?", (task_id,)).fetchone()
+    if not exists:
+        raise BoardError(f"Task '{task_id}' not found.", 404)
+
+    app_clean = (approach or "").strip()
+    why_clean = (why_failed or "").strip()
+    ev_clean = (evidence or "").strip()
+    if not app_clean:
+        raise BoardError("'approach' is required.", 400)
+    if not why_clean:
+        raise BoardError("'why_failed' is required.", 400)
+
+    now = int(time.time())
+    cur = conn.execute(
+        "INSERT INTO dead_ends(task_id, harness, author, approach, why_failed, evidence, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (task_id, harness or "", author or "agent", app_clean, why_clean, ev_clean, now),
+    )
+    dead_end_id = int(cur.lastrowid)
+    comment_body = f"[Dead end] {app_clean} — failed because: {why_clean}" + (f" (evidence: {ev_clean})" if ev_clean else "")
+    conn.execute(
+        "INSERT INTO comments(task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
+        (task_id, author or "agent", comment_body, now),
+    )
+    conn.execute(
+        "INSERT INTO events(task_id, run_id, kind, payload, created_at) VALUES (?, NULL, 'dead_end', ?, ?)",
+        (task_id, json.dumps({"author": author, "harness": harness, "approach": app_clean, "why_failed": why_clean}), now),
+    )
+    conn.execute("UPDATE tasks SET updated_at=? WHERE id=?", (now, task_id))
+    return {
+        "id": dead_end_id,
+        "task_id": task_id,
+        "harness": harness or "",
+        "author": author or "agent",
+        "approach": app_clean,
+        "why_failed": why_clean,
+        "evidence": ev_clean,
+        "created_at": now,
+    }

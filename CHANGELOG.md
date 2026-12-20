@@ -2,6 +2,17 @@
 
 All notable changes to `agent-board` are documented in this file.
 
+## v0.9.0 — 2026-12-19
+
+Proactive multi-agent chaining, native recurring routines, first-class card editing, dead-end memory, and zero-build CSS modularization.
+
+### Added
+- **Task DAG Dependencies (`task_dependencies`, `board/workflows.py`):** Tasks accept `depends_on` (REST, MCP `board_create`/`board_update`, New Task modal). Circular dependencies and self-dependencies are rejected (HTTP 400). `claim_next()` skips cards with unmet dependencies (including direct `assigned_worker` pins), enriches downstream cards with `upstream_handoffs`, and emits `task.unblocked` when the final blocker finishes.
+- **Native Recurring Routines (`schedules`, `board/schedules.py`):** Pure-stdlib UTC cadence scheduler (`every:<N>m|h`, `daily@HH:MM`, `weekdays@HH:MM`, `weekly:<day>@HH:MM`, `monthly:<1-28>@HH:MM`) with `skip_if_open` anti-pileup, background 60s server ticker, REST CRUD + `/run`, MCP `board_schedules`/`board_schedule_create`, and a mobile-friendly **Recurring Routines** card in the Workers tab.
+- **First-Class Card Editing & Move Lane (`PATCH /api/tasks/<id>`, MCP `board_update`):** Edit title, body, priority, tier, acceptance criteria, repo, lane, assignment, and `depends_on` cleanly via API/MCP and inline **Move Lane** in Task Detail. Security guard clears human `gate` approval if a non-human mutates gated instructions or moves a card into `gate` tier.
+- **Dead-End Memory (`POST /api/tasks/<id>/dead-end`, MCP `board_dead_end`):** Record failed approaches directly via REST/MCP and inject both `dead_ends` and `upstream_handoffs` into `claim_next()` payloads and `scripts/agent-worker.sh` prompts.
+- **Zero-Build CSS Split (`board/web/app.css`):** Extracted the inline `<style>` block from `board/web/index.html` into `/app.css`, dropping `index.html` back comfortably under `LINT_BUDGET.md` ceilings.
+
 ## v0.8.0 — 2026-12-16
 
 A backup is now enough to rebuild a desk on a new server, and putting one back is one command.

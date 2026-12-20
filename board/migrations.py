@@ -261,6 +261,48 @@ def _m10_tasks_import_key(conn: sqlite3.Connection, _schema_path: Path = DEFAULT
     )
 
 
+def _m11_dependencies_and_schedules(conn: sqlite3.Connection, _schema_path: Path = DEFAULT_SCHEMA_PATH) -> None:
+    """Add task_dependencies and schedules tables for proactive multi-agent chaining."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS task_dependencies (
+            task_id       TEXT NOT NULL,
+            depends_on_id TEXT NOT NULL,
+            created_at    INTEGER NOT NULL,
+            PRIMARY KEY (task_id, depends_on_id)
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS schedules (
+            id               TEXT PRIMARY KEY,
+            name             TEXT NOT NULL,
+            cadence          TEXT NOT NULL,
+            role             TEXT NOT NULL DEFAULT 'general',
+            tier             TEXT NOT NULL DEFAULT 'notify',
+            priority         INTEGER NOT NULL DEFAULT 1,
+            assigned_harness TEXT,
+            assigned_worker  TEXT,
+            repo             TEXT NOT NULL DEFAULT '',
+            title_template   TEXT NOT NULL,
+            body_template    TEXT NOT NULL DEFAULT '',
+            acceptance       TEXT NOT NULL DEFAULT '',
+            skip_if_open     INTEGER NOT NULL DEFAULT 1,
+            enabled          INTEGER NOT NULL DEFAULT 1,
+            last_run_at      INTEGER,
+            next_run_at      INTEGER NOT NULL,
+            last_task_id     TEXT,
+            created_by       TEXT NOT NULL DEFAULT 'human',
+            created_at       INTEGER NOT NULL,
+            updated_at       INTEGER NOT NULL
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_task_deps_upstream ON task_dependencies(depends_on_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(enabled, next_run_at)")
+
+
 MIGRATIONS: List[Tuple[int, str, Callable[..., None]]] = [
     (1, "baseline_schema", _m1_baseline),
     (2, "workers_agent_type_column", _m2_workers_agent_type),
@@ -272,6 +314,7 @@ MIGRATIONS: List[Tuple[int, str, Callable[..., None]]] = [
     (8, "pair_review_columns", _m8_pair_review_columns),
     (9, "health_checks_table", _m9_health_checks),
     (10, "tasks_import_key", _m10_tasks_import_key),
+    (11, "dependencies_and_schedules", _m11_dependencies_and_schedules),
 ]
 
 

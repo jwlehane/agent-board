@@ -193,6 +193,38 @@ CREATE TABLE IF NOT EXISTS health_checks (
     last_ok_at  INTEGER
 );
 
+-- Task DAG dependencies: task_id waits on depends_on_id reaching done/archived.
+CREATE TABLE IF NOT EXISTS task_dependencies (
+    task_id       TEXT NOT NULL,
+    depends_on_id TEXT NOT NULL,
+    created_at    INTEGER NOT NULL,
+    PRIMARY KEY (task_id, depends_on_id)
+);
+
+-- Native recurring routines (proactive card spawning with anti-pileup).
+CREATE TABLE IF NOT EXISTS schedules (
+    id               TEXT PRIMARY KEY,
+    name             TEXT NOT NULL,
+    cadence          TEXT NOT NULL,                   -- every:6h | daily@09:00 | weekdays@13:00 | weekly:mon@12:00 | monthly:1@08:00
+    role             TEXT NOT NULL DEFAULT 'general',
+    tier             TEXT NOT NULL DEFAULT 'notify',
+    priority         INTEGER NOT NULL DEFAULT 1,
+    assigned_harness TEXT,
+    assigned_worker  TEXT,
+    repo             TEXT NOT NULL DEFAULT '',
+    title_template   TEXT NOT NULL,
+    body_template    TEXT NOT NULL DEFAULT '',
+    acceptance       TEXT NOT NULL DEFAULT '',
+    skip_if_open     INTEGER NOT NULL DEFAULT 1,
+    enabled          INTEGER NOT NULL DEFAULT 1,
+    last_run_at      INTEGER,
+    next_run_at      INTEGER NOT NULL,
+    last_task_id     TEXT,
+    created_by       TEXT NOT NULL DEFAULT 'human',
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_tasks_status   ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_tasks_role     ON tasks(role);
 CREATE INDEX IF NOT EXISTS idx_comments_task  ON comments(task_id);
@@ -203,3 +235,5 @@ CREATE INDEX IF NOT EXISTS idx_workers_seen   ON workers(last_seen_at);
 CREATE INDEX IF NOT EXISTS idx_oauth_tokens_access  ON oauth_tokens(access_hash);
 CREATE INDEX IF NOT EXISTS idx_oauth_tokens_refresh ON oauth_tokens(refresh_hash);
 CREATE INDEX IF NOT EXISTS idx_oauth_tokens_parent  ON oauth_tokens(parent_prefix);
+CREATE INDEX IF NOT EXISTS idx_task_deps_upstream   ON task_dependencies(depends_on_id);
+CREATE INDEX IF NOT EXISTS idx_schedules_due        ON schedules(enabled, next_run_at);

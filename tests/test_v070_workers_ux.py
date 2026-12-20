@@ -19,6 +19,14 @@ from board.store import BoardStore  # noqa: E402
 from board.tokens import issue_token, list_tokens, touch_token_usage  # noqa: E402
 
 
+def _http_raw(url: str):
+    try:
+        with urlopen(Request(url), timeout=5) as resp:
+            return resp.status, resp.read().decode("utf-8")
+    except HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8")
+
+
 def _http(url: str, method: str = "GET", body=None, token: str = ""):
     data = json.dumps(body).encode("utf-8") if body is not None else None
     headers = {"Accept": "application/json"}
@@ -149,20 +157,25 @@ class TestWorkersJoinCodeAndUx(unittest.TestCase):
 
     def test_frontend_uses_chip_pickers_mobile_tables_and_join_code_action(self) -> None:
         html_txt = (REPO_DIR / "board" / "web" / "index.html").read_text(encoding="utf-8")
+        css_txt = (REPO_DIR / "board" / "web" / "app.css").read_text(encoding="utf-8")
+        self.assertIn('<link rel="stylesheet" href="/app.css">', html_txt)
         self.assertIn('<datalist id="lanes-datalist"></datalist>', html_txt)
         for field_id in ("ew-roles", "ew-fallbacks", "et-roles", "aw-roles", "jc-roles", "jc-fallbacks", "ae-roles", "ae-fallbacks"):
             self.assertIn(f'data-lane-picker="{field_id}"', html_txt)
             self.assertNotIn(f'id="{field_id}" list="lanes-datalist"', html_txt)
 
+        self.assertIn("@container (width < 720px)", css_txt)
         for needle in (
-            "@container (width < 720px)",
             'class="responsive-table"',
             "data-join-worker=",
             "btn-toggle-all-harnesses",
             "jc-replace-tokens",
             "setup-status-card",
+            "schedules-card",
         ):
             self.assertIn(needle, html_txt)
+        st_css, _ = _http_raw(f"{self.base}/app.css")
+        self.assertEqual(st_css, 200)
 
 
 if __name__ == "__main__":
