@@ -28,6 +28,15 @@ A backup is now enough to rebuild a desk on a new server, and putting one back i
 ### Fixed
 - `doctor` checked `127.0.0.1:8731` whatever the board's configured address. It now checks `AGENT_BOARD_HOST:AGENT_BOARD_PORT`, so a desk on another port no longer reports UNREACHABLE.
 
+### Also in v0.8.0 (PR #9)
+- **Cross-lane direct `assigned_worker` claims (`board/store.py`):** `claim_next()` checks explicitly assigned cards for the calling worker before lane scans while keeping unapproved `gate`-tier cards strictly unclaimable.
+- **Proactive `task.gate_pending` webhook (`board/store.py`):** Creating an unapproved `gate`-tier card emits `task.gate_pending` for immediate notification.
+- **Stale-sweep hygiene (`board/store.py`, `board/schema.sql`, `board/today.py`):** `sweep_stale_tasks()` skips `[PINNED]` cards and marks expired cards with `block_kind='stale'` (routed to the `stale` tier in `Today` instead of `needs_input`).
+- **Multi-port discovery (`board/discovery.py`, `board/cli.py`):** Added `parse_discovery_ports()` supporting comma-separated `AGENT_BOARD_DISCOVERY_PORTS` / `--ports` (e.g. `8731,8732`).
+- **CWD-safe CLI wrapper (`scripts/agent-board`):** Strips `""` and CWD from `sys.path` before running `board.cli` so unrelated local `board/` packages never shadow `agent-board`.
+- **Bounded multi-card AGY workers (`scripts/agent-worker.sh`, `adapters/agy.sh`):** Added `max_cards_per_run` (`WORKER_MAX_CARDS_PER_RUN`, default `1` for backwards compatibility) with RAM/admission/pause checks between cards, bounded `timeout` in `adapters/agy.sh`, and exit-code/empty-log diagnostics in the dead-man's switch.
+- **Repository guardrails (`AGENTS.md`, `LINT_BUDGET.md`):** Documented zero-dependency rules, public hygiene, test commands, and file-size ceilings.
+
 ## v0.7.0 — 2026-12-15
 
 ### Added
