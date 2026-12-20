@@ -38,9 +38,9 @@ When you use more than one AI tool—like Claude Code on your laptop, Cursor on 
 ```mermaid
 flowchart LR
     subgraph Clients["Agents & People"]
-        CLI["Terminal Workers (Claude, AGY, Codex, Aider, OpenCode)"]
-        IDE["Desktop Editors (Cursor, Windsurf, Cline, Claude Desktop)"]
-        CLOUD["Web & Mobile Apps (Claude Web, ChatGPT, Devin)"]
+        CLI["Terminal Workers (Claude, AGY, Codex, Grok, Aider, OpenCode + Worktrees)"]
+        IDE["Desktop Editors (Cursor, Windsurf, Cline, Claude Desktop, T3 Code)"]
+        CLOUD["Web & Mobile Apps (Claude Web, ChatGPT, Devin, GrokBot)"]
         UI["Your Browser (Desktop & Phone Web UI)"]
     end
 
@@ -49,9 +49,10 @@ flowchart LR
         STDIO["Local Bridge (agent-board-mcp)"]
         MCP["Cloud MCP + OAuth 2.1 (/mcp)"]
         WEB["Web Dashboard (/)"]
-        AUTH["Scoped Token Check"]
+        AUTH["Scoped Token + Audit + Rate Limit"]
+        SCHED["Recurring Scheduler + Swarms / DAG"]
         DB[("SQLite Database")]
-        HOOKS["Webhook Alerts"]
+        HOOKS["Push Alerts (Telegram, Slack, Discord, ntfy, Webhooks)"]
     end
 
     CLI -->|"Pull Tasks + Heartbeat"| REST
@@ -62,7 +63,8 @@ flowchart LR
     WEB --> REST
     REST --> AUTH --> DB
     MCP --> AUTH
-    DB -->|"Review / Done / Blocked"| HOOKS
+    SCHED --> DB
+    DB -->|"Gate / Review / Blocked / Unblocked / Stale"| HOOKS
 ```
 
 ---
@@ -255,6 +257,22 @@ Importing is safe to repeat: each card remembers where it came from (the plan, l
 
 Split a big task into parallel subtasks (`agent-board swarm`, **Spawn Swarm** in the Web UI, or MCP `board_swarm`) with an optional synthesis card that waits for all subtasks to finish. Each card or recurring schedule can also choose a **model tier** (`auto`, `fast`, `standard`, `deep`) and **thinking level** (`auto`, `low`, `medium`, `high`), automatically selecting matching `*_MODEL_{FAST,STANDARD,DEEP}` models and `--effort` flags in supported CLI adapters.
 
+### Task DAG Dependencies (`v0.9.0`)
+
+Chain work in order by listing upstream cards that must finish first with `agent-board add --depends-on ID1,ID2` (repeatable), `agent-board edit --depends-on`, REST `depends_on`, or MCP `board_create` / `board_update`. Circular dependencies and self-dependencies are rejected with `400`. `claim_next()` skips any card with unmet dependencies (including direct `assigned_worker` pins), attaches `upstream_handoffs` once unlocked, and emits `task.unblocked` when the final blocker completes.
+
+### Native Recurring Routines (`v0.9.0`)
+
+Schedule repeatable cards directly inside the board using a pure-stdlib UTC scheduler—no external cron required. Supported cadences: `every:<N>m|h`, `daily@HH:MM`, `weekdays@HH:MM`, `weekly:<day>@HH:MM`, and `monthly:<1-28>@HH:MM`. Each routine supports `skip_if_open` anti-pileup, optional `model_tier` and `thinking_level`, a 60-second background server ticker, REST CRUD + `/run`, MCP `board_schedules` / `board_schedule_create`, and the **Recurring Routines** panel in the Workers tab.
+
+### Card Editing & Move Lane (`v0.9.0` / `v0.10.0`)
+
+Update a card's title, body, lane, priority, tier, acceptance criteria, repo, branch, assignment, dependencies, model tier, thinking level, or parent cleanly via `agent-board edit` (alias `task-update`), `PATCH /api/tasks/<id>`, MCP `board_update`, or inline **Move Lane** in Task Detail. As a security guardrail, if a non-human mutates instructions on an approved `gate` card or moves a card into `gate` tier, the existing human approval is automatically cleared.
+
+### Dead-End Memory (`v0.9.0`)
+
+Stop the next worker from repeating the same failed approach. Record dead ends via `POST /api/tasks/<id>/dead-end` or MCP `board_dead_end`. Both `dead_ends` and `upstream_handoffs` are automatically returned in `claim_next()` payloads and injected into `scripts/agent-worker.sh` prompts.
+
 ### Pair Cards: A Builder and a Reviewer Must Agree
 
 A `pair` card is finished by two different agents, not one. The builder does the work and hands it off; it cannot mark the card done. A second agent then reviews it and gives a verdict:
@@ -301,7 +319,7 @@ Cards in a lane nobody has defined still work; the board warns you. Set `AGENT_B
 
 - **Auto-archiving (`v0.3.0`):** Finished cards older than `7` days automatically move from `Done` to `Archived` so your board stays tidy without losing history (set `AGENT_BOARD_ARCHIVE_DAYS=0` to disable, or toggle **Show Archived** to inspect or restore cards).
 
-- **Stale-card sweep:** Run `agent-board sweep --stale-days 10 --apply` to move forgotten `Ready` cards older than 10 days to `Blocked (needs_input)`.
+- **Stale-card sweep:** Run `agent-board sweep --stale-days 10 --apply` to move forgotten `Ready` cards older than 10 days to `Blocked (stale)` (`block_kind='stale'`, routed to the **Stale** tier in **Today**). Cards marked `[PINNED]` are skipped.
 
 ### Simple Upgrades & Health Checks
 
@@ -347,7 +365,9 @@ Pass `--url` and `--token` (or set `AGENT_BOARD_URL` and `AGENT_BOARD_TOKEN`) to
 | :--- | :--- |
 | `agent-board today [--visible 5]` | What needs a person right now, ranked: health, approvals, decisions, questions, uncovered work, stale cards |
 | `agent-board list [--status S] [--role R] [--include-archived]` | List tasks sorted by active priority (`running`, `review`, `blocked`, `ready`, `done`) |
-| `agent-board add TITLE [--role R] [--tier silent\|notify\|pair\|gate] [--priority 0..5]` | Add a new task card (supports `--body`, `--repo`, `--acceptance`, `--agent-type TYPE`, `--worker ID`, `--reviewer-type TYPE` for `pair`) |
+| `agent-board add TITLE [--role R] [--tier silent\|notify\|pair\|gate] [--priority 0..5]` | Add a new task card (supports `--body`, `--repo`, `--acceptance`, `--agent-type TYPE`, `--worker ID`, `--reviewer-type TYPE` for `pair`, `--depends-on ID[,ID...]`, `--model-tier`, `--thinking`, `--parent`, `--branch`) |
+| `agent-board edit TASK_ID [--title ...] [--role ...] [--tier ...] [--depends-on ...]` | Update an existing card's fields, lane, assignment, dependencies, model/thinking tier, branch, or parent (alias: `task-update`) |
+| `agent-board swarm [--parent ID] --subtask role[:tier]:title [--synthesis-title T]` | Spawn parallel child subtasks under a parent card with an optional fan-in synthesis card (`--subtasks-json` also supported) |
 | `agent-board assign TASK_ID [--agent-type TYPE \| --worker ID \| --anyone]` | Leave a `ready`/`blocked` card for an agent type, one worker, or anyone in its lane |
 | `agent-board show TASK_ID` | View task details, comments, run attempts, handoffs, and dead ends |
 | `agent-board next [--role R \| --roles R1,R2] [--harness H] [--worker-id ID] [--reviews]` | Claim the highest-priority waiting card for a worker. `--reviews` also offers `pair` cards another agent built, to review |
@@ -364,7 +384,11 @@ Pass `--url` and `--token` (or set `AGENT_BOARD_URL` and `AGENT_BOARD_TOKEN`) to
 | `agent-board sweep [--stale-days 10] [--apply]` | Preview or expire untouched `ready` cards older than N days |
 | `agent-board archive [TASK_ID \| --older-than N --apply]` | Archive a card or clean up `done` cards older than N days (dry-run by default) |
 | `agent-board unarchive TASK_ID [--to done\|ready]` | Restore an `archived` card to `done` or reopen it to `ready` |
-| `agent-board doctor` | Run health, file-permission, CLI, and update checks |
+| `agent-board doctor [--refresh]` | Run health, file-permission, CLI, and update checks (`--refresh` bypasses the 24h update-check cache) |
+| `agent-board notify {list,add,test,delete,check-stale}` | Manage multi-channel push notifications (Telegram, Slack, Discord, ntfy, HMAC webhooks) and stale-alert checks (admin) |
+| `agent-board discover [--ports 8731,8732]` | Probe localhost, LAN, and Tailscale peers for running `agent-board` servers |
+| `agent-board enroll [--join-code CODE] [--worker-id ID] [--roles R]` | Discover or connect to a board and enroll for a scoped worker token |
+| `agent-board join-code [--roles R] [--fallbacks F] [--harness H] [--label ID]` | Mint a one-time worker join code on a remote board (admin HTTP) |
 | `agent-board public-check [URL] [--timeout 10]` | Check the public HTTPS address from outside, as a hosted assistant reaches it (exits `1` until every check passes) |
 | `agent-board demo business` | Load the Hillside Landscaping demo onto an empty board, for a [10-minute phone walkthrough](docs/demo-walkthrough.md) |
 | `agent-board import sprint-plan FILE [--dry-run] [--plan NAME] [--no-create-lanes]` | Turn a Markdown plan into lanes and cards; safe to run again |
@@ -408,7 +432,8 @@ Pass `--url` and `--token` (or set `AGENT_BOARD_URL` and `AGENT_BOARD_TOKEN`) to
 | `AGENT_BOARD_LOG_DIR` | `~/.local/state/agent-board/logs` | Folder for worker run logs (respects `XDG_STATE_HOME`) |
 | `MIN_MEM_MB` / `HEARTBEAT_SEC` | `512` / `240` | Minimum free RAM (MiB) before claiming work, and heartbeat interval (seconds) |
 | `AGY_SKIP_PERMISSIONS` / `CLAUDE_SKIP_PERMISSIONS` / `GROK_SKIP_PERMISSIONS` | `0` | Set to `1` in sandboxed workers to bypass interactive permission prompts |
-| `AGY_MODEL` / `AGY_EFFORT` / `GROK_MODEL` / `GROK_EFFORT` | *(unset)* | Optional model and effort flags (`auto`, `low`, `medium`, `high`) for `agy.sh` and `grok.sh` |
+| `AGY_MODEL` / `AGY_EFFORT` / `AGY_ALLOW_EFFORT` / `GROK_MODEL` / `GROK_EFFORT` | *(unset)* | Optional model and effort flags (`auto`, `low`, `medium`, `high`) for `agy.sh` and `grok.sh`. In `agy.sh`, `CARD_THINKING_LEVEL` only appends `--effort` when a model is set or `AGY_ALLOW_EFFORT=1`, and rejected `--effort` flags retry once without `--effort` |
+| `AGENT_BOARD_DISCOVERY_PORTS` | *(unset)* | Comma-separated HTTP ports probed by `discover` / `enroll` (e.g. `8731,8732`) |
 | `*_MODEL_FAST` / `*_MODEL_STANDARD` / `*_MODEL_DEEP` | *(unset)* | Tier-mapped models for `AGY`, `CLAUDE`, `CODEX`, `AIDER`, `OPENCODE`, and `GROK` adapters |
 | `WORKER_USE_WORKTREE` / `WORKER_WORKTREE_ROOT` | `0` / `<repo>.worktrees` | Isolate each claimed card in a per-card git worktree (also `--worktree` or `worker.json` `"worktree"`) |
 | `AIDER_MODEL` / `MUSE_CMD` / `CUSTOM_AGENT_CMD` | *(unset)* | Adapter-specific model or command overrides |
@@ -433,4 +458,4 @@ bash uninstall.sh
 
 Created by **JLC** ([johnnylehane.com](https://johnnylehane.com)) • MIT License
 
-*Assisted by Google Antigravity (Gemini 4 Neon) · 2026-12-12 · Ref: GBK-db6f650a*
+*Assisted by Google Antigravity (Gemini 4 Neon) · 2026-12-20 · Ref: GBK-0716a4b3*

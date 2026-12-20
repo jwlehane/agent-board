@@ -15,7 +15,7 @@ This file tracks current size baselines and soft ceilings so `agent-board` stays
 | File | Current Lines | Soft Ceiling | Status |
 |---|---|---|---|
 | `board/store.py` | 2,500 | 2,600 | Watch (split `catalog_store` & `oauth_store` in v0.10.0) |
-| `board/cli.py` | 1,834 | 1,900 | Watch |
+| `board/cli.py` | 1,847 | 1,900 | Watch |
 | `board/server.py` | 1,417 | 1,500 | Watch (split `admin_routes` & `notification_routes` in v0.10.0) |
 | `board/discovery.py` | 1,038 | 1,100 | OK |
 | `board/mcp.py` | 807 | 900 | OK (split `oauth.py` in v0.10.0) |
@@ -71,7 +71,7 @@ This file tracks current size baselines and soft ceilings so `agent-board` stays
 | File | Current Lines | Soft Ceiling | Status |
 |---|---|---|---|
 | `adapters/grok.sh` | 63 | 120 | OK |
-| `adapters/agy.sh` | 60 | 120 | OK |
+| `adapters/agy.sh` | 83 | 120 | OK |
 | `adapters/claude.sh` | 26 | 120 | OK |
 | `adapters/aider.sh` | 22 | 120 | OK |
 | `adapters/codex.sh` | 22 | 120 | OK |

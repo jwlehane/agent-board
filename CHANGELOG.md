@@ -4,9 +4,16 @@ All notable changes to `agent-board` are documented in this file.
 
 ## Unreleased
 
+### Fixed
+- **AGY Adapter `--effort` Guard & Fallback (`adapters/agy.sh`):** Only append `--effort` from `CARD_THINKING_LEVEL` when `MODEL` is non-empty or `AGY_ALLOW_EFFORT=1`, preventing crashes on models/CLIs that reject `--effort` with no explicit model. If `agy`/`agy-headless` still rejects `--effort` as unsupported/unknown, retry once cleanly without `--effort` and log a warning.
+
 ### Added
 - **Multi-Phase Initiative Progress Strip (`board/initiatives.py`, `board/web/initiatives.js`):** Compute topological phase layers from `parent_id` trees and `task_dependencies` chains and render an at-a-glance phase stepper in Task Detail with a 3-line rollup (*Current Phase · Shipped · Waiting on You*), lane-scoped masking for unauthorized sibling lanes, and an optional **Initiatives** toolbar filter + overview panel on the Board tab.
 - **Secret-Safe Comment Guardrails & Admin Comment Redaction (`board/initiatives.py`, `board/server.py`, `board/store.py`, `board/web/initiatives.js`):** Detect `passphrase`/`secret`/`token`/`api key`/`password` keywords in `needs_input` block reasons (and secret-like draft text), show an inline warning banner advising out-of-band storage in `~/.config/jlc/secrets.env`, and require explicit confirmation before posting. Added admin-only `POST /api/tasks/<id>/comments/<comment_id>/redact` with a 1-click Web UI **Redact** button that replaces the comment text, scrubs matching SQLite `events.payload` rows (including truncated `reason`/`note` payloads), and records a redacted `credential_audit_log` entry.
+- **CLI Polish (`board/cli.py`):** Added `--refresh` to `agent-board doctor` (bypasses the 24h update-check cache) and `--depends-on` (comma-separated or repeatable) to `agent-board add` for both HTTP and local SQLite modes.
+
+### Docs
+- **README v0.9/v0.10 Sync (`README.md`):** Updated stale `sweep` description (`block_kind='stale'`, skips `[PINNED]`), added Everyday Features sections for Task DAG Dependencies, Native Recurring Routines, Card Editing & Move Lane, and Dead-End Memory, expanded the CLI Cheat Sheet (`edit`, `swarm`, `notify`, `discover`, `enroll`, `join-code`, `doctor --refresh`, `add --depends-on`), updated env vars (`AGY_ALLOW_EFFORT`, `AGENT_BOARD_DISCOVERY_PORTS`), and refreshed the architecture Mermaid diagram and provenance footer.
 
 ## v0.10.1 — 2026-12-20
 
