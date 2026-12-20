@@ -59,6 +59,7 @@
         <button type="button" class="btn" id="btn-new-swarm">+ Swarm</button>
         <button type="button" class="btn" id="btn-standup">Standup</button>
         <button type="button" class="chip" id="btn-toggle-archived" aria-pressed="false">Show Archived</button>
+        <button type="button" class="chip" id="btn-toggle-initiatives" aria-pressed="false" title="Show only multi-phase initiatives (parent/subtasks or dependency chains)">Initiatives</button>
         <input type="search" id="filter-role" list="lanes-datalist" placeholder="Filter by role (e.g. backend, review)">
         <span class="pill" id="board-summary">Loading...</span>
         <span class="pill" id="archive-policy-pill" title="Configured via AGENT_BOARD_ARCHIVE_DAYS">Auto-archive: 7d</span>
@@ -76,6 +77,7 @@
           <button type="button" class="btn" id="btn-welcome-worker">Add a Worker</button>
         </div>
       </div>
+      <section id="initiatives-overview" class="init-overview" hidden aria-label="Active initiatives"></section>
       <div class="mobile-col-bar" id="mobile-col-bar" role="group" aria-label="Select Kanban column"></div>
       <div class="kanban" id="kanban-grid"></div>
     </section>
@@ -1276,6 +1278,7 @@
     import '/app.js';
     import '/notifications.js';
     import '/swarms.js';
+    import '/initiatives.js';
   </script>
 </body>
 </html>
