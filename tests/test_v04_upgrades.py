@@ -344,10 +344,17 @@ class TestV04LanesHarnessesAndAPI(unittest.TestCase):
         # Check UI includes Markdown renderer, datalist, lanes/harnesses UI, and --with-avmc
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         conn.request("GET", "/")
-        html_txt = conn.getresponse().read().decode("utf-8")
+        resp_html = conn.getresponse()
+        self.assertEqual(resp_html.status, 200)
+        html_txt = resp_html.read().decode("utf-8")
+        conn.request("GET", "/app.js")
+        resp_js = conn.getresponse()
+        self.assertEqual(resp_js.status, 200)
+        app_js_txt = resp_js.read().decode("utf-8")
         conn.close()
+        combined_ui = html_txt + "\n" + app_js_txt
         for needle in ("renderMarkdown", "lanes-datalist", "aw-with-avmc", "btn-add-lane", "btn-add-harness", "btn-stale-sweep", "## Summary", "## Decision / Action Needed"):
-            self.assertIn(needle, html_txt)
+            self.assertIn(needle, combined_ui)
 
         # Check MCP card-writing contract
         tools_by_name = {t["name"]: t for t in MCP_TOOLS}

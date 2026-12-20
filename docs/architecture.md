@@ -13,11 +13,11 @@ flowchart LR
     end
 
     subgraph Board["agent-board Server (Python 3 stdlib + SQLite WAL)"]
-        API["REST API (/api/*)"]
-        MCPB["Streamable HTTP MCP + OAuth 2.1 (/mcp)"]
-        WEB["Single-File Web UI (/)"]
-        AUTH["Scoped Token Registry (SHA-256)"]
-        DB[("SQLite WAL: tasks, runs, handoffs, workers, events")]
+        API["REST API (/api/*, admin_routes, notification_routes)"]
+        MCPB["Streamable HTTP MCP + OAuth 2.1 (/mcp, oauth.py)"]
+        WEB["Zero-Build Web UI (index.html + app.js, swarms.js, notifications.js, app.css)"]
+        AUTH["Scoped Token Registry + Security (tokens.py, security.py)"]
+        DB[("SQLite WAL: tasks, runs, handoffs, workers, swarms, notifications, audit")]
     end
 
     W1 -->|"Pull + Heartbeat (Bearer abt_*)"| API
@@ -43,9 +43,17 @@ flowchart LR
 9. **Advisor scope is enforced at three layers:** `tokens._record_to_identity` strips admin, human and lanes from any advisor record; the REST handler refuses every advisor `POST` except `/api/tasks/<id>/comment` before routing; MCP refuses any tool outside `ADVISOR_TOOLS` and lists only those. Each layer is tested on its own.
 10. **Idempotent plan import:** `POST /api/import/sprint-plan` (and `agent-board import sprint-plan`) parses Markdown in `board/importer.py`, then `BoardStore.import_plan()` writes every lane and card in one transaction. Each card stores `import_key = plan:<plan>:<lane>:<sha256(lane, title)>` under a unique partial index, so re-importing skips what exists and a dry run rolls back.
 11. **Backups that are proven restorable (`board/backup.py`):** `backup` takes a SQLite online backup into a temporary file, switches the copy to a rollback journal (a single self-contained file), writes a manifest (time, card count, SHA-256), renames both into place at `0600`, and prunes. `drill` re-checks the SHA-256, restores into a scratch folder, runs `PRAGMA integrity_check`, and requires every live card created before the backup to be present. Both record a row in `health_checks` with a maximum age, which Today and `doctor` report when it fails or goes stale.
+12. **Proactive Push Notifications (Migration 12, `board/notifications.py`, `board/notification_adapters.py`, `board/notification_routes.py`):** Migration 12 adds `notification_channels` and `notification_deliveries` (capped at 100 entries per channel). Lifecycle events (`task.gate_pending`, `task.review`, `task.blocked`, `task.unblocked`, `task.stale`) dispatch asynchronously with role/priority filters, SSRF/scheme/CRLF checks, secret redaction in responses, and backwards-compatible HMAC-SHA256 webhooks (`board/webhooks.py`).
+13. **Swarms, Model/Thinking Tiers & Security Persistence (Migration 13, `board/swarms.py`, `board/security.py`):** Migration 13 adds `parent_id`, `model_tier`, and `thinking_level` to `tasks` (and `model_tier`/`thinking_level` to `schedules`), plus `worker_join_codes`, `enrollment_requests`, and `credential_audit_log`.
+    - `board/swarms.py` spawns up to 16 parallel child cards (`POST /api/swarms`, `POST /api/tasks/<id>/swarm`, MCP `board_swarm`, CLI `agent-board swarm`) with optional fan-in synthesis (`depends_on` all subtasks) and dynamic `auto` tier/effort resolution at claim time.
+    - `board/security.py` persists join codes and enrollment requests in SQLite (never storing plaintext `handoff_token` on disk), enforces per-endpoint `SlidingRateLimiter` windows, and logs redacted credential/admin events to `credential_audit_log` (`GET /api/audit`).
+
+## Modular Backend & Frontend Layout
+
+- **Store mixins (`board/store.py`):** `BoardStore` composes `CatalogStoreMixin` (`board/catalog_store.py` for lanes and harnesses) and `OAuthStoreMixin` (`board/oauth_store.py` for persistent OAuth 2.1 DCR clients and hashed tokens), delegating DAG workflows (`board/workflows.py`), swarms (`board/swarms.py`), and `Today` ranking (`board/today.py`).
+- **HTTP & MCP routing (`board/server.py`, `board/mcp.py`):** Domain route handlers are split into `board/admin_routes.py` (`/api/audit`, `/api/schedules*`, `/api/lanes*`, `/api/harnesses*`, `/api/tokens*`, `/api/invites*`) and `board/notification_routes.py` (`/api/notifications*`), while OAuth 2.1 + PKCE + DCR lives in `board/oauth.py`.
+- **Zero-build ES module UI (`board/web/`):** `board/web/index.html` loads `board/web/app.css` and native ES modules `board/web/app.js` (board, modals, workers, setup), `board/web/swarms.js` (swarm spawning, model/thinking tier controls, audit log viewer), and `board/web/notifications.js` (multi-channel push notification management) directly from the Python stdlib server with no bundler or Node toolchain.
 
 ---
 
 Created by **JLC** ([johnnylehane.com](https://johnnylehane.com))
-
-<!-- Provenance: Created with Google Antigravity Assistant | Origin host: workstation | Updated: 2026-12-07T16:35:00Z | Conversation ID: cea418ce-8752-4647-aaf9-693dc04b97f4 -->

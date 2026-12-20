@@ -1,24 +1,40 @@
 #!/usr/bin/env bash
 # adapters/agy.sh — Harness adapter for Google Antigravity CLI (`agy` / `agy-headless`).
 # Expected env: PROMPT_FILE, CARD_ID, CARD_PRIORITY, CARD_TIER, RUN_LOG,
-#               AGY_SKIP_PERMISSIONS (0|1), AGY_MODEL (optional), AGY_EFFORT (optional: auto|none|low|medium|high|...)
+#               AGY_SKIP_PERMISSIONS (0|1), AGY_MODEL / AGY_MODEL_{FAST,STANDARD,DEEP} (optional),
+#               AGY_EFFORT (optional: auto|none|low|medium|high|...), CARD_THINKING_LEVEL, EFFECTIVE_THINKING_LEVEL
 set -euo pipefail
 
 AGY_BIN="$(command -v agy-headless || command -v agy || echo "$HOME/.local/bin/agy")"
 PROMPT="$(cat "$PROMPT_FILE")"
 
 EXTRA_FLAGS=()
-if [[ -n "${AGY_MODEL:-}" ]]; then
-  EXTRA_FLAGS+=(--model "$AGY_MODEL")
+MODEL="${AGY_MODEL:-}"
+if [[ -z "$MODEL" ]]; then
+  case "${EFFECTIVE_MODEL_TIER:-}" in
+    fast) MODEL="${AGY_MODEL_FAST:-}" ;;
+    standard) MODEL="${AGY_MODEL_STANDARD:-}" ;;
+    deep) MODEL="${AGY_MODEL_DEEP:-}" ;;
+  esac
+fi
+if [[ -n "$MODEL" ]]; then
+  EXTRA_FLAGS+=(--model "$MODEL")
 fi
 if [[ "${AGY_EFFORT:-}" == "auto" ]]; then
-  EFFORT="medium"
-  if [[ "${CARD_TIER:-notify}" == "gate" || "${CARD_PRIORITY:-1}" -ge 3 ]]; then
+  if [[ -n "${EFFECTIVE_THINKING_LEVEL:-}" ]]; then
+    EFFORT="$EFFECTIVE_THINKING_LEVEL"
+  elif [[ "${CARD_TIER:-notify}" == "gate" ]] || { [[ "${CARD_PRIORITY:-1}" =~ ^[0-9]+$ ]] && (( CARD_PRIORITY >= 3 )); }; then
     EFFORT="high"
+  else
+    EFFORT="medium"
   fi
   EXTRA_FLAGS+=(--effort "$EFFORT")
 elif [[ -n "${AGY_EFFORT:-}" ]]; then
   EXTRA_FLAGS+=(--effort "$AGY_EFFORT")
+else
+  case "${CARD_THINKING_LEVEL:-}" in
+    low|medium|high) EXTRA_FLAGS+=(--effort "$CARD_THINKING_LEVEL") ;;
+  esac
 fi
 if [[ "${AGY_SKIP_PERMISSIONS:-0}" == "1" ]]; then
   EXTRA_FLAGS+=(--dangerously-skip-permissions)

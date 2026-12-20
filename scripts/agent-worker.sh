@@ -25,12 +25,14 @@ set -euo pipefail
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")"
 REPO_DIR="$(cd "$(dirname "$SCRIPT_PATH")/.." && pwd)"
 BOARD_CLI="$REPO_DIR/scripts/agent-board"
+source "$REPO_DIR/scripts/worker-worktree.sh"
 CFG_FILE="${AGENT_BOARD_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/agent-board/worker.json}"
 FORCE_ENROLL=0
 ENROLL_WAIT_SEC="${AGENT_BOARD_ENROLL_WAIT:-300}"
 ENROLL_JOIN_CODE="${AGENT_BOARD_JOIN_CODE:-}"
 CLI_BOARD_URL=""
 CLI_WORKER_ID=""
+CLI_USE_WORKTREE=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -39,6 +41,7 @@ while [[ $# -gt 0 ]]; do
     --join-code) ENROLL_JOIN_CODE="$2"; FORCE_ENROLL=1; shift 2 ;;
     --url) CLI_BOARD_URL="$2"; shift 2 ;;
     --worker-id) CLI_WORKER_ID="$2"; shift 2 ;;
+    --worktree) CLI_USE_WORKTREE=1; shift ;;
     *) echo "Unknown flag: $1" >&2; exit 2 ;;
   esac
 done
@@ -66,6 +69,8 @@ mapping = {
     "custom_cmd": "CUSTOM_AGENT_CMD",
     "pair_reviews": "PAIR_REVIEWS",
     "max_cards_per_run": "WORKER_MAX_CARDS_PER_RUN",
+    "worktree": "WORKER_USE_WORKTREE",
+    "worktree_root": "WORKER_WORKTREE_ROOT",
 }
 for k, env_k in mapping.items():
     if d.get(k) not in (None, ""):
@@ -87,18 +92,19 @@ PYEOF
 
 # Load worker.json defaults if present
 load_worker_json 0
-if [[ -n "$CLI_BOARD_URL" ]]; then
-  export AGENT_BOARD_URL="$CLI_BOARD_URL"
-fi
-if [[ -n "$CLI_WORKER_ID" ]]; then
-  export WORKER_ID="$CLI_WORKER_ID"
-fi
+if [[ -n "$CLI_BOARD_URL" ]]; then export AGENT_BOARD_URL="$CLI_BOARD_URL"; fi
+if [[ -n "$CLI_WORKER_ID" ]]; then export WORKER_ID="$CLI_WORKER_ID"; fi
+if [[ -n "$CLI_USE_WORKTREE" ]]; then export WORKER_USE_WORKTREE="$CLI_USE_WORKTREE"; fi
 
 HOST_SHORT="$(hostname -s 2>/dev/null || echo "worker")"
 WORKER_ID="${WORKER_ID:-${HOST_SHORT}-${WORKER_HARNESS:-custom}}"
 WORKER_HARNESS="${WORKER_HARNESS:-custom}"
 WORKER_ROLES="${WORKER_ROLES:-general}"
 WORKER_FALLBACKS="${WORKER_FALLBACKS:-}"
+WORKER_USE_WORKTREE="${WORKER_USE_WORKTREE:-0}"
+CARD_WORK_DIR=""
+WT_BRANCH=""
+WT_BASE_SHA=""
 MIN_MEM_MB="${MIN_MEM_MB:-512}"
 HEARTBEAT_SEC="${HEARTBEAT_SEC:-240}"
 WORKER_MAX_CARDS_PER_RUN="${WORKER_MAX_CARDS_PER_RUN:-1}"
@@ -200,35 +206,28 @@ print(json.dumps({"meta": meta, "defer_reason": defer_reason}))
 PYEOF
 }
 
-MEM_MB="$(get_mem_avail_mb)"
-TELEMETRY_JSON="$(collect_host_telemetry 2>/dev/null || echo '{"meta":{},"defer_reason":""}')"
-WORKER_META_JSON="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(json.dumps(d.get("meta") or {}))' <<< "$TELEMETRY_JSON" 2>/dev/null || echo '{}')"
-AVMC_DEFER_REASON="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("defer_reason") or "")' <<< "$TELEMETRY_JSON" 2>/dev/null || echo "")"
+refresh_telemetry() {
+  MEM_MB="$(get_mem_avail_mb)"
+  TELEMETRY_JSON="$(collect_host_telemetry 2>/dev/null || echo '{"meta":{},"defer_reason":""}')"
+  WORKER_META_JSON="{}"
+  AVMC_DEFER_REASON=""
+  eval "$("$PYTHON_BIN" -c 'import json,shlex,sys
+d=json.loads(sys.stdin.read() or "{}")
+print("WORKER_META_JSON=" + shlex.quote(json.dumps(d.get("meta") or {})))
+print("AVMC_DEFER_REASON=" + shlex.quote(str(d.get("defer_reason") or "")))' <<< "$TELEMETRY_JSON" 2>/dev/null || true)"
+}
+refresh_telemetry
 
 # 0. Zero-token auto-enrollment when no board token/URL is configured yet
 AUTO_ENROLL="${AGENT_BOARD_AUTO_ENROLL:-1}"
 if [[ "$FORCE_ENROLL" -eq 1 ]] || { [[ "$AUTO_ENROLL" != "0" ]] && [[ -z "${AGENT_BOARD_DB:-}" ]] && [[ -z "${AGENT_BOARD_URL:-}" || -z "${AGENT_BOARD_TOKEN:-}" ]]; }; then
-  ENROLL_ARGS=(
-    --worker-id "$WORKER_ID"
-    --hostname "$HOST_SHORT"
-    --harness "$WORKER_HARNESS"
-    --roles "$WORKER_ROLES"
-    --fallbacks "$WORKER_FALLBACKS"
-    --mem-avail-mb "$MEM_MB"
-    --meta-json "$WORKER_META_JSON"
-    --config "$CFG_FILE"
-  )
-  if [[ -n "${TARGET_REPO_DIR:-}" ]]; then
-    ENROLL_ARGS+=(--repo "$TARGET_REPO_DIR")
-  fi
-  if [[ -n "$ENROLL_JOIN_CODE" ]]; then
-    ENROLL_ARGS+=(--join-code "$ENROLL_JOIN_CODE")
-  fi
-  if [[ -n "${AGENT_BOARD_URL:-}" ]]; then
-    ENROLL_GLOBAL=(--url "$AGENT_BOARD_URL")
-  else
-    ENROLL_GLOBAL=()
-  fi
+  ENROLL_ARGS=(--worker-id "$WORKER_ID" --hostname "$HOST_SHORT" --harness "$WORKER_HARNESS" \
+    --roles "$WORKER_ROLES" --fallbacks "$WORKER_FALLBACKS" --mem-avail-mb "$MEM_MB" \
+    --meta-json "$WORKER_META_JSON" --config "$CFG_FILE")
+  if [[ -n "${TARGET_REPO_DIR:-}" ]]; then ENROLL_ARGS+=(--repo "$TARGET_REPO_DIR"); fi
+  if [[ -n "$ENROLL_JOIN_CODE" ]]; then ENROLL_ARGS+=(--join-code "$ENROLL_JOIN_CODE"); fi
+  ENROLL_GLOBAL=()
+  if [[ -n "${AGENT_BOARD_URL:-}" ]]; then ENROLL_GLOBAL=(--url "$AGENT_BOARD_URL"); fi
   if [[ "$FORCE_ENROLL" -eq 1 ]]; then
     if ! "$BOARD_CLI" "${ENROLL_GLOBAL[@]}" enroll "${ENROLL_ARGS[@]}" --wait "$ENROLL_WAIT_SEC"; then
       exit 1
@@ -254,28 +253,39 @@ if [[ "$FORCE_ENROLL" -eq 1 ]] || { [[ "$AUTO_ENROLL" != "0" ]] && [[ -z "${AGEN
   fi
 fi
 
-# 1. Worker heartbeat & remote config sync (pause / role updates)
-HB_OUT="$("$BOARD_CLI" --json worker-heartbeat \
-  --worker-id "$WORKER_ID" \
-  --hostname "$HOST_SHORT" \
-  --harness "$WORKER_HARNESS" \
-  --roles "$WORKER_ROLES" \
-  --fallbacks "$WORKER_FALLBACKS" \
-  --status idle \
-  --mem-avail-mb "$MEM_MB" \
-  --meta-json "$WORKER_META_JSON" 2>/dev/null || echo "{}")"
+send_heartbeat() {
+  local st="$1"; shift
+  "$BOARD_CLI" --json worker-heartbeat \
+    --worker-id "$WORKER_ID" --hostname "$HOST_SHORT" --harness "$WORKER_HARNESS" \
+    --roles "$WORKER_ROLES" --fallbacks "$WORKER_FALLBACKS" \
+    --status "$st" --mem-avail-mb "${MEM_MB:-$(get_mem_avail_mb)}" --meta-json "$WORKER_META_JSON" "$@" 2>/dev/null || echo "{}"
+}
 
-PAUSED="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print("1" if d.get("paused") else "0")' <<< "$HB_OUT" 2>/dev/null || echo "0")"
+stop_heartbeat() {
+  if [[ -n "${HB_PID:-}" ]]; then
+    pkill -P "$HB_PID" 2>/dev/null || true
+    kill "$HB_PID" 2>/dev/null || true
+    wait "$HB_PID" 2>/dev/null || true
+    HB_PID=""
+  fi
+}
+
+# 1. Worker heartbeat & remote config sync (pause / role updates)
+HB_OUT="$(send_heartbeat idle)"
+
+PAUSED="0" SERVER_ROLES="" HB_HARNESS_ADAPTER="" HB_DEFAULT_CMD=""
+eval "$("$PYTHON_BIN" -c 'import json,shlex,sys
+d=json.loads(sys.stdin.read() or "{}")
+r=d.get("roles") or []; fb=d.get("fallbacks") or []
+print("PAUSED=" + shlex.quote("1" if d.get("paused") else "0"))
+print("SERVER_ROLES=" + shlex.quote(",".join(r + [x for x in fb if x not in r])))
+print("HB_HARNESS_ADAPTER=" + shlex.quote((d.get("harness_adapter") or "").strip()))
+print("HB_DEFAULT_CMD=" + shlex.quote((d.get("harness_default_cmd") or "").strip()))' <<< "$HB_OUT" 2>/dev/null || true)"
 if [[ "$PAUSED" == "1" ]]; then
   echo "[$(date -Iseconds)] Worker '${WORKER_ID}' is paused from board UI. Skipping claim."
   exit 0
 fi
-
-# Merge server-configured roles/fallbacks if updated remotely
-SERVER_ROLES="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); r=d.get("roles") or []; fb=d.get("fallbacks") or []; print(",".join(r + [x for x in fb if x not in r]))' <<< "$HB_OUT" 2>/dev/null || true)"
 CLAIM_ROLES="${SERVER_ROLES:-${WORKER_ROLES}${WORKER_FALLBACKS:+,$WORKER_FALLBACKS}}"
-HB_HARNESS_ADAPTER="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print((d.get("harness_adapter") or "").strip())' <<< "$HB_OUT" 2>/dev/null || true)"
-HB_DEFAULT_CMD="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print((d.get("harness_default_cmd") or "").strip())' <<< "$HB_OUT" 2>/dev/null || true)"
 
 # 2-7. Bounded multi-card drain loop so workers stay proactive without starving other safety checks
 REVIEW_FLAG=()
@@ -285,11 +295,8 @@ fi
 CARDS_PROCESSED=0
 while (( CARDS_PROCESSED < WORKER_MAX_CARDS_PER_RUN )); do
   if (( CARDS_PROCESSED > 0 )); then
-    MEM_MB="$(get_mem_avail_mb)"
-    TELEMETRY_JSON="$(collect_host_telemetry 2>/dev/null || echo '{"meta":{},"defer_reason":""}')"
-    WORKER_META_JSON="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(json.dumps(d.get("meta") or {}))' <<< "$TELEMETRY_JSON" 2>/dev/null || echo '{}')"
-    AVMC_DEFER_REASON="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("defer_reason") or "")' <<< "$TELEMETRY_JSON" 2>/dev/null || echo "")"
-    HB_OUT="$("$BOARD_CLI" --json worker-heartbeat       --worker-id "$WORKER_ID" --hostname "$HOST_SHORT" --harness "$WORKER_HARNESS"       --roles "$WORKER_ROLES" --fallbacks "$WORKER_FALLBACKS"       --status idle --mem-avail-mb "$MEM_MB" --meta-json "$WORKER_META_JSON" 2>/dev/null || echo "{}")"
+    refresh_telemetry
+    HB_OUT="$(send_heartbeat idle)"
     PAUSED="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print("1" if d.get("paused") else "0")' <<< "$HB_OUT" 2>/dev/null || echo "0")"
     if [[ "$PAUSED" == "1" ]]; then
       echo "[$(date -Iseconds)] Worker '${WORKER_ID}' paused mid-drain; stopping."
@@ -309,51 +316,58 @@ while (( CARDS_PROCESSED < WORKER_MAX_CARDS_PER_RUN )); do
 
   # 3. Atomic claim
   CLAIM_JSON="$("$BOARD_CLI" --json next --roles "$CLAIM_ROLES" --harness "$WORKER_HARNESS" --worker-id "$WORKER_ID" ${REVIEW_FLAG[@]+"${REVIEW_FLAG[@]}"} 2>/dev/null || echo "{}")"
-  CARD_ID="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("id",""))' <<< "$CLAIM_JSON" 2>/dev/null || echo "")"
-  if [[ -z "$CARD_ID" ]]; then
-    exit 0
-  fi
-
-RUN_ID="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("run_id",""))' <<< "$CLAIM_JSON" 2>/dev/null || echo "")"
-CARD_TITLE="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("title",""))' <<< "$CLAIM_JSON" 2>/dev/null || echo "")"
-CARD_ROLE="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("role","general"))' <<< "$CLAIM_JSON" 2>/dev/null || echo "general")"
-CARD_PRIORITY="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("priority",1))' <<< "$CLAIM_JSON" 2>/dev/null || echo "1")"
-CARD_TIER="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("tier","notify"))' <<< "$CLAIM_JSON" 2>/dev/null || echo "notify")"
-CLAIM_KIND="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("claim_kind") or "build")' <<< "$CLAIM_JSON" 2>/dev/null || echo "build")"
-CARD_BUILDER="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("builder_worker") or "")' <<< "$CLAIM_JSON" 2>/dev/null || echo "")"
-CARD_ROUND="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(int(d.get("review_round") or 0))' <<< "$CLAIM_JSON" 2>/dev/null || echo "0")"
-EXTRA_CONTEXT="$("$PYTHON_BIN" -c '
-import json, sys
-d = json.loads(sys.stdin.read() or "{}")
+  CARD_ID=""
+  eval "$("$PYTHON_BIN" -c '
+import json, shlex, sys
+try:
+    d = json.loads(sys.stdin.read() or "{}")
+except Exception:
+    d = {}
 lines = []
 ups = d.get("upstream_handoffs") or []
 if ups:
     lines.append("Upstream handoffs from completed dependencies:")
     for u in ups:
-        tid = u.get("task_id", "")
-        utitle = u.get("title", "")
-        concl = u.get("conclusion", "")
-        arts = u.get("artifacts", "")
-        lines.append("- " + str(tid) + " (" + str(utitle) + "): " + str(concl))
-        if arts:
-            lines.append("  Artifacts: " + str(arts))
+        lines.append("- " + str(u.get("task_id", "")) + " (" + str(u.get("title", "")) + "): " + str(u.get("conclusion", "")))
+        if u.get("artifacts"):
+            lines.append("  Artifacts: " + str(u.get("artifacts")))
 des = d.get("dead_ends") or []
 if des:
     lines.append("Known dead ends (DO NOT repeat these approaches):")
     for de in des:
-        app = de.get("approach", "")
-        why = de.get("why_failed", "")
-        lines.append("- " + str(app) + " -- failed because: " + str(why))
-print("\n".join(lines))
-' <<< "$CLAIM_JSON" 2>/dev/null || echo "")"
+        lines.append("- " + str(de.get("approach", "")) + " -- failed because: " + str(de.get("why_failed", "")))
+mt = d.get("model_tier") or ""
+tl = d.get("thinking_level") or ""
+fields = {
+    "CARD_ID": d.get("id") or "",
+    "RUN_ID": d.get("run_id") or "",
+    "CARD_TITLE": d.get("title") or "",
+    "CARD_ROLE": d.get("role") or "general",
+    "CARD_PRIORITY": d.get("priority") if d.get("priority") is not None else 1,
+    "CARD_TIER": d.get("tier") or "notify",
+    "CLAIM_KIND": d.get("claim_kind") or "build",
+    "CARD_BUILDER": d.get("builder_worker") or "",
+    "CARD_ROUND": int(d.get("review_round") or 0),
+    "CARD_BRANCH": d.get("branch") or "",
+    "CARD_PARENT_ID": d.get("parent_id") or "",
+    "CARD_MODEL_TIER": mt,
+    "CARD_THINKING_LEVEL": tl,
+    "EFFECTIVE_MODEL_TIER": d.get("effective_model_tier") or (mt if mt in ("fast", "standard", "deep") else ""),
+    "EFFECTIVE_THINKING_LEVEL": d.get("effective_thinking_level") or (tl if tl in ("low", "medium", "high") else ""),
+    "EXTRA_CONTEXT": "\n".join(lines),
+}
+for k, v in fields.items():
+    print(k + "=" + shlex.quote(str(v)))
+' <<< "$CLAIM_JSON" 2>/dev/null || true)"
+  if [[ -z "$CARD_ID" ]]; then
+    exit 0
+  fi
 
 echo "[$(date -Iseconds)] Claimed ${CARD_ID} as ${CLAIM_KIND} (run=${RUN_ID}, role=${CARD_ROLE}): ${CARD_TITLE}"
 
-"$BOARD_CLI" --json worker-heartbeat \
-  --worker-id "$WORKER_ID" --hostname "$HOST_SHORT" --harness "$WORKER_HARNESS" \
-  --roles "$WORKER_ROLES" --fallbacks "$WORKER_FALLBACKS" \
-  --status running --task-id "$CARD_ID" --last-action "Claimed ${CARD_ID} (${CLAIM_KIND}): ${CARD_TITLE}" \
-  --mem-avail-mb "$MEM_MB" --meta-json "$WORKER_META_JSON" >/dev/null 2>&1 || true
+send_heartbeat running --task-id "$CARD_ID" --last-action "Claimed ${CARD_ID} (${CLAIM_KIND}): ${CARD_TITLE}" >/dev/null || true
+
+setup_card_worktree
 
 # 4. Build prompt (check repo-local .agent-board/prompts/<role>.md if TARGET_REPO_DIR is set)
 PROMPT_FILE="$(mktemp)"
@@ -361,11 +375,8 @@ RUN_LOG="$LOG_DIR/run_${CARD_ID}_$(date +%Y%m%d_%H%M%S).log"
 HB_PID=""
 
 cleanup() {
-  if [[ -n "$HB_PID" ]]; then
-    pkill -P "$HB_PID" 2>/dev/null || true
-    kill "$HB_PID" 2>/dev/null || true
-    wait "$HB_PID" 2>/dev/null || true
-  fi
+  stop_heartbeat
+  teardown_card_worktree
   if [[ -n "${PROMPT_FILE:-}" ]]; then rm -f "$PROMPT_FILE"; fi
 }
 trap cleanup EXIT
@@ -373,6 +384,12 @@ trap cleanup EXIT
 ROLE_PROMPT=""
 if [[ -n "${TARGET_REPO_DIR:-}" && -f "${TARGET_REPO_DIR}/.agent-board/prompts/${CARD_ROLE}.md" ]]; then
   ROLE_PROMPT="$(cat "${TARGET_REPO_DIR}/.agent-board/prompts/${CARD_ROLE}.md")"
+fi
+
+BUDGET_LINE="Model & Thinking Budget: tier=${EFFECTIVE_MODEL_TIER:-standard}, thinking=${EFFECTIVE_THINKING_LEVEL:-medium}"
+if [[ -n "${CARD_WORK_DIR:-}" ]]; then
+  BUDGET_LINE="${BUDGET_LINE}
+Worktree: ${CARD_WORK_DIR} (branch: ${WT_BRANCH})"
 fi
 
 PAIR_NOTE=""
@@ -388,6 +405,7 @@ cat > "$PROMPT_FILE" << EOF
 You are autonomous worker '${WORKER_ID}' (harness='${WORKER_HARNESS}', host='${HOST_SHORT}').
 You are the REVIEWER for pair-tier task ${CARD_ID} (run_id=${RUN_ID}, role=${CARD_ROLE}).
 Title: ${CARD_TITLE}
+${BUDGET_LINE}
 A different agent ('${CARD_BUILDER}') built it and handed it off. The card is only done if you independently agree it is.
 
 Protocol:
@@ -409,6 +427,7 @@ cat > "$PROMPT_FILE" << EOF
 You are autonomous worker '${WORKER_ID}' (harness='${WORKER_HARNESS}', host='${HOST_SHORT}').
 You have claimed task ${CARD_ID} (run_id=${RUN_ID}, role=${CARD_ROLE}, tier=${CARD_TIER}):
 Title: ${CARD_TITLE}
+${BUDGET_LINE}
 
 Protocol:
 1. Inspect full task details and comments:
@@ -440,11 +459,8 @@ fi
     SLEEP_PID=$!
     wait "$SLEEP_PID" 2>/dev/null || exit 0
     "$BOARD_CLI" heartbeat "$CARD_ID" ${RUN_ID:+--run-id "$RUN_ID"} >/dev/null 2>&1 || true
-    "$BOARD_CLI" worker-heartbeat \
-      --worker-id "$WORKER_ID" --hostname "$HOST_SHORT" --harness "$WORKER_HARNESS" \
-      --roles "$WORKER_ROLES" --fallbacks "$WORKER_FALLBACKS" \
-      --status running --task-id "$CARD_ID" --mem-avail-mb "$(get_mem_avail_mb)" \
-      --meta-json "$WORKER_META_JSON" >/dev/null 2>&1 || true
+    MEM_MB="$(get_mem_avail_mb)"
+    send_heartbeat running --task-id "$CARD_ID" >/dev/null || true
   done
 ) </dev/null >/dev/null 2>&1 200>&- &
 HB_PID=$!
@@ -466,17 +482,20 @@ if [[ -z "${CUSTOM_AGENT_CMD:-}" && -n "$HB_DEFAULT_CMD" ]]; then
 fi
 
 export PROMPT_FILE CARD_ID RUN_ID CARD_ROLE CARD_PRIORITY CARD_TIER RUN_LOG BOARD_CLI
+export CARD_MODEL_TIER CARD_THINKING_LEVEL EFFECTIVE_MODEL_TIER EFFECTIVE_THINKING_LEVEL CARD_PARENT_ID CARD_BRANCH CARD_WORK_DIR
 set +e
-bash "$ADAPTER" 200>&-
+(
+  if [[ -n "${CARD_WORK_DIR:-}" && -d "$CARD_WORK_DIR" ]]; then
+    cd "$CARD_WORK_DIR" || exit 1
+  elif [[ -n "${TARGET_REPO_DIR:-}" && -d "$TARGET_REPO_DIR" ]]; then
+    cd "$TARGET_REPO_DIR" || exit 1
+  fi
+  exec bash "$ADAPTER"
+) 200>&-
 ADAPTER_EXIT=$?
 set -e
 
-if [[ -n "$HB_PID" ]]; then
-  pkill -P "$HB_PID" 2>/dev/null || true
-  kill "$HB_PID" 2>/dev/null || true
-  wait "$HB_PID" 2>/dev/null || true
-  HB_PID=""
-fi
+stop_heartbeat
 
 # 7. Dead-man's switch: inspect final task status on the board
 FINAL_JSON="$("$BOARD_CLI" --json show "$CARD_ID" 2>/dev/null || echo "{}")"
@@ -510,23 +529,16 @@ if text:
 PYEOF
 )"
     if [[ -n "$REDACTED_TAIL" ]]; then
-      DEADMAN_REASON="${DEADMAN_REASON}
-
-Last log lines (redacted):
-${REDACTED_TAIL}"
+      DEADMAN_REASON="${DEADMAN_REASON}"$'\n\n'"Last log lines (redacted):"$'\n'"${REDACTED_TAIL}"
     fi
   else
-    DIAG_HINT="exit_code=${ADAPTER_EXIT}"
-    if [[ "$ADAPTER_EXIT" -eq 124 ]]; then
-      DIAG_HINT="adapter timed out (exit=124)"
-    elif [[ "$ADAPTER_EXIT" -eq 137 ]]; then
-      DIAG_HINT="killed by SIGKILL/OOM (exit=137)"
-    elif [[ "$ADAPTER_EXIT" -eq 143 ]]; then
-      DIAG_HINT="terminated by SIGTERM (exit=143)"
-    fi
-    DEADMAN_REASON="${DEADMAN_REASON}
-
-Diagnostics: run log was empty (${DIAG_HINT}, adapter=${ADAPTER:-unknown}, harness=${WORKER_HARNESS})."
+    case "$ADAPTER_EXIT" in
+      124) DIAG_HINT="adapter timed out (exit=124)" ;;
+      137) DIAG_HINT="killed by SIGKILL/OOM (exit=137)" ;;
+      143) DIAG_HINT="terminated by SIGTERM (exit=143)" ;;
+      *) DIAG_HINT="exit_code=${ADAPTER_EXIT}" ;;
+    esac
+    DEADMAN_REASON="${DEADMAN_REASON}"$'\n\n'"Diagnostics: run log was empty (${DIAG_HINT}, adapter=${ADAPTER:-unknown}, harness=${WORKER_HARNESS})."
   fi
   "$BOARD_CLI" block "$CARD_ID" ${RUN_ID:+--run-id "$RUN_ID"} \
     --kind transient \
@@ -534,15 +546,13 @@ Diagnostics: run log was empty (${DIAG_HINT}, adapter=${ADAPTER:-unknown}, harne
   FINAL_STATUS="blocked"
 fi
 
-"$BOARD_CLI" --json worker-heartbeat \
-  --worker-id "$WORKER_ID" --hostname "$HOST_SHORT" --harness "$WORKER_HARNESS" \
-  --roles "$WORKER_ROLES" --fallbacks "$WORKER_FALLBACKS" \
-  --status idle --last-action "Finished ${CARD_ID} -> ${FINAL_STATUS:-unknown}" \
-  --mem-avail-mb "$(get_mem_avail_mb)" --meta-json "$WORKER_META_JSON" >/dev/null 2>&1 || true
+MEM_MB="$(get_mem_avail_mb)"
+send_heartbeat idle --last-action "Finished ${CARD_ID} -> ${FINAL_STATUS:-unknown}" >/dev/null || true
 
   if [[ -n "${PROMPT_FILE:-}" ]]; then
     rm -f "$PROMPT_FILE"
     PROMPT_FILE=""
   fi
+  teardown_card_worktree
   CARDS_PROCESSED=$((CARDS_PROCESSED + 1))
 done

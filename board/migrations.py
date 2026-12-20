@@ -107,6 +107,8 @@ BUILTIN_HARNESSES: List[Tuple[str, str, str, str, str, str]] = [
     ("aider", "Aider (CLI)", "cli", "aider", "aider", "Open-source git-native terminal pair programmer. Pulls tasks via adapters/aider.sh."),
     ("opencode", "OpenCode (CLI)", "cli", "opencode", "opencode", "Open-source BYO-key terminal coding agent. Pulls tasks via adapters/opencode.sh."),
     ("muse", "Muse (CLI / Autonomous)", "cli", "muse", "muse", "Persistent CLI/bot worker. Pulls tasks via adapters/muse.sh or direct CLI."),
+    ("grok", "Grok Build (CLI)", "cli", "grok", "grok", "xAI terminal coding agent. Pulls tasks via adapters/grok.sh with model/effort tier routing."),
+    ("openclaw", "OpenClaw (CLI / Autonomous)", "cli", "custom", "openclaw", "Multi-model autonomous workflow runtime connecting via adapters/custom.sh or MCP."),
     ("hermes", "Hermes Agent (CLI)", "cli", "custom", "hermes", "Autonomous terminal coding and research agent running via custom adapter or CLI."),
     ("custom", "Custom CLI / Script", "cli", "custom", "", "Any executable CLI agent or shell script via CUSTOM_AGENT_CMD in adapters/custom.sh."),
     # GUI / IDE Agents
@@ -116,11 +118,13 @@ BUILTIN_HARNESSES: List[Tuple[str, str, str, str, str, str]] = [
     ("cline", "Cline / Roo Code (VS Code / JetBrains)", "gui", "mcp", "", "Open-source editor agent extension. Connects via local stdio MCP or Streamable HTTP."),
     ("copilot-ide", "GitHub Copilot (IDE)", "gui", "mcp", "", "VS Code / JetBrains agent mode via .vscode/mcp.json (local stdio or Streamable HTTP)."),
     ("agy-ide", "Antigravity IDE / App", "gui", "mcp", "", "Antigravity desktop/IDE surface via local stdio MCP or Streamable HTTP."),
+    ("t3-code", "T3 Code (GUI / Orchestrator)", "gui", "mcp", "", "Open-source multi-CLI control plane connecting via local stdio MCP or Streamable HTTP."),
     # Cloud / Hosted Agents
     ("claude-duet", "Claude Duet / Web / Mobile (claude.ai)", "cloud", "mcp-http", "", "Cloud-hosted Claude surface. Requires HTTPS /mcp endpoint (Cloudflare Tunnel / Funnel) using OAuth 2.1."),
     ("devin", "Devin (Cognition Cloud)", "cloud", "mcp-http", "", "Cloud autonomous software engineer. Connects over HTTPS to /mcp with a scoped Bearer token."),
     ("codex-web", "OpenAI Codex Web / ChatGPT", "cloud", "mcp-http", "", "Hosted OpenAI agent surface. Connects over HTTPS to /mcp with OAuth 2.1 or Bearer auth."),
     ("copilot-cloud", "GitHub Copilot Coding Agent (Cloud)", "cloud", "mcp-http", "", "Cloud GitHub agent. Connects over HTTPS to /mcp with a scoped Bearer token."),
+    ("grokbot", "Grok Bot (Cloud VM)", "cloud", "mcp-http", "", "Persistent cloud agent VM connecting over HTTPS to /mcp with a scoped Bearer token."),
 ]
 
 
@@ -345,6 +349,19 @@ def _m12_notification_channels(conn: sqlite3.Connection, _schema_path: Path = DE
     )
 
 
+def _m13_swarms_tiers_and_security(conn: sqlite3.Connection, _schema_path: Path = DEFAULT_SCHEMA_PATH) -> None:
+    """Apply v13 swarm/tier/security schema changes and seed new built-in harnesses."""
+    from board.security import apply_migration_v13
+    apply_migration_v13(conn)
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='harnesses'").fetchone():
+        now = int(time.time())
+        conn.executemany(
+            "INSERT OR IGNORE INTO harnesses(id, name, agent_type, adapter, default_cmd, description, default_env_json, builtin, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, '{}', 1, ?, ?)",
+            [(*h, now, now) for h in BUILTIN_HARNESSES],
+        )
+
+
 MIGRATIONS: List[Tuple[int, str, Callable[..., None]]] = [
     (1, "baseline_schema", _m1_baseline),
     (2, "workers_agent_type_column", _m2_workers_agent_type),
@@ -358,6 +375,7 @@ MIGRATIONS: List[Tuple[int, str, Callable[..., None]]] = [
     (10, "tasks_import_key", _m10_tasks_import_key),
     (11, "dependencies_and_schedules", _m11_dependencies_and_schedules),
     (12, "notification_channels", _m12_notification_channels),
+    (13, "swarms_tiers_and_security", _m13_swarms_tiers_and_security),
 ]
 
 

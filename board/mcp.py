@@ -18,302 +18,33 @@ Provenance:
 
 from __future__ import annotations
 
-import base64
-import hashlib
-import html
 import json
-import secrets
-import time
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urlencode, urlparse
+from typing import Any, Dict, List, Optional
 
 from board import __version__
-from board.store import BoardError, BoardStore
-from board.tokens import (
-    authorized_for_role,
-    authorized_to_read,
-    get_token_by_prefix,
-    is_advisor,
-    reads_all_lanes,
-    resolve_token,
-    token_prefix_active,
-    touch_token_usage,
+from board.oauth import (  # noqa: F401
+    ACCESS_TTL_SEC,
+    CODE_TTL_SEC,
+    REFRESH_TTL_SEC,
+    _OAUTH_CLIENTS,
+    _OAUTH_TOKENS,
+    _PENDING_CODES,
+    _as_agent_identity,
+    _hash_oauth,
+    _is_valid_redirect_uri,
+    _pkce_s256,
+    handle_oauth_authorize_post,
+    handle_oauth_token_post,
+    oauth_authorization_server,
+    oauth_protected_resource,
+    register_oauth_client,
+    render_consent_html,
+    resolve_mcp_identity,
 )
+from board.store import BoardError, BoardStore
+from board.tokens import authorized_for_role, authorized_to_read, is_advisor, reads_all_lanes
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
-CODE_TTL_SEC = 300
-ACCESS_TTL_SEC = 86400
-REFRESH_TTL_SEC = 90 * 86400
-
-_PENDING_CODES: Dict[str, Dict[str, Any]] = {}
-_OAUTH_TOKENS: Dict[str, Dict[str, Any]] = {}
-_OAUTH_CLIENTS: Dict[str, Dict[str, Any]] = {}
-
-
-def _hash_oauth(tok: str) -> str:
-    return hashlib.sha256(tok.encode("utf-8")).hexdigest()
-
-
-def _pkce_s256(verifier: str) -> str:
-    digest = hashlib.sha256(verifier.encode("ascii")).digest()
-    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
-
-
-def resolve_mcp_identity(
-    auth_header: Optional[str],
-    tokens_path: Path | str | None,
-    store: Optional[BoardStore] = None,
-) -> Optional[Dict[str, Any]]:
-    """Resolve either a static `abt_*` token or an OAuth 2.1 access token."""
-    if not auth_header:
-        return None
-    tok = auth_header.strip()
-    if tok.lower().startswith("bearer "):
-        tok = tok[7:].strip()
-    if not tok:
-        return None
-    if tok.startswith("abo_"):
-        rec: Optional[Dict[str, Any]] = None
-        if store is not None:
-            rec = store.lookup_oauth_access(_hash_oauth(tok))
-        if rec is None:
-            mem = _OAUTH_TOKENS.get(tok)
-            if mem and mem["expires_at"] >= time.time():
-                rec = {"identity": mem["identity"], "parent_prefix": mem["identity"].get("prefix", "")}
-            elif mem:
-                _OAUTH_TOKENS.pop(tok, None)
-        if not rec:
-            return None
-        parent_prefix = rec.get("parent_prefix") or rec["identity"].get("prefix", "")
-        if parent_prefix and tokens_path is not None:
-            live_ident = get_token_by_prefix(parent_prefix, tokens_path)
-            if live_ident is None:
-                if store is not None:
-                    store.revoke_oauth_by_parent_prefix(parent_prefix)
-                _OAUTH_TOKENS.pop(tok, None)
-                return None
-            touch_token_usage(parent_prefix, tokens_path)
-            return _as_agent_identity(live_ident, via="oauth")
-        return _as_agent_identity(dict(rec["identity"]), via="oauth")
-    return resolve_token(tok, tokens_path)
-
-
-def _as_agent_identity(identity: Dict[str, Any], via: str) -> Dict[str, Any]:
-    """Strip the human approver capability from an identity reached through an agent channel.
-
-    OAuth access tokens are how hosted assistants (Claude, ChatGPT, Codex Web...) hold
-    a board connection, and MCP is how every assistant talks to the board. Neither is
-    a person, so neither may approve gate work, even when a human token authorised the
-    connection in the first place.
-    """
-    out = dict(identity)
-    out["human"] = False
-    out["via"] = via
-    return out
-
-
-def oauth_protected_resource(base_url: str) -> Dict[str, Any]:
-    base = base_url.rstrip("/")
-    return {
-        "resource": f"{base}/mcp",
-        "authorization_servers": [base],
-        "bearer_methods_supported": ["header"],
-    }
-
-
-def oauth_authorization_server(base_url: str) -> Dict[str, Any]:
-    base = base_url.rstrip("/")
-    return {
-        "issuer": base,
-        "authorization_endpoint": f"{base}/oauth/authorize",
-        "token_endpoint": f"{base}/oauth/token",
-        "registration_endpoint": f"{base}/oauth/register",
-        "response_types_supported": ["code"],
-        "grant_types_supported": ["authorization_code", "refresh_token"],
-        "code_challenge_methods_supported": ["S256"],
-        "token_endpoint_auth_methods_supported": ["none"],
-    }
-
-
-def register_oauth_client(body: Dict[str, Any], store: Optional[BoardStore] = None) -> Dict[str, Any]:
-    client_id = "ab_cli_" + secrets.token_hex(12)
-    client_name = str(body.get("client_name") or "MCP Client")[:120]
-    redirects = [str(u) for u in (body.get("redirect_uris") or []) if str(u).strip()]
-    if store is not None:
-        store.save_oauth_client(client_id, client_name, redirects)
-    rec = {
-        "client_id": client_id,
-        "client_name": client_name,
-        "redirect_uris": redirects,
-        "token_endpoint_auth_method": "none",
-        "grant_types": ["authorization_code", "refresh_token"],
-        "response_types": ["code"],
-    }
-    _OAUTH_CLIENTS[client_id] = rec
-    return rec
-
-
-def render_consent_html(params: Dict[str, str], error: str = "") -> str:
-    err_html = f'<p style="color:#ef4444;font-weight:600">{html.escape(error)}</p>' if error else ""
-    hidden = "".join(
-        f'<input type="hidden" name="{html.escape(k)}" value="{html.escape(v)}">'
-        for k, v in params.items()
-        if k in ("client_id", "redirect_uri", "state", "code_challenge", "code_challenge_method", "response_type")
-    )
-    return f"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Authorize Agent Board MCP</title>
-<style>
-body{{font-family:system-ui,sans-serif;background:#0b1120;color:#f8fafc;display:grid;place-items:center;min-height:100vh;margin:0;padding:1rem}}
-.box{{max-width:440px;width:100%;background:#111827;border:1px solid #334155;border-radius:14px;padding:1.5rem}}
-h1{{margin:0 0 .5rem;font-size:1.15rem}} p{{color:#94a3b8;font-size:.9rem;line-height:1.45}}
-label{{display:block;font-size:.82rem;font-weight:600;margin:1rem 0 .35rem}}
-input[type=password]{{width:100%;box-sizing:border-box;padding:.6rem;border-radius:8px;border:1px solid #334155;background:#0b1120;color:#f8fafc;font-family:monospace}}
-button{{margin-top:1rem;width:100%;padding:.65rem;border:0;border-radius:8px;background:#38bdf8;color:#0b1120;font-weight:700;cursor:pointer}}
-</style></head><body><div class="box">
-<h1>Authorize Agent Board MCP</h1>
-<p>Paste an issued scoped board token (<code>abt_...</code>) to grant this MCP client access under that token's exact role and permissions.</p>
-{err_html}
-<form method="POST" action="/oauth/authorize">{hidden}
-<label for="token">Board Lane Token</label>
-<input id="token" name="board_token" type="password" placeholder="abt_..." required autofocus>
-<button type="submit">Approve &amp; Connect</button>
-</form></div></body></html>"""
-
-
-def _is_valid_redirect_uri(redirect_uri: str, client_id: str = "", store: Optional[BoardStore] = None) -> bool:
-    if not redirect_uri or any(ch.isspace() for ch in redirect_uri):
-        return False
-    parsed = urlparse(redirect_uri)
-    scheme = parsed.scheme.lower()
-    if scheme == "https":
-        valid_origin = bool(parsed.netloc)
-    elif scheme == "http":
-        valid_origin = parsed.hostname in ("localhost", "127.0.0.1", "::1")
-    else:
-        valid_origin = False
-    if not valid_origin:
-        return False
-    if client_id:
-        client_rec = store.get_oauth_client(client_id) if store is not None else None
-        if client_rec is None:
-            client_rec = _OAUTH_CLIENTS.get(client_id)
-        if client_rec is not None:
-            registered = client_rec.get("redirect_uris") or []
-            if registered and redirect_uri not in registered:
-                return False
-    return True
-
-
-def handle_oauth_authorize_post(
-    form: Dict[str, str],
-    tokens_path: Path | str | None,
-    store: Optional[BoardStore] = None,
-) -> Tuple[int, str, Optional[str]]:
-    """Returns (http_status, body_or_redirect_url, content_type_if_html)."""
-    identity = resolve_token(form.get("board_token"), tokens_path)
-    if not identity:
-        return 401, render_consent_html(form, "Invalid board token. Check your abt_... secret and try again."), "text/html; charset=utf-8"
-
-    redirect_uri = form.get("redirect_uri", "")
-    client_id = form.get("client_id", "")
-    if not _is_valid_redirect_uri(redirect_uri, client_id=client_id, store=store):
-        return 400, render_consent_html(form, "Invalid redirect_uri."), "text/html; charset=utf-8"
-
-    code = "abc_" + secrets.token_hex(20)
-    _PENDING_CODES[code] = {
-        "identity": identity,
-        "client_id": client_id,
-        "redirect_uri": redirect_uri,
-        "code_challenge": form.get("code_challenge", ""),
-        "expires_at": time.time() + CODE_TTL_SEC,
-    }
-    qs = {"code": code}
-    if form.get("state"):
-        qs["state"] = form["state"]
-    sep = "&" if "?" in redirect_uri else "?"
-    return 302, f"{redirect_uri}{sep}{urlencode(qs)}", None
-
-
-def handle_oauth_token_post(
-    form: Dict[str, str],
-    tokens_path: Path | str | None = None,
-    store: Optional[BoardStore] = None,
-) -> Tuple[int, Dict[str, Any]]:
-    grant_type = form.get("grant_type") or "authorization_code"
-    now = int(time.time())
-    if grant_type == "refresh_token":
-        if store is None:
-            return 400, {"error": "invalid_grant", "error_description": "Refresh token store unavailable."}
-        raw_refresh = form.get("refresh_token", "")
-        if not raw_refresh.startswith("abr_"):
-            return 400, {"error": "invalid_grant", "error_description": "Invalid refresh token."}
-        old_hash = _hash_oauth(raw_refresh)
-        existing = store.lookup_oauth_refresh(old_hash)
-        if not existing:
-            return 400, {"error": "invalid_grant", "error_description": "Refresh token invalid or expired."}
-        parent_prefix = existing.get("parent_prefix") or existing["identity"].get("prefix", "")
-        if parent_prefix and tokens_path is not None and not token_prefix_active(parent_prefix, tokens_path):
-            store.revoke_oauth_by_parent_prefix(parent_prefix)
-            return 400, {"error": "invalid_grant", "error_description": "Parent token has been revoked."}
-        new_access = "abo_" + secrets.token_hex(24)
-        new_refresh = "abr_" + secrets.token_hex(24)
-        rotated = store.rotate_oauth_refresh(
-            old_refresh_hash=old_hash,
-            new_access_hash=_hash_oauth(new_access),
-            new_refresh_hash=_hash_oauth(new_refresh),
-            new_access_exp=now + ACCESS_TTL_SEC,
-            new_refresh_exp=now + REFRESH_TTL_SEC,
-            client_id=form.get("client_id", ""),
-        )
-        if not rotated:
-            return 400, {"error": "invalid_grant", "error_description": "Refresh token invalid, expired, or client_id mismatch."}
-        return 200, {
-            "access_token": new_access,
-            "refresh_token": new_refresh,
-            "token_type": "Bearer",
-            "expires_in": ACCESS_TTL_SEC,
-        }
-
-    if grant_type != "authorization_code":
-        return 400, {"error": "unsupported_grant_type", "error_description": "Supported grants: authorization_code, refresh_token."}
-    code = form.get("code", "")
-    rec = _PENDING_CODES.pop(code, None)
-    if not rec or rec["expires_at"] < time.time():
-        return 400, {"error": "invalid_grant", "error_description": "Authorization code invalid or expired."}
-    if form.get("client_id") and rec["client_id"] and form["client_id"] != rec["client_id"]:
-        return 400, {"error": "invalid_grant", "error_description": "client_id mismatch."}
-    if form.get("redirect_uri") and form["redirect_uri"] != rec["redirect_uri"]:
-        return 400, {"error": "invalid_grant", "error_description": "redirect_uri mismatch."}
-    if rec["code_challenge"]:
-        verifier = form.get("code_verifier", "")
-        if not verifier or _pkce_s256(verifier) != rec["code_challenge"]:
-            return 400, {"error": "invalid_grant", "error_description": "PKCE verification failed."}
-
-    access_token = "abo_" + secrets.token_hex(24)
-    refresh_token = "abr_" + secrets.token_hex(24)
-    if store is not None:
-        store.save_oauth_session(
-            access_hash=_hash_oauth(access_token),
-            refresh_hash=_hash_oauth(refresh_token),
-            client_id=rec["client_id"],
-            parent_prefix=str(rec["identity"].get("prefix") or ""),
-            identity=rec["identity"],
-            access_expires_at=now + ACCESS_TTL_SEC,
-            refresh_expires_at=now + REFRESH_TTL_SEC,
-        )
-    else:
-        _OAUTH_TOKENS[access_token] = {
-            "identity": rec["identity"],
-            "expires_at": time.time() + ACCESS_TTL_SEC,
-        }
-    return 200, {
-        "access_token": access_token,
-        "refresh_token": refresh_token,
-        "token_type": "Bearer",
-        "expires_in": ACCESS_TTL_SEC,
-    }
 
 
 # Tools an advisor token may call: reads, plus commenting. Everything else is refused.
@@ -404,8 +135,29 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                     "items": {"type": "string"},
                     "description": "Optional upstream task IDs that must finish (done/archived) before this card becomes claimable.",
                 },
+                "parent_id": {"type": "string", "description": "Optional parent task ID for subtask hierarchy."},
+                "model_tier": {"type": "string", "enum": ["auto", "fast", "standard", "deep"], "default": "auto"},
+                "thinking_level": {"type": "string", "enum": ["auto", "low", "medium", "high"], "default": "auto"},
             },
             "required": ["title"],
+        },
+    },
+    {
+        "name": "board_swarm",
+        "description": "Spawn a parent goal card (or attach to parent_id), parallel child subtasks, and an optional synthesis card.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "parent_id": {"type": "string"},
+                "title": {"type": "string"},
+                "body": {"type": "string"},
+                "role": {"type": "string", "default": "general"},
+                "priority": {"type": "integer", "minimum": 0, "maximum": 5, "default": 3},
+                "repo": {"type": "string"},
+                "subtasks": {"type": "array", "items": {"type": "object"}},
+                "synthesis": {"type": "object"},
+            },
+            "required": ["subtasks"],
         },
     },
     {
@@ -607,6 +359,10 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 "tier": {"type": "string", "enum": ["silent", "notify", "pair", "gate"]},
                 "acceptance": {"type": "string"},
                 "repo": {"type": "string"},
+                "branch_name": {"type": "string"},
+                "parent_id": {"type": "string"},
+                "model_tier": {"type": "string", "enum": ["auto", "fast", "standard", "deep"]},
+                "thinking_level": {"type": "string", "enum": ["auto", "low", "medium", "high"]},
                 "agent_type": {"type": "string"},
                 "assigned_worker": {"type": "string"},
                 "depends_on": {"type": "array", "items": {"type": "string"}},
@@ -646,6 +402,8 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 "role": {"type": "string", "default": "general"},
                 "tier": {"type": "string", "enum": ["silent", "notify", "pair", "gate"], "default": "notify"},
                 "priority": {"type": "integer", "minimum": 0, "maximum": 5, "default": 1},
+                "model_tier": {"type": "string", "enum": ["auto", "fast", "standard", "deep"], "default": "auto"},
+                "thinking_level": {"type": "string", "enum": ["auto", "low", "medium", "high"], "default": "auto"},
                 "skip_if_open": {"type": "boolean", "default": True},
             },
             "required": ["name", "cadence", "title_template"],
@@ -733,6 +491,43 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
             assigned_worker=str(args.get("assigned_worker") or ""),
             reviewer_type=str(args.get("reviewer_type") or ""),
             depends_on=args.get("depends_on"),
+            parent_id=str(args["parent_id"]) if args.get("parent_id") is not None else None,
+            model_tier=str(args.get("model_tier") or "auto"),
+            thinking_level=str(args.get("thinking_level") or "auto"),
+        )
+
+    if name == "board_swarm":
+        pid = str(args.get("parent_id") or "").strip() or None
+        if pid:
+            parent_role = store.get_task_detail(pid)["task"]["role"]
+            if not authorized_for_role(identity, parent_role):
+                raise BoardError("Token not authorized for this parent task's role.", 403)
+        else:
+            parent_role = str(args.get("role") or identity.get("role") or "general")
+            if not (authorized_for_role(identity, parent_role) or authorized_for_role(identity, store.resolve_lane(parent_role))):
+                raise BoardError(f"Token not authorized to spawn swarm in role '{parent_role}'.", 403)
+        subtasks = args.get("subtasks")
+        if isinstance(subtasks, list):
+            for st in subtasks:
+                if isinstance(st, dict):
+                    sr = str(st.get("role") or "").strip() or parent_role
+                    if not (authorized_for_role(identity, sr) or authorized_for_role(identity, store.resolve_lane(sr))):
+                        raise BoardError(f"Token not authorized to create subtask in role '{sr}'.", 403)
+        synthesis = args.get("synthesis")
+        if isinstance(synthesis, dict):
+            syn_r = str(synthesis.get("role") or "").strip() or parent_role
+            if not (authorized_for_role(identity, syn_r) or authorized_for_role(identity, store.resolve_lane(syn_r))):
+                raise BoardError(f"Token not authorized to create synthesis task in role '{syn_r}'.", 403)
+        return store.spawn_swarm(
+            parent_id=pid,
+            title=str(args.get("title") or ""),
+            body=str(args.get("body") or ""),
+            role=parent_role,
+            priority=_mcp_int(args.get("priority"), 3, "priority"),
+            repo=str(args.get("repo") or ""),
+            subtasks=subtasks,
+            synthesis=synthesis,
+            created_by=author,
         )
 
     if name == "board_assign":
@@ -889,6 +684,11 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
             tier=str(args["tier"]) if args.get("tier") is not None else None,
             acceptance=str(args["acceptance"]) if args.get("acceptance") is not None else None,
             repo=str(args["repo"]) if args.get("repo") is not None else None,
+            branch_name=str(args["branch_name"]) if args.get("branch_name") is not None else None,
+            parent_id=str(args["parent_id"]) if args.get("parent_id") is not None else None,
+            has_parent_id=("parent_id" in args),
+            model_tier=str(args["model_tier"]) if args.get("model_tier") is not None else None,
+            thinking_level=str(args["thinking_level"]) if args.get("thinking_level") is not None else None,
             assigned_harness=str(args["agent_type"]) if args.get("agent_type") is not None else None,
             assigned_worker=str(args["assigned_worker"]) if args.get("assigned_worker") is not None else None,
             depends_on=args.get("depends_on"),
@@ -928,6 +728,8 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
             role=str(args.get("role") or "general"),
             tier=str(args.get("tier") or "notify"),
             priority=_mcp_int(args.get("priority"), 1, "priority"),
+            model_tier=str(args.get("model_tier") or "auto"),
+            thinking_level=str(args.get("thinking_level") or "auto"),
             skip_if_open=bool(args.get("skip_if_open", True)),
             created_by=author,
         )

@@ -157,7 +157,10 @@ class TestWorkersJoinCodeAndUx(unittest.TestCase):
 
     def test_frontend_uses_chip_pickers_mobile_tables_and_join_code_action(self) -> None:
         html_txt = (REPO_DIR / "board" / "web" / "index.html").read_text(encoding="utf-8")
+        app_js_txt = (REPO_DIR / "board" / "web" / "app.js").read_text(encoding="utf-8")
+        swarms_js_txt = (REPO_DIR / "board" / "web" / "swarms.js").read_text(encoding="utf-8")
         css_txt = (REPO_DIR / "board" / "web" / "app.css").read_text(encoding="utf-8")
+        combined_ui = html_txt + "\n" + app_js_txt + "\n" + swarms_js_txt
         self.assertIn('<link rel="stylesheet" href="/app.css">', html_txt)
         self.assertIn('<datalist id="lanes-datalist"></datalist>', html_txt)
         for field_id in ("ew-roles", "ew-fallbacks", "et-roles", "aw-roles", "jc-roles", "jc-fallbacks", "ae-roles", "ae-fallbacks"):
@@ -173,9 +176,13 @@ class TestWorkersJoinCodeAndUx(unittest.TestCase):
             "setup-status-card",
             "schedules-card",
         ):
-            self.assertIn(needle, html_txt)
+            self.assertIn(needle, combined_ui)
         st_css, _ = _http_raw(f"{self.base}/app.css")
         self.assertEqual(st_css, 200)
+        st_app, _ = _http_raw(f"{self.base}/app.js")
+        self.assertEqual(st_app, 200)
+        st_swarms, _ = _http_raw(f"{self.base}/swarms.js")
+        self.assertEqual(st_swarms, 200)
 
 
 if __name__ == "__main__":

@@ -187,6 +187,21 @@ def find_newly_unblocked_conn(conn: sqlite3.Connection, completed_task_id: str) 
     return [{"id": str(r["id"]), "title": str(r["title"]), "role": str(r["role"])} for r in rows]
 
 
+def _creates_parent_cycle(conn: sqlite3.Connection, task_id: str, candidate_parent_id: str) -> bool:
+    """Return True if assigning candidate_parent_id as task_id's parent creates a cycle."""
+    cur: Optional[str] = candidate_parent_id
+    visited = set()
+    while cur:
+        if cur == task_id:
+            return True
+        if cur in visited:
+            return False
+        visited.add(cur)
+        row = conn.execute("SELECT parent_id FROM tasks WHERE id=?", (cur,)).fetchone()
+        cur = str(row[0]) if row and row[0] else None
+    return False
+
+
 def update_task_conn(
     store: Any,
     conn: sqlite3.Connection,
@@ -199,6 +214,11 @@ def update_task_conn(
     tier: Optional[str] = None,
     acceptance: Optional[str] = None,
     repo: Optional[str] = None,
+    branch_name: Optional[str] = None,
+    parent_id: Optional[str] = None,
+    has_parent_id: bool = False,
+    model_tier: Optional[str] = None,
+    thinking_level: Optional[str] = None,
     assigned_harness: Optional[str] = None,
     assigned_worker: Optional[str] = None,
     depends_on: Any = None,
@@ -208,6 +228,7 @@ def update_task_conn(
 ) -> Dict[str, Any]:
     """Update editable fields, lane routing, and dependencies with gate-approval safety."""
     from board.store import BoardError, VALID_TIERS
+    from board.swarms import normalize_model_tier, normalize_thinking_level
 
     row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
     if not row:
@@ -269,6 +290,39 @@ def update_task_conn(
         new_repo = repo.strip()
         changes.append(f"repo -> {new_repo or '(none)'}")
 
+    new_branch = str(row["branch_name"] or "")
+    if branch_name is not None and branch_name.strip() != new_branch:
+        new_branch = branch_name.strip()
+        changes.append(f"branch -> {new_branch or '(none)'}")
+
+    new_parent_id = row["parent_id"] if "parent_id" in row.keys() else None
+    if has_parent_id:
+        p_clean = (parent_id or "").strip() or None
+        if p_clean == task_id:
+            raise BoardError("A task cannot be its own parent.", 400)
+        if p_clean is not None:
+            if not conn.execute("SELECT 1 FROM tasks WHERE id=?", (p_clean,)).fetchone():
+                raise BoardError(f"Parent task '{p_clean}' not found.", 404)
+            if _creates_parent_cycle(conn, task_id, p_clean):
+                raise BoardError("Parent update rejected: creates a circular parent cycle.", 400)
+        if p_clean != new_parent_id:
+            new_parent_id = p_clean
+            changes.append(f"parent -> {new_parent_id or '(none)'}")
+
+    new_model_tier = str(row["model_tier"] or "auto") if "model_tier" in row.keys() else "auto"
+    if model_tier is not None:
+        mt_clean = normalize_model_tier(model_tier)
+        if mt_clean != new_model_tier:
+            changes.append(f"model_tier {new_model_tier} -> {mt_clean}")
+            new_model_tier = mt_clean
+
+    new_thinking = str(row["thinking_level"] or "auto") if "thinking_level" in row.keys() else "auto"
+    if thinking_level is not None:
+        tl_clean = normalize_thinking_level(thinking_level)
+        if tl_clean != new_thinking:
+            changes.append(f"thinking_level {new_thinking} -> {tl_clean}")
+            new_thinking = tl_clean
+
     cur_h = str(row["assigned_harness"] or "")
     cur_w = str(row["assigned_worker"] or "")
     new_h, new_w = cur_h, cur_w
@@ -302,8 +356,9 @@ def update_task_conn(
         changes.append(f"depends_on -> {', '.join(dep_ids) if dep_ids else '(none)'}")
 
     conn.execute(
-        "UPDATE tasks SET role=?, title=?, body=?, priority=?, tier=?, acceptance=?, repo=?, "
-        "assigned_harness=?, assigned_worker=?, approved_by=?, approved_at=?, updated_at=? WHERE id=?",
+        "UPDATE tasks SET role=?, title=?, body=?, priority=?, tier=?, acceptance=?, repo=?, branch_name=?, "
+        "parent_id=?, model_tier=?, thinking_level=?, assigned_harness=?, assigned_worker=?, "
+        "approved_by=?, approved_at=?, updated_at=? WHERE id=?",
         (
             new_role,
             new_title,
@@ -312,6 +367,10 @@ def update_task_conn(
             new_tier,
             new_acceptance,
             new_repo,
+            new_branch,
+            new_parent_id,
+            new_model_tier,
+            new_thinking,
             new_h or None,
             new_w or None,
             new_approved_by,

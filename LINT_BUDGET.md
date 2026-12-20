@@ -8,32 +8,71 @@ This file tracks current size baselines and soft ceilings so `agent-board` stays
 - New modules should stay under **600 lines** (Python) or **350 lines** (shell).
 - Zero third-party runtime dependencies; keep `board/` stdlib-only.
 
-## Current Baseline & Ceilings (2026-12-19)
+## Current Baseline & Ceilings (2026-12-20)
+
+### Backend (`board/`)
 
 | File | Current Lines | Soft Ceiling | Status |
 |---|---|---|---|
-| `board/web/index.html` | ~3,812 | 4,000 | Watch (`app.css` in v0.9.0; `notifications.js` in v0.10.0 P1) |
-| `board/web/app.css` | ~445 | 600 | OK |
-| `board/web/notifications.js` | ~333 | 600 | OK |
-| `board/store.py` | ~3,084 | 3,100 | Refactor Watch (planned split by domain) |
-| `board/cli.py` | ~1,816 | 1,850 | Watch |
-| `board/server.py` | ~1,579 | 1,600 | Refactor Watch (split routes by domain in v0.10.0) |
-| `board/discovery.py` | ~1,030 | 1,100 | OK |
-| `board/mcp.py` | ~1,005 | 1,050 | Watch (split OAuth/tools in v0.10.0) |
-| `board/tokens.py` | ~643 | 750 | OK |
-| `board/today.py` | ~516 | 600 | OK |
-| `scripts/agent-worker.sh` | ~545 | 580 | OK |
-| `board/migrations.py` | ~470 | 500 | OK |
-| `board/schedules.py` | ~419 | 600 | OK |
-| `board/notification_adapters.py` | ~409 | 600 | OK |
-| `board/notifications.py` | ~408 | 600 | OK |
-| `board/workflows.py` | ~388 | 600 | OK |
-| `board/importer.py` | ~291 | 450 | OK |
-| `board/backup.py` | ~220 | 400 | OK |
-| `board/public_check.py` | ~189 | 350 | OK |
-| `board/demo.py` | ~180 | 350 | OK |
-| `board/notification_routes.py` | ~179 | 350 | OK |
-| `board/updater.py` | ~174 | 350 | OK |
-| `board/mcp_stdio.py` | ~120 | 300 | OK |
-| `board/webhooks.py` | ~119 | 250 | OK |
-| `adapters/*.sh` | 9–45 each | 120 each | OK |
+| `board/store.py` | 2,452 | 2,600 | Watch (split `catalog_store` & `oauth_store` in v0.10.0) |
+| `board/cli.py` | 1,834 | 1,900 | Watch |
+| `board/server.py` | 1,401 | 1,500 | Watch (split `admin_routes` & `notification_routes` in v0.10.0) |
+| `board/discovery.py` | 1,038 | 1,100 | OK |
+| `board/mcp.py` | 807 | 900 | OK (split `oauth.py` in v0.10.0) |
+| `board/tokens.py` | 643 | 750 | OK |
+| `board/today.py` | 515 | 600 | OK |
+| `board/catalog_store.py` | 514 | 600 | OK |
+| `board/migrations.py` | 488 | 600 | OK |
+| `board/backup.py` | 487 | 600 | OK |
+| `board/swarms.py` | 460 | 600 | OK |
+| `board/workflows.py` | 447 | 600 | OK |
+| `board/schedules.py` | 437 | 600 | OK |
+| `board/admin_routes.py` | 414 | 600 | OK |
+| `board/notification_adapters.py` | 409 | 600 | OK |
+| `board/notifications.py` | 408 | 600 | OK |
+| `board/security.py` | 394 | 600 | OK |
+| `board/schema.sql` | 310 | 450 | OK |
+| `board/oauth.py` | 304 | 450 | OK |
+| `board/importer.py` | 291 | 450 | OK |
+| `board/oauth_store.py` | 200 | 350 | OK |
+| `board/public_check.py` | 189 | 350 | OK |
+| `board/demo.py` | 180 | 350 | OK |
+| `board/notification_routes.py` | 179 | 350 | OK |
+| `board/updater.py` | 174 | 350 | OK |
+| `board/mcp_stdio.py` | 120 | 300 | OK |
+| `board/webhooks.py` | 119 | 250 | OK |
+| `board/__init__.py` | 3 | 50 | OK |
+
+### Frontend (`board/web/`)
+
+| File | Current Lines | Soft Ceiling | Status |
+|---|---|---|---|
+| `board/web/app.js` | 2,695 | 2,800 | Refactor Watch (split out from `index.html` in v0.10.0) |
+| `board/web/index.html` | 1,281 | 1,500 | OK |
+| `board/web/app.css` | 445 | 600 | OK |
+| `board/web/notifications.js` | 333 | 600 | OK |
+| `board/web/swarms.js` | 263 | 600 | OK |
+
+### Scripts (`scripts/`)
+
+| File | Current Lines | Soft Ceiling | Status |
+|---|---|---|---|
+| `scripts/agent-worker.sh` | 558 | 600 | Watch |
+| `scripts/install-desk.sh` | 351 | 400 | OK |
+| `scripts/tunnel.sh` | 296 | 350 | OK |
+| `scripts/worker-worktree.sh` | 99 | 200 | OK |
+| `scripts/agent-board` | 15 | 60 | OK |
+| `scripts/agent-board-mcp` | 8 | 60 | OK |
+
+### Adapters (`adapters/`)
+
+| File | Current Lines | Soft Ceiling | Status |
+|---|---|---|---|
+| `adapters/grok.sh` | 63 | 120 | OK |
+| `adapters/agy.sh` | 60 | 120 | OK |
+| `adapters/claude.sh` | 26 | 120 | OK |
+| `adapters/aider.sh` | 22 | 120 | OK |
+| `adapters/codex.sh` | 22 | 120 | OK |
+| `adapters/opencode.sh` | 22 | 120 | OK |
+| `adapters/muse.sh` | 12 | 120 | OK |
+| `adapters/custom.sh` | 11 | 120 | OK |

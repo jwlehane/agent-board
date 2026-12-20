@@ -42,17 +42,23 @@ class TestWorkerAndScripts(unittest.TestCase):
     def test_frontend_js_syntax(self) -> None:
         if not shutil.which("node"):
             self.skipTest("node not installed")
+        js_files = sorted((REPO_DIR / "board/web").glob("*.js"))
+        self.assertGreaterEqual(len(js_files), 3)
+        for js_file in js_files:
+            res = subprocess.run(["node", "--check", str(js_file)], capture_output=True, text=True, check=False)
+            self.assertEqual(res.returncode, 0, f"node --check failed on {js_file.name}: {res.stderr}")
         html = (REPO_DIR / "board/web/index.html").read_text(encoding="utf-8")
-        m = re.search(r'<script type="module">(.*?)</script>', html, re.S)
-        self.assertIsNotNone(m)
-        with tempfile.NamedTemporaryFile(suffix=".mjs", mode="w", delete=False) as fh:
-            fh.write(m.group(1))
-            tmp_path = Path(fh.name)
-        try:
-            res = subprocess.run(["node", "--check", str(tmp_path)], capture_output=True, text=True, check=False)
-            self.assertEqual(res.returncode, 0, f"node --check failed: {res.stderr}")
-        finally:
-            tmp_path.unlink(missing_ok=True)
+        modules = list(re.finditer(r'<script type="module">(.*?)</script>', html, re.S))
+        self.assertGreaterEqual(len(modules), 1)
+        for m in modules:
+            with tempfile.NamedTemporaryFile(suffix=".mjs", mode="w", delete=False) as fh:
+                fh.write(m.group(1))
+                tmp_path = Path(fh.name)
+            try:
+                res = subprocess.run(["node", "--check", str(tmp_path)], capture_output=True, text=True, check=False)
+                self.assertEqual(res.returncode, 0, f"node --check failed: {res.stderr}")
+            finally:
+                tmp_path.unlink(missing_ok=True)
 
     def test_worker_end_to_end_complete_and_deadman_switch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -283,8 +289,9 @@ class TestWorkerAndScripts(unittest.TestCase):
             self.assertIn("high", argv2)
 
     def test_repo_hygiene_and_release_metadata(self) -> None:
-        self.assertEqual(__version__, "0.9.0")
+        self.assertEqual(__version__, "0.10.0")
         changelog = (REPO_DIR / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertIn("v0.10.0", changelog)
         self.assertIn("v0.9.0", changelog)
         self.assertIn("v0.8.0", changelog)
         self.assertIn("v0.7.0", changelog)

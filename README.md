@@ -17,7 +17,7 @@ When you use more than one AI tool—like Claude Code on your laptop, Cursor on 
 
 **Agent Board** fixes this by giving all of your AI assistants one shared Kanban board.
 
-- **Works with any AI tool:** Mix and match Claude, Antigravity, Codex, Cursor, Aider, OpenCode, Hermes, or custom shell scripts on the same project.
+- **Works with any AI tool:** Mix and match Claude, Antigravity, Codex, Grok, Cursor, T3 Code, Aider, OpenCode, OpenClaw, GrokBot, Hermes, or custom shell scripts on the same project.
 
 - **Zero extra packages:** Everything runs on the standard Python 3 library, SQLite, vanilla HTML/CSS/JS, and bash. There is no Node build step, Docker container, or external database to maintain.
 
@@ -73,9 +73,9 @@ You do not have to run every agent the same way. Pick the method that fits each 
 
 | Connection Type | How It Works | Great For | Network Setup |
 | :--- | :--- | :--- | :--- |
-| **CLI Pull-Workers** | A small timer pulls the next matching card and runs your agent CLI. | Claude Code CLI, Antigravity CLI (`agy`), Codex CLI, Aider, OpenCode, Muse, custom scripts | **No open ports** (worker reaches out over HTTP or Tailscale) |
-| **Local Editors & IDEs** | Your editor launches `agent-board-mcp` locally over standard input/output. | Claude Desktop, Cursor, Windsurf, Cline / Roo Code, VS Code Copilot, Antigravity IDE | **100% private** on localhost or Tailscale |
-| **Cloud & Mobile Apps** | Hosted assistants connect over HTTPS `/mcp` with OAuth 2.1 or a bearer token. | Claude Web / Mobile / Duet, ChatGPT / Codex Web, Devin, Copilot Cloud | **HTTPS tunnel** (Cloudflare Tunnel or Tailscale Funnel) |
+| **CLI Pull-Workers** | A small timer pulls the next matching card (optionally inside its own `--worktree` branch) and runs your agent CLI. | Claude Code CLI, Antigravity CLI (`agy`), Codex CLI, Grok CLI (`grok`), Aider, OpenCode, OpenClaw, Muse, custom scripts | **No open ports** (worker reaches out over HTTP or Tailscale) |
+| **Local Editors & IDEs** | Your editor launches `agent-board-mcp` locally over standard input/output. | Claude Desktop, Cursor, Windsurf, Cline / Roo Code, VS Code Copilot, Antigravity IDE, T3 Code | **100% private** on localhost or Tailscale |
+| **Cloud & Mobile Apps** | Hosted assistants connect over HTTPS `/mcp` with OAuth 2.1 or a bearer token. | Claude Web / Mobile / Duet, ChatGPT / Codex Web, Devin, Copilot Cloud, GrokBot | **HTTPS tunnel** (Cloudflare Tunnel or Tailscale Funnel) |
 
 ---
 
@@ -249,6 +249,12 @@ Importing is safe to repeat: each card remembers where it came from (the plan, l
 
 - **Automatic dead-man's switch:** If a worker script exits unexpectedly or its 15-minute lease runs out, the task automatically moves to `Blocked (transient)` instead of staying stuck in `Running`.
 
+- **Per-card git worktree isolation (`--worktree`):** Pass `--worktree` to `agent-worker.sh` (or set `"worktree": true` in `worker.json`) to run each claimed card in its own git worktree (`ab/<card_id>`), preserving any dirty or unpushed branches automatically.
+
+### Parallel Swarms & Model / Thinking Tiers
+
+Split a big task into parallel subtasks (`agent-board swarm`, **Spawn Swarm** in the Web UI, or MCP `board_swarm`) with an optional synthesis card that waits for all subtasks to finish. Each card or recurring schedule can also choose a **model tier** (`auto`, `fast`, `standard`, `deep`) and **thinking level** (`auto`, `low`, `medium`, `high`), automatically selecting matching `*_MODEL_{FAST,STANDARD,DEEP}` models and `--effort` flags in supported CLI adapters.
+
 ### Pair Cards: A Builder and a Reviewer Must Agree
 
 A `pair` card is finished by two different agents, not one. The builder does the work and hands it off; it cannot mark the card done. A second agent then reviews it and gives a verdict:
@@ -307,7 +313,9 @@ Cards in a lane nobody has defined still work; the board warns you. Set `AGENT_B
 
 - **Redacted diagnostics:** Run `agent-board doctor` to check Python, disk permissions (`0600`), local CLI tools, server health, and newer releases—without leaking secrets.
 
-- **Webhook alerts:** Set `AGENT_BOARD_WEBHOOK_URL` and optional `AGENT_BOARD_WEBHOOK_SECRET` to get signed HTTP notifications (`X-Agent-Board-Signature: sha256=<hex>`) whenever tasks move to `review`, `done`, `blocked`, `approved`, or `archived`.
+- **Push notifications & webhook alerts:** Connect **Telegram**, **Slack**, **Discord**, **ntfy**, or custom HMAC-signed HTTP webhooks (`X-Agent-Board-Signature: sha256=<hex>`) from **Workers → Push Notifications** or `agent-board notify` to get notified on `gate` approvals, reviews, blockers, unblocked dependencies, and stale cards. `AGENT_BOARD_WEBHOOK_URL` and `AGENT_BOARD_WEBHOOK_SECRET` continue to work out of the box.
+
+- **Security audit log & persistent enrollment:** Join codes and pending worker enrollments persist in SQLite across restarts, rate limits guard auth/enrollment endpoints, and an admin **Audit Log** (`GET /api/audit`) records redacted token, invite, and enrollment actions.
 
 ---
 
@@ -399,8 +407,10 @@ Pass `--url` and `--token` (or set `AGENT_BOARD_URL` and `AGENT_BOARD_TOKEN`) to
 | `AGENT_BOARD_NO_UPDATE_CHECK` | *(unset)* | Set to `1`, `true`, or `yes` to skip the daily GitHub release check |
 | `AGENT_BOARD_LOG_DIR` | `~/.local/state/agent-board/logs` | Folder for worker run logs (respects `XDG_STATE_HOME`) |
 | `MIN_MEM_MB` / `HEARTBEAT_SEC` | `512` / `240` | Minimum free RAM (MiB) before claiming work, and heartbeat interval (seconds) |
-| `AGY_SKIP_PERMISSIONS` / `CLAUDE_SKIP_PERMISSIONS` | `0` | Set to `1` in sandboxed workers to bypass interactive permission prompts |
-| `AGY_MODEL` / `AGY_EFFORT` | *(unset)* | Optional `--model` and `--effort` flags passed by `adapters/agy.sh` |
+| `AGY_SKIP_PERMISSIONS` / `CLAUDE_SKIP_PERMISSIONS` / `GROK_SKIP_PERMISSIONS` | `0` | Set to `1` in sandboxed workers to bypass interactive permission prompts |
+| `AGY_MODEL` / `AGY_EFFORT` / `GROK_MODEL` / `GROK_EFFORT` | *(unset)* | Optional model and effort flags (`auto`, `low`, `medium`, `high`) for `agy.sh` and `grok.sh` |
+| `*_MODEL_FAST` / `*_MODEL_STANDARD` / `*_MODEL_DEEP` | *(unset)* | Tier-mapped models for `AGY`, `CLAUDE`, `CODEX`, `AIDER`, `OPENCODE`, and `GROK` adapters |
+| `WORKER_USE_WORKTREE` / `WORKER_WORKTREE_ROOT` | `0` / `<repo>.worktrees` | Isolate each claimed card in a per-card git worktree (also `--worktree` or `worker.json` `"worktree"`) |
 | `AIDER_MODEL` / `MUSE_CMD` / `CUSTOM_AGENT_CMD` | *(unset)* | Adapter-specific model or command overrides |
 
 ---

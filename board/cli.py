@@ -51,6 +51,7 @@ from board.importer import parse_sprint_plan
 from board.migrations import run_migrations
 from board.notification_routes import add_notify_subparser, run_notify_cli
 from board.store import SCHEMA_PATH, BoardError, BoardStore, default_archive_days, default_db_path
+from board.swarms import add_swarm_subparsers, run_swarm_cli
 from board.tokens import (
     DEFAULT_INVITE_TTL_SEC,
     confirm_human_issuance,
@@ -792,6 +793,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="Agent type (harness id, e.g. claude, agy, codex): any available worker of this type may claim it",
     )
     sp_add.add_argument("--worker", default="", help="Specific worker id: only this worker may claim it")
+    sp_add.add_argument("--model-tier", default="auto", choices=["auto", "fast", "standard", "deep"])
+    sp_add.add_argument("--thinking", default="auto", choices=["auto", "low", "medium", "high"])
+    sp_add.add_argument("--parent", default=None, help="Optional parent task ID for subtask hierarchy")
+    sp_add.add_argument("--branch", default="", help="Optional git branch name")
 
     sp_asg = sub.add_parser("assign", help="Retarget a ready/blocked card to an agent type, a worker, or anyone")
     sp_asg.add_argument("task_id")
@@ -1047,6 +1052,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     t_rev = tok_sub.add_parser("revoke")
     t_rev.add_argument("prefix")
     add_notify_subparser(sub)
+    add_swarm_subparsers(sub)
 
     args = p.parse_args(argv)
     env_url = os.environ.get("AGENT_BOARD_URL") or ""
@@ -1374,6 +1380,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                         "assigned_harness": args.agent_type,
                         "assigned_worker": args.worker,
                         "reviewer_type": args.reviewer_type,
+                        "model_tier": args.model_tier,
+                        "thinking_level": args.thinking,
+                        "parent_id": args.parent,
+                        "branch_name": args.branch,
                     },
                 )
                 _print_warnings(res)
@@ -1515,6 +1525,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 _print_out(res, args.as_json)
             elif args.cmd == "notify":
                 return run_notify_cli(args, None, client)
+            elif args.cmd in ("edit", "task-update", "swarm"):
+                return run_swarm_cli(args, None, client)
             elif args.cmd == "worker-heartbeat":
                 hb_payload: Dict[str, Any] = {
                     "worker_id": args.worker_id,
@@ -1604,6 +1616,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     assigned_harness=args.agent_type,
                     assigned_worker=args.worker,
                     reviewer_type=args.reviewer_type,
+                    model_tier=args.model_tier,
+                    thinking_level=args.thinking,
+                    parent_id=args.parent,
+                    branch_name=args.branch,
                 )
                 _print_warnings(created)
                 _print_out(created, args.as_json)
@@ -1729,6 +1745,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 _print_out(store.unarchive_task(args.task_id, "local-cli", args.to, args.note), args.as_json)
             elif args.cmd == "notify":
                 return run_notify_cli(args, store, None)
+            elif args.cmd in ("edit", "task-update", "swarm"):
+                return run_swarm_cli(args, store, None)
             elif args.cmd == "worker-heartbeat":
                 meta_obj: Optional[Dict[str, Any]] = None
                 if args.meta_json:

@@ -39,6 +39,7 @@ from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
 from board import __version__
+from board.admin_routes import handle_admin_route
 from board.discovery import (
     DEFAULT_DISCOVERY_PORT,
     DiscoveryBeacon,
@@ -60,22 +61,18 @@ from board.importer import parse_sprint_plan
 from board.notification_routes import handle_notification_route
 from board.notifications import NotificationManager
 from board.schedules import ScheduleManager
+from board.security import SlidingRateLimiter, record_audit_event
 from board.webhooks import register_board_context, unregister_board_context
 from board.store import BoardError, BoardStore, default_archive_days, default_db_path
 from board.tokens import (
     authorized_for_role,
     authorized_to_read,
-    create_invite,
     default_tokens_path,
     is_advisor,
     is_human,
-    issue_token,
-    list_invites,
     list_tokens,
     reads_all_lanes,
     redeem_invite,
-    revoke_invite,
-    revoke_token,
     update_token,
 )
 from board.updater import check_for_update
@@ -150,7 +147,8 @@ class AgentBoardServer(ThreadingHTTPServer):
             self.board_id = "brd_" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:12]
         self.enrollment_enabled = bool(enrollment_enabled)
         self.allow_remote_enroll = bool(allow_remote_enroll)
-        self.enrollment = EnrollmentManager(auto_approve=auto_approve_enrollment)
+        self.rate_limiter = SlidingRateLimiter()
+        self.enrollment = EnrollmentManager(auto_approve=auto_approve_enrollment, store=store)
         self.schedules = ScheduleManager(store)
         self.notifications = NotificationManager(store)
         register_board_context(store.db_path, board_url=self.public_url, board_name=self.board_name)
@@ -255,6 +253,26 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
         parsed = parse_qs(raw, keep_blank_values=True)
         return {k: v[0] if v else "" for k, v in parsed.items()}
 
+    def _client_ip(self) -> str:
+        return self.client_address[0] if self.client_address else ""
+
+    def _check_rate_limit(self, bucket: str, limit: int, window_sec: int = 60, key: Optional[str] = None) -> bool:
+        cip = self._client_ip()
+        allowed, retry = self.server.rate_limiter.check(bucket, cip if key is None else key, limit, window_sec)
+        if allowed:
+            return True
+        record_audit_event(
+            self.server.store, action="auth.rate_limited", actor=bucket,
+            target=urlparse(self.path).path, client_ip=cip,
+            detail={"bucket": bucket, "limit": limit, "window_sec": window_sec, "retry_after_sec": retry},
+        )
+        self._send_json(
+            HTTPStatus.TOO_MANY_REQUESTS,
+            {"error": "Rate limit exceeded. Try again shortly.", "retry_after_sec": retry},
+            {"Retry-After": str(retry)},
+        )
+        return False
+
     def _require_auth(self, allow_local_ui: bool = False) -> Optional[Dict[str, Any]]:
         ident = resolve_mcp_identity(self.headers.get("Authorization"), self.server.tokens_path, store=self.server.store)
         if ident:
@@ -262,6 +280,8 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
         # A credential that was presented and failed never falls back to the
         # loopback identity: a stale or wrong token gets a clear 401.
         presented = bool((self.headers.get("Authorization") or "").strip())
+        if presented and not self._check_rate_limit("auth_fail", 20, 60):
+            return None
         if allow_local_ui and not presented and self.server.local_admin and self._is_loopback():
             # Only trust loopback local_admin when not forwarded through a reverse proxy
             if not self.headers.get("X-Forwarded-For") and not self.headers.get("CF-Connecting-IP"):
@@ -358,10 +378,11 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 self._send_bytes(HTTPStatus.OK, "text/css; charset=utf-8", css_path.read_bytes())
                 return
 
-            if path == "/notifications.js":
-                js_path = WEB_DIR / "notifications.js"
+            if path in ("/notifications.js", "/app.js", "/swarms.js"):
+                fname = path.lstrip("/")
+                js_path = WEB_DIR / fname
                 if not js_path.is_file():
-                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "notifications.js not found"})
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": f"{fname} not found"})
                     return
                 self._send_bytes(HTTPStatus.OK, "application/javascript; charset=utf-8", js_path.read_bytes())
                 return
@@ -481,42 +502,12 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {"join_codes": self.server.enrollment.list_join_codes()})
                 return
 
-            if path == "/api/lanes":
+            if path in ("/api/audit", "/api/lanes", "/api/harnesses", "/api/tokens", "/api/invites", "/api/schedules"):
                 ident = self._require_auth(allow_local_ui=True)
                 if not ident:
                     return
-                toks = list_tokens(self.server.tokens_path)
-                self._send_json(HTTPStatus.OK, {"lanes": self.server.store.list_lanes(active_tokens=toks)})
-                return
-
-            if path == "/api/harnesses":
-                ident = self._require_auth(allow_local_ui=True)
-                if not ident:
+                if handle_admin_route(self, "GET", path, qs, ident):
                     return
-                toks = list_tokens(self.server.tokens_path)
-                self._send_json(HTTPStatus.OK, {"harnesses": self.server.store.list_harnesses(active_tokens=toks)})
-                return
-
-            if path == "/api/tokens":
-                ident = self._require_auth(allow_local_ui=True)
-                if not ident or not self._require_admin(ident):
-                    return
-                self._send_json(HTTPStatus.OK, {"tokens": list_tokens(self.server.tokens_path)})
-                return
-
-            if path == "/api/invites":
-                ident = self._require_auth(allow_local_ui=True)
-                if not ident or not self._require_admin(ident):
-                    return
-                self._send_json(HTTPStatus.OK, {"invites": list_invites(self.server.tokens_path)})
-                return
-
-            if path == "/api/schedules":
-                ident = self._require_auth(allow_local_ui=True)
-                if not ident:
-                    return
-                self._send_json(HTTPStatus.OK, {"schedules": self.server.schedules.list_schedules()})
-                return
 
             if path.startswith("/api/notifications"):
                 ident = self._require_auth(allow_local_ui=True)
@@ -531,6 +522,44 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
 
+    def _handle_swarm_post(
+        self, ident: Dict[str, Any], body: Dict[str, Any], author: str, parent_id: Optional[str] = None
+    ) -> None:
+        pid = parent_id if parent_id is not None else (str(body.get("parent_id") or "").strip() or None)
+        if pid:
+            parent_role = self.server.store.get_task_detail(pid)["task"]["role"]
+            if not authorized_for_role(ident, parent_role):
+                raise BoardError("Token not authorized for this parent task's role.", 403)
+        else:
+            parent_role = str(body.get("role") or ident.get("role") or "general")
+            if not (authorized_for_role(ident, parent_role) or authorized_for_role(ident, self.server.store.resolve_lane(parent_role))):
+                raise BoardError(f"Token not authorized to spawn swarm in role '{parent_role}'.", 403)
+        subtasks = body.get("subtasks")
+        if isinstance(subtasks, list):
+            for st in subtasks:
+                if isinstance(st, dict):
+                    sr = str(st.get("role") or "").strip() or parent_role
+                    if not (authorized_for_role(ident, sr) or authorized_for_role(ident, self.server.store.resolve_lane(sr))):
+                        raise BoardError(f"Token not authorized to create subtask in role '{sr}'.", 403)
+        synthesis = body.get("synthesis")
+        if isinstance(synthesis, dict):
+            syn_r = str(synthesis.get("role") or "").strip() or parent_role
+            if not (authorized_for_role(ident, syn_r) or authorized_for_role(ident, self.server.store.resolve_lane(syn_r))):
+                raise BoardError(f"Token not authorized to create synthesis task in role '{syn_r}'.", 403)
+        prio = _parse_int(body["priority"], "priority") if "priority" in body and body["priority"] not in (None, "") else 3
+        res = self.server.store.spawn_swarm(
+            parent_id=pid,
+            title=str(body.get("title") or ""),
+            body=str(body.get("body") or ""),
+            role=parent_role,
+            priority=prio,
+            repo=str(body.get("repo") or ""),
+            subtasks=subtasks,
+            synthesis=synthesis,
+            created_by=str(body.get("created_by") or author),
+        )
+        self._send_json(HTTPStatus.CREATED, res)
+
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
@@ -538,6 +567,8 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
         try:
             # OAuth 2.1 endpoints
             if path == "/oauth/register":
+                if not self._check_rate_limit("oauth", 30, 60):
+                    return
                 self._send_json(HTTPStatus.CREATED, register_oauth_client(self._read_json(), store=self.server.store))
                 return
 
@@ -551,6 +582,8 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/oauth/token":
+                if not self._check_rate_limit("oauth", 30, 60):
+                    return
                 status, data = handle_oauth_token_post(
                     self._read_form(),
                     tokens_path=self.server.tokens_path,
@@ -575,18 +608,32 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
             # An approver link: the one-time code in the body is the credential, so this
             # runs before sign-in. It only ever mints the token the invite describes.
             if path == "/api/invites/redeem":
+                if not self._check_rate_limit("invite_claim", 10, 60):
+                    return
                 body = self._read_json()
                 try:
                     res = redeem_invite(str(body.get("code") or ""), label=str(body.get("label") or ""),
                                         path=self.server.tokens_path)
                 except ValueError as exc:
                     raise BoardError(str(exc), 400) from exc
+                rec = res.get("record") or {}
+                inv = res.get("invite") or {}
+                record_audit_event(
+                    self.server.store, action="invite.claimed",
+                    actor=str(rec.get("label") or rec.get("prefix") or ""),
+                    target=str(rec.get("prefix") or ""),
+                    client_ip=self._client_ip(),
+                    detail={"invite_id": inv.get("id", ""), "roles": rec.get("roles", []),
+                            "admin": bool(rec.get("admin")), "human": bool(rec.get("human"))},
+                )
                 self._send_json(HTTPStatus.CREATED, res)
                 return
 
             # Worker self-enrollment: private-network knock OR HTTPS redemption with a one-time join_code.
             # Never mints admin or human approver tokens.
             if path == "/api/workers/enroll":
+                if not self._check_rate_limit("enroll", 20, 60):
+                    return
                 if not self.server.enrollment_enabled:
                     raise BoardError("Worker self-enrollment is disabled on this board.", 403)
                 body = self._read_json()
@@ -675,10 +722,16 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 return
             if path.startswith("/api/notifications") and handle_notification_route(self, "POST", path, {}, ident):
                 return
+            if handle_admin_route(self, "POST", path, {}, ident):
+                return
             body = self._read_json()
             author = ident.get("label") or ident.get("harness") or "agent"
             harness = str(body.get("harness") or ident.get("harness") or "generic")
             is_admin = bool(ident.get("admin"))
+
+            if path == "/api/swarms":
+                self._handle_swarm_post(ident, body, author)
+                return
 
             if path == "/api/tasks":
                 role = str(body.get("role") or ident.get("role") or "general")
@@ -699,6 +752,10 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     assigned_worker=str(body.get("assigned_worker") or ""),
                     reviewer_type=str(body.get("reviewer_type") or ""),
                     depends_on=body.get("depends_on"),
+                    parent_id=str(body["parent_id"]) if body.get("parent_id") is not None else None,
+                    model_tier=str(body.get("model_tier") or "auto"),
+                    thinking_level=str(body.get("thinking_level") or "auto"),
+                    branch_name=str(body.get("branch_name") or ""),
                 )
                 self._send_json(HTTPStatus.CREATED, {"task": task, "warnings": task.get("warnings", [])})
                 return
@@ -733,6 +790,9 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 parts = path.strip("/").split("/")
                 if len(parts) == 4:
                     task_id, verb = unquote(parts[2]), parts[3]
+                    if verb == "swarm":
+                        self._handle_swarm_post(ident, body, author, parent_id=task_id)
+                        return
                     detail = self.server.store.get_task_detail(task_id)
                     # Commenting needs read access only (an advisor may comment); every other
                     # verb needs the right to act in the card's lane.
@@ -1151,140 +1211,6 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.CREATED, {"ok": True, "seeded_tasks": 5, "seeded_workers": 3})
                 return
 
-            if path == "/api/lanes":
-                if not self._require_admin(ident):
-                    return
-                min_mem = _parse_int(body["min_mem_mb"], "min_mem_mb", minimum=0) if body.get("min_mem_mb") not in (None, "") else 512
-                warn_h = _parse_int(body["stale_warn_hours"], "stale_warn_hours", minimum=1) if body.get("stale_warn_hours") not in (None, "") else None
-                exp_d = _parse_int(body["stale_expire_days"], "stale_expire_days", minimum=1) if body.get("stale_expire_days") not in (None, "") else None
-                arch_d = _parse_int(body["archive_days"], "archive_days", minimum=0) if body.get("archive_days") not in (None, "") else None
-                lane = self.server.store.create_lane(
-                    name=str(body.get("name") or ""),
-                    display_name=str(body.get("display_name") or ""),
-                    description=str(body.get("description") or ""),
-                    aliases=body.get("aliases"),
-                    color=str(body.get("color") or ""),
-                    default_tier=str(body.get("default_tier") or "notify"),
-                    default_prompt=str(body.get("default_prompt") or ""),
-                    min_mem_mb=min_mem,
-                    stale_warn_hours=warn_h,
-                    stale_expire_days=exp_d,
-                    archive_days=arch_d,
-                )
-                self._send_json(HTTPStatus.CREATED, {"lane": lane})
-                return
-
-            if path == "/api/harnesses":
-                if not self._require_admin(ident):
-                    return
-                env_val = body.get("default_env")
-                if isinstance(env_val, str) and env_val.strip():
-                    try:
-                        env_val = json.loads(env_val)
-                    except ValueError:
-                        raise BoardError("Invalid JSON in 'default_env'.", 400)
-                if env_val is not None and not isinstance(env_val, dict):
-                    raise BoardError("'default_env' must be a JSON object.", 400)
-                h = self.server.store.create_harness(
-                    harness_id=str(body.get("id") or ""),
-                    name=str(body.get("name") or ""),
-                    agent_type=str(body.get("agent_type") or "cli"),
-                    adapter=str(body.get("adapter") or "custom"),
-                    default_cmd=str(body.get("default_cmd") or ""),
-                    description=str(body.get("description") or ""),
-                    default_env=env_val,
-                )
-                self._send_json(HTTPStatus.CREATED, {"harness": h})
-                return
-
-            if path == "/api/tokens":
-                if not self._require_admin(ident):
-                    return
-                is_tok_admin = _parse_bool(body["admin"], "admin") if "admin" in body else False
-                is_tok_human = _parse_bool(body["human"], "human") if "human" in body else False
-                is_tok_advisor = _parse_bool(body["advisor"], "advisor") if "advisor" in body else False
-                if is_tok_human and not self._require_human(ident, "Minting a human approver token"):
-                    return
-                try:
-                    res = issue_token(
-                        roles=body.get("roles") or "general",
-                        harness=str(body.get("harness") or "generic"),
-                        label=str(body.get("label") or ""),
-                        admin=is_tok_admin,
-                        path=self.server.tokens_path,
-                        human=is_tok_human,
-                        advisor=is_tok_advisor,
-                    )
-                except ValueError as exc:
-                    raise BoardError(str(exc), 400) from exc
-                self._send_json(HTTPStatus.CREATED, res)
-                return
-
-            if path == "/api/schedules":
-                if not self._require_admin(ident):
-                    return
-                prio = _parse_int(body["priority"], "priority") if "priority" in body else 1
-                skip_open = _parse_bool(body["skip_if_open"], "skip_if_open") if "skip_if_open" in body else True
-                enabled = _parse_bool(body["enabled"], "enabled") if "enabled" in body else True
-                sched = self.server.schedules.create_schedule(
-                    name=str(body.get("name") or ""),
-                    cadence=str(body.get("cadence") or ""),
-                    title_template=str(body.get("title_template") or ""),
-                    body_template=str(body.get("body_template") or ""),
-                    role=str(body.get("role") or "general"),
-                    tier=str(body.get("tier") or "notify"),
-                    priority=prio,
-                    assigned_harness=str(body.get("assigned_harness") or ""),
-                    assigned_worker=str(body.get("assigned_worker") or ""),
-                    repo=str(body.get("repo") or ""),
-                    acceptance=str(body.get("acceptance") or ""),
-                    skip_if_open=skip_open,
-                    enabled=enabled,
-                    created_by=author,
-                )
-                self._send_json(HTTPStatus.CREATED, {"schedule": sched})
-                return
-
-            if path.startswith("/api/schedules/") and path.endswith("/run"):
-                parts = path.strip("/").split("/")
-                if len(parts) == 4:
-                    if not self._require_admin(ident):
-                        return
-                    sid = unquote(parts[2])
-                    res = self.server.schedules.run_schedule_now(sid, author=author, force=True)
-                    self._send_json(HTTPStatus.OK, res)
-                    return
-
-            if path == "/api/invites":
-                # Same people who may mint a human token directly: a human approver with admin.
-                if not self._require_admin(ident) or not self._require_human(ident, "Creating an approver link"):
-                    return
-                is_inv_admin = _parse_bool(body["admin"], "admin") if "admin" in body else True
-                try:
-                    hours = float(body.get("hours", 24))
-                except (TypeError, ValueError) as exc:
-                    raise BoardError("'hours' must be a number.", 400) from exc
-                res = create_invite(
-                    roles=body.get("roles") or "*",
-                    label=str(body.get("label") or ""),
-                    admin=is_inv_admin,
-                    ttl_sec=int(hours * 3600),
-                    created_by=str(ident.get("label") or ident.get("prefix") or ""),
-                    path=self.server.tokens_path,
-                )
-                res["url"] = f"{self._base_url()}/#invite={res['code']}"
-                self._send_json(HTTPStatus.CREATED, res)
-                return
-
-            inv_parts = path.strip("/").split("/")
-            if len(inv_parts) == 4 and inv_parts[:2] == ["api", "invites"] and inv_parts[3] == "revoke":
-                if not self._require_admin(ident) or not self._require_human(ident, "Cancelling an approver link"):
-                    return
-                if not revoke_invite(inv_parts[2], path=self.server.tokens_path):
-                    raise BoardError(f"No pending approver link '{inv_parts[2]}'.", 404)
-                self._send_json(HTTPStatus.OK, {"revoked": True, "id": inv_parts[2]})
-                return
-
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})
         except BoardError as exc:
             self._send_json(exc.status_code, {"error": str(exc)})
@@ -1324,6 +1250,11 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     tier=str(body["tier"]) if "tier" in body and body["tier"] is not None else None,
                     acceptance=str(body["acceptance"]) if "acceptance" in body and body["acceptance"] is not None else None,
                     repo=str(body["repo"]) if "repo" in body and body["repo"] is not None else None,
+                    branch_name=str(body["branch_name"]) if "branch_name" in body and body["branch_name"] is not None else None,
+                    parent_id=str(body["parent_id"]) if body.get("parent_id") is not None else None,
+                    has_parent_id=("parent_id" in body),
+                    model_tier=str(body["model_tier"]) if "model_tier" in body and body["model_tier"] is not None else None,
+                    thinking_level=str(body["thinking_level"]) if "thinking_level" in body and body["thinking_level"] is not None else None,
                     assigned_harness=str(body["assigned_harness"]) if "assigned_harness" in body and body["assigned_harness"] is not None else None,
                     assigned_worker=str(body["assigned_worker"]) if "assigned_worker" in body and body["assigned_worker"] is not None else None,
                     depends_on=body.get("depends_on"),
@@ -1337,96 +1268,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 return
             if path.startswith("/api/notifications") and handle_notification_route(self, "PATCH", path, {}, ident):
                 return
-            if path.startswith("/api/schedules/") and len(parts) == 3:
-                sid = unquote(parts[2])
-                body = self._read_json()
-                fields_s: Dict[str, Any] = {}
-                for key in ("name", "cadence", "role", "tier", "title_template", "body_template", "acceptance", "repo", "assigned_harness", "assigned_worker"):
-                    if key in body:
-                        fields_s[key] = body[key]
-                if "priority" in body and body["priority"] not in (None, ""):
-                    fields_s["priority"] = _parse_int(body["priority"], "priority")
-                if "skip_if_open" in body:
-                    fields_s["skip_if_open"] = _parse_bool(body["skip_if_open"], "skip_if_open")
-                if "enabled" in body:
-                    fields_s["enabled"] = _parse_bool(body["enabled"], "enabled")
-                sched = self.server.schedules.update_schedule(sid, **fields_s)
-                self._send_json(HTTPStatus.OK, {"ok": True, "schedule": sched})
-                return
-            if path.startswith("/api/lanes/") and len(parts) == 3:
-                lane_name = unquote(parts[2])
-                body = self._read_json()
-                fields: Dict[str, Any] = {}
-                for key in ("display_name", "description", "aliases", "color", "default_tier", "default_prompt"):
-                    if key in body:
-                        fields[key] = body[key]
-                if "min_mem_mb" in body:
-                    fields["min_mem_mb"] = _parse_int(body["min_mem_mb"], "min_mem_mb", minimum=0) if body["min_mem_mb"] not in (None, "") else 512
-                if "stale_warn_hours" in body:
-                    fields["stale_warn_hours"] = _parse_int(body["stale_warn_hours"], "stale_warn_hours", minimum=1) if body["stale_warn_hours"] not in (None, "") else None
-                if "stale_expire_days" in body:
-                    fields["stale_expire_days"] = _parse_int(body["stale_expire_days"], "stale_expire_days", minimum=1) if body["stale_expire_days"] not in (None, "") else None
-                if "archive_days" in body:
-                    fields["archive_days"] = _parse_int(body["archive_days"], "archive_days", minimum=0) if body["archive_days"] not in (None, "") else None
-                lane = self.server.store.update_lane(lane_name, **fields)
-                self._send_json(HTTPStatus.OK, {"ok": True, "lane": lane})
-                return
-            if path.startswith("/api/harnesses/") and len(parts) == 3:
-                hid = unquote(parts[2])
-                body = self._read_json()
-                fields = {}
-                for key in ("name", "agent_type", "adapter", "default_cmd", "description"):
-                    if key in body:
-                        fields[key] = body[key]
-                if "default_env" in body:
-                    env_val = body["default_env"]
-                    if isinstance(env_val, str) and env_val.strip():
-                        try:
-                            env_val = json.loads(env_val)
-                        except ValueError:
-                            raise BoardError("Invalid JSON in 'default_env'.", 400)
-                    fields["default_env"] = env_val
-                harness_obj = self.server.store.update_harness(hid, **fields)
-                self._send_json(HTTPStatus.OK, {"ok": True, "harness": harness_obj})
-                return
-            if path.startswith("/api/tokens/") and len(parts) == 3:
-                prefix = unquote(parts[2])
-                body = self._read_json()
-                roles_val: Any = None
-                if "roles" in body:
-                    raw_roles = body["roles"]
-                    if isinstance(raw_roles, str):
-                        if not [r.strip() for r in raw_roles.split(",") if r.strip()]:
-                            raise BoardError("roles must be a non-empty string or list.", 400)
-                        roles_val = raw_roles
-                    elif isinstance(raw_roles, list):
-                        clean_roles = [str(r).strip() for r in raw_roles if str(r).strip()]
-                        if not clean_roles:
-                            raise BoardError("roles must be a non-empty string or list.", 400)
-                        roles_val = clean_roles
-                    else:
-                        raise BoardError("roles must be a non-empty string or list.", 400)
-                admin_val = _parse_bool(body["admin"], "admin") if "admin" in body else None
-                human_val = _parse_bool(body["human"], "human") if "human" in body else None
-                if human_val is not None and not self._require_human(ident, "Changing a token's human approver flag"):
-                    return
-                label_val = str(body["label"]) if "label" in body else None
-                harness_val = str(body["harness"]) if "harness" in body else None
-                try:
-                    updated = update_token(
-                        prefix,
-                        roles=roles_val,
-                        admin=admin_val,
-                        label=label_val,
-                        harness=harness_val,
-                        path=self.server.tokens_path,
-                        human=human_val,
-                    )
-                except ValueError as exc:
-                    raise BoardError(str(exc), 400)
-                if updated is None:
-                    raise BoardError(f"Token '{prefix}' not found.", 404)
-                self._send_json(HTTPStatus.OK, {"ok": True, "token": updated})
+            if handle_admin_route(self, "PATCH", path, {}, ident):
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})
         except BoardError as exc:
@@ -1442,12 +1284,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
             if not ident or not self._require_admin(ident):
                 return
             parts = path.strip("/").split("/")
-            if path.startswith("/api/tokens/") and len(parts) == 3:
-                prefix = unquote(parts[2])
-                n = revoke_token(prefix, self.server.tokens_path)
-                if n:
-                    self.server.store.revoke_oauth_by_parent_prefix(prefix)
-                self._send_json(HTTPStatus.OK, {"ok": True, "revoked": n})
+            if handle_admin_route(self, "DELETE", path, {}, ident):
                 return
             if path.startswith("/api/workers/join-codes/") and len(parts) == 4:
                 code_id = unquote(parts[3])
@@ -1458,21 +1295,6 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
             if path.startswith("/api/workers/") and len(parts) == 3:
                 worker_id = unquote(parts[2])
                 res = self.server.store.delete_worker(worker_id)
-                self._send_json(HTTPStatus.OK, res)
-                return
-            if path.startswith("/api/lanes/") and len(parts) == 3:
-                lane_name = unquote(parts[2])
-                res = self.server.store.delete_lane(lane_name)
-                self._send_json(HTTPStatus.OK, res)
-                return
-            if path.startswith("/api/harnesses/") and len(parts) == 3:
-                hid = unquote(parts[2])
-                res = self.server.store.delete_harness(hid)
-                self._send_json(HTTPStatus.OK, res)
-                return
-            if path.startswith("/api/schedules/") and len(parts) == 3:
-                sid = unquote(parts[2])
-                res = self.server.schedules.delete_schedule(sid)
                 self._send_json(HTTPStatus.OK, res)
                 return
             if path.startswith("/api/notifications") and handle_notification_route(self, "DELETE", path, {}, ident):

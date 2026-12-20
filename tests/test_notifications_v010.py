@@ -35,7 +35,7 @@ REPO_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_DIR))
 
 from board.mcp import handle_mcp_jsonrpc  # noqa: E402
-from board.migrations import run_migrations  # noqa: E402
+from board.migrations import MIGRATIONS, run_migrations  # noqa: E402
 from board.notifications import NotificationManager  # noqa: E402
 from board.server import AgentBoardServer  # noqa: E402
 from board.store import BoardStore  # noqa: E402
@@ -160,8 +160,8 @@ class TestNotificationsV010(unittest.TestCase):
                 conn.execute("INSERT INTO schema_migrations VALUES (?, ?, 0)", (v, f"m{v}"))
         conn.close()
         res = run_migrations(legacy_db)
-        self.assertEqual(res["current_version"], 12)
-        self.assertEqual([m["version"] for m in res["applied"]], [12])
+        self.assertEqual(res["current_version"], MIGRATIONS[-1][0])
+        self.assertIn(12, [m["version"] for m in res["applied"]])
         conn = sqlite3.connect(str(legacy_db))
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         conn.close()

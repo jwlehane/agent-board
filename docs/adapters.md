@@ -16,6 +16,40 @@ When `scripts/agent-worker.sh` claims a task, it exports:
 | `CARD_TIER` | Tier (`silent`, `notify`, or `gate`) |
 | `RUN_LOG` | Log file path for this run |
 | `BOARD_CLI` | Path to `scripts/agent-board` for closing out the task |
+| `CARD_MODEL_TIER` / `EFFECTIVE_MODEL_TIER` | Card's configured `model_tier` (`auto`, `fast`, `standard`, `deep`) and resolved tier (`fast`, `standard`, `deep`) |
+| `CARD_THINKING_LEVEL` / `EFFECTIVE_THINKING_LEVEL` | Card's configured `thinking_level` (`auto`, `low`, `medium`, `high`) and resolved effort (`low`, `medium`, `high`) |
+| `CARD_PARENT_ID` / `CARD_BRANCH` / `CARD_WORK_DIR` | Parent swarm task ID, git branch name, and active worktree directory when `--worktree` is enabled |
+
+## Built-in Harnesses & Adapters
+
+`agent-board` includes built-in harness definitions (seeded in SQLite `harnesses`) and shell adapters in `adapters/`:
+
+- **CLI pull-workers:** `claude` (`adapters/claude.sh`), `agy` (`adapters/agy.sh`), `codex` (`adapters/codex.sh`), `aider` (`adapters/aider.sh`), `opencode` (`adapters/opencode.sh`), `grok` (`adapters/grok.sh`), `muse` (`adapters/muse.sh`), `openclaw` (`adapters/custom.sh` with `openclaw`), `hermes` (`adapters/custom.sh` with `hermes`), and `custom` (`adapters/custom.sh`).
+- **GUI / IDE MCP agents:** `claude-gui`, `cursor`, `windsurf`, `cline`, `copilot-ide`, `agy-ide`, and `t3-code` (T3 Code GUI/orchestrator via local stdio or Streamable HTTP `/mcp`).
+- **Cloud / hosted MCP agents:** `claude-duet`, `devin`, `codex-web`, `copilot-cloud`, and `grokbot` (Grok Bot cloud VM connecting over HTTPS `/mcp` with a scoped Bearer token).
+
+## Model Tiers (`*_MODEL_{FAST,STANDARD,DEEP}`) & Thinking Effort
+
+When a task (or schedule) specifies `model_tier` (`fast`, `standard`, `deep`, or `auto` resolved from priority/trust tier) and `thinking_level` (`low`, `medium`, `high`, or `auto`), `scripts/agent-worker.sh` exports `EFFECTIVE_MODEL_TIER` and `EFFECTIVE_THINKING_LEVEL`.
+
+The built-in CLI adapters (`agy.sh`, `claude.sh`, `codex.sh`, `aider.sh`, `opencode.sh`, `grok.sh`) resolve the `--model` flag automatically in this order:
+1. Explicit adapter override (e.g., `CLAUDE_MODEL`, `AGY_MODEL`, `CODEX_MODEL`, `AIDER_MODEL`, `OPENCODE_MODEL`, `GROK_MODEL`).
+2. Tier-specific env vars matching `EFFECTIVE_MODEL_TIER`:
+   - `CLAUDE_MODEL_FAST`, `CLAUDE_MODEL_STANDARD`, `CLAUDE_MODEL_DEEP`
+   - `AGY_MODEL_FAST`, `AGY_MODEL_STANDARD`, `AGY_MODEL_DEEP`
+   - `CODEX_MODEL_FAST`, `CODEX_MODEL_STANDARD`, `CODEX_MODEL_DEEP`
+   - `AIDER_MODEL_FAST`, `AIDER_MODEL_STANDARD`, `AIDER_MODEL_DEEP`
+   - `OPENCODE_MODEL_FAST`, `OPENCODE_MODEL_STANDARD`, `OPENCODE_MODEL_DEEP`
+   - `GROK_MODEL_FAST`, `GROK_MODEL_STANDARD`, `GROK_MODEL_DEEP`
+
+`adapters/agy.sh` and `adapters/grok.sh` also map `EFFECTIVE_THINKING_LEVEL` / `CARD_THINKING_LEVEL` (`low`, `medium`, `high`) to `--effort` (or `$GROK_EFFORT_FLAG`) when `*_EFFORT` is `auto` or unset, and enforce a bounded execution timeout (`AGY_TIMEOUT_SEC` / `GROK_TIMEOUT_SEC`, default `1500`s).
+
+## Per-Card Git Worktree Isolation (`--worktree`)
+
+Pass `--worktree` to `scripts/agent-worker.sh` (or set `"worktree": true` in `~/.config/agent-board/worker.json` or `WORKER_USE_WORKTREE=1`) to run each claimed card inside its own git worktree (`scripts/worker-worktree.sh`):
+
+- Creates a worktree under `WORKER_WORKTREE_ROOT` (or `<repo_dir>.worktrees/<worker_id>-<card_id>`, configurable via `worktree_root` in `worker.json`) on `CARD_BRANCH` (default `ab/<card_id>`), updates the card's `branch` field, and `cd`s into `CARD_WORK_DIR` before invoking the adapter.
+- On teardown, worktrees with uncommitted changes or unpushed commits are preserved automatically so parallel agents never clobber each other's work; clean, unmodified worktrees are pruned.
 
 ## Example: Adding an Adapter for Aider or OpenCode
 
@@ -44,5 +78,3 @@ When `repo_dir` is set in `worker.json`, `agent-worker.sh` automatically appends
 ---
 
 Created by **JLC** ([johnnylehane.com](https://johnnylehane.com))
-
-<!-- Provenance: Created with Google Antigravity Assistant | Origin host: workstation | Updated: 2026-12-07T16:35:00Z | Conversation ID: cea418ce-8752-4647-aaf9-693dc04b97f4 -->

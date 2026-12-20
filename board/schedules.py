@@ -110,6 +110,7 @@ def compute_next_run(cadence: str, after_ts: Optional[int] = None) -> int:
 
 
 def _format_schedule(row: sqlite3.Row) -> Dict[str, Any]:
+    keys = row.keys()
     return {
         "id": str(row["id"]),
         "name": str(row["name"]),
@@ -119,6 +120,8 @@ def _format_schedule(row: sqlite3.Row) -> Dict[str, Any]:
         "priority": int(row["priority"]),
         "assigned_harness": row["assigned_harness"] or "",
         "assigned_worker": row["assigned_worker"] or "",
+        "model_tier": str(row["model_tier"] or "auto") if "model_tier" in keys else "auto",
+        "thinking_level": str(row["thinking_level"] or "auto") if "thinking_level" in keys else "auto",
         "repo": str(row["repo"] or ""),
         "title_template": str(row["title_template"]),
         "body_template": str(row["body_template"] or ""),
@@ -179,6 +182,8 @@ class ScheduleManager:
         priority: int = 1,
         assigned_harness: str = "",
         assigned_worker: str = "",
+        model_tier: str = "auto",
+        thinking_level: str = "auto",
         repo: str = "",
         acceptance: str = "",
         skip_if_open: bool = True,
@@ -186,6 +191,7 @@ class ScheduleManager:
         created_by: str = "human",
     ) -> Dict[str, Any]:
         from board.store import BoardError, VALID_TIERS
+        from board.swarms import normalize_model_tier, normalize_thinking_level
 
         name_clean = (name or "").strip()
         title_clean = (title_template or "").strip()
@@ -196,6 +202,8 @@ class ScheduleManager:
         tier_clean = (tier or "notify").strip().lower()
         if tier_clean not in VALID_TIERS:
             raise BoardError(f"Invalid tier '{tier}'.", 400)
+        mt_clean = normalize_model_tier(model_tier)
+        tl_clean = normalize_thinking_level(thinking_level)
         now = int(time.time())
         next_run = compute_next_run(cadence, now)
         sid = "sch_" + secrets.token_hex(5)
@@ -210,9 +218,10 @@ class ScheduleManager:
                     """
                     INSERT INTO schedules(
                         id, name, cadence, role, tier, priority, assigned_harness, assigned_worker,
-                        repo, title_template, body_template, acceptance, skip_if_open, enabled,
-                        last_run_at, next_run_at, last_task_id, created_by, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?)
+                        model_tier, thinking_level, repo, title_template, body_template, acceptance,
+                        skip_if_open, enabled, last_run_at, next_run_at, last_task_id, created_by,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?)
                     """,
                     (
                         sid,
@@ -223,6 +232,8 @@ class ScheduleManager:
                         prio,
                         (assigned_harness or "").strip() or None,
                         (assigned_worker or "").strip() or None,
+                        mt_clean,
+                        tl_clean,
                         (repo or "").strip(),
                         title_clean,
                         body_template or "",
@@ -246,6 +257,7 @@ class ScheduleManager:
 
     def update_schedule(self, schedule_id: str, **fields: Any) -> Dict[str, Any]:
         from board.store import BoardError, VALID_TIERS
+        from board.swarms import normalize_model_tier, normalize_thinking_level
 
         now = int(time.time())
         with self.store._lock:
@@ -279,6 +291,10 @@ class ScheduleManager:
                 repo = str(fields["repo"]).strip() if fields.get("repo") is not None else str(row["repo"] or "")
                 ah = (str(fields["assigned_harness"]).strip() or None) if "assigned_harness" in fields else row["assigned_harness"]
                 aw = (str(fields["assigned_worker"]).strip() or None) if "assigned_worker" in fields else row["assigned_worker"]
+                cur_mt = str(row["model_tier"] or "auto") if "model_tier" in row.keys() else "auto"
+                cur_tl = str(row["thinking_level"] or "auto") if "thinking_level" in row.keys() else "auto"
+                mt_val = normalize_model_tier(fields["model_tier"]) if fields.get("model_tier") is not None else cur_mt
+                tl_val = normalize_thinking_level(fields["thinking_level"]) if fields.get("thinking_level") is not None else cur_tl
                 skip_open = (1 if bool(fields["skip_if_open"]) else 0) if "skip_if_open" in fields else int(row["skip_if_open"])
                 enabled = (1 if bool(fields["enabled"]) else 0) if "enabled" in fields else int(row["enabled"])
                 if "enabled" in fields and enabled and next_run <= now:
@@ -287,11 +303,11 @@ class ScheduleManager:
                 conn.execute(
                     """
                     UPDATE schedules SET name=?, cadence=?, role=?, tier=?, priority=?,
-                        assigned_harness=?, assigned_worker=?, repo=?, title_template=?,
-                        body_template=?, acceptance=?, skip_if_open=?, enabled=?,
-                        next_run_at=?, updated_at=? WHERE id=?
+                        assigned_harness=?, assigned_worker=?, model_tier=?, thinking_level=?,
+                        repo=?, title_template=?, body_template=?, acceptance=?, skip_if_open=?,
+                        enabled=?, next_run_at=?, updated_at=? WHERE id=?
                     """,
-                    (name, cadence, role, tier, priority, ah, aw, repo, title_t, body_t, acceptance, skip_open, enabled, next_run, now, schedule_id),
+                    (name, cadence, role, tier, priority, ah, aw, mt_val, tl_val, repo, title_t, body_t, acceptance, skip_open, enabled, next_run, now, schedule_id),
                 )
                 conn.execute("COMMIT")
                 updated = conn.execute("SELECT * FROM schedules WHERE id=?", (schedule_id,)).fetchone()
@@ -365,6 +381,8 @@ class ScheduleManager:
             created_by=f"schedule:{sched['id']}",
             assigned_harness=sched["assigned_harness"],
             assigned_worker=sched["assigned_worker"],
+            model_tier=sched.get("model_tier", "auto"),
+            thinking_level=sched.get("thinking_level", "auto"),
         )
 
         with self.store._lock:

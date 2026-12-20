@@ -36,6 +36,10 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from board import __version__
+from board.security import (
+    delete_enroll_request_db, delete_join_code_db, load_enroll_requests_db,
+    load_join_codes_db, record_audit_event, save_enroll_request_db, save_join_code_db,
+)
 from board.store import BoardError, BoardStore
 from board.tokens import issue_token, list_tokens, revoke_token
 
@@ -137,7 +141,10 @@ def is_private_client(
 
 
 class EnrollmentManager:
-    """Thread-safe, in-memory registry for worker enrollment requests and one-time token handoffs."""
+    """Thread-safe registry for worker enrollment requests and one-time token handoffs.
+
+    Metadata mirrors to SQLite when `store` is supplied; plaintext `handoff_token` stays RAM-only.
+    """
 
     def __init__(
         self,
@@ -146,17 +153,23 @@ class EnrollmentManager:
         denied_ttl_sec: int = 60,
         max_pending: int = 32,
         auto_approve: bool = False,
+        store: Optional[BoardStore] = None,
     ) -> None:
         self.pending_ttl_sec = max(30, int(pending_ttl_sec))
         self.handoff_ttl_sec = max(15, int(handoff_ttl_sec))
         self.denied_ttl_sec = max(10, int(denied_ttl_sec))
         self.max_pending = max(1, int(max_pending))
         self.auto_approve = bool(auto_approve)
+        self._store = store
         self._lock = threading.Lock()
         self._requests: Dict[str, Dict[str, Any]] = {}
         self._join_codes: Dict[str, Dict[str, Any]] = {}
+        if store is not None:
+            now = time.time()
+            self._join_codes = load_join_codes_db(store, now)
+            self._requests = load_enroll_requests_db(store, now)
 
-    def _purge_locked(self, now: Optional[float] = None) -> None:
+    def _purge_locked(self, now: Optional[float] = None) -> Tuple[List[str], List[str]]:
         ts = time.time() if now is None else now
         expired = [rid for rid, rec in self._requests.items() if ts >= float(rec.get("expires_at", 0))]
         for rid in expired:
@@ -166,6 +179,14 @@ class EnrollmentManager:
         expired_jc = [cid for cid, jc in self._join_codes.items() if ts >= float(jc.get("expires_at", 0))]
         for cid in expired_jc:
             self._join_codes.pop(cid, None)
+        return expired, expired_jc
+
+    @staticmethod
+    def _purge_db(store: Optional[BoardStore], exp_rids: List[str], exp_cids: List[str]) -> None:
+        for rid in exp_rids:
+            delete_enroll_request_db(store, rid)
+        for cid in exp_cids:
+            delete_join_code_db(store, cid)
 
     def create_join_code(
         self,
@@ -184,8 +205,7 @@ class EnrollmentManager:
             role_list = [r.strip() for r in roles.split(",") if r.strip()]
         else:
             role_list = [str(r).strip() for r in roles if str(r).strip()]
-        if not role_list:
-            role_list = ["general"]
+        role_list = role_list or ["general"]
         if fallbacks is None:
             fb_list: List[str] = []
         elif isinstance(fallbacks, str):
@@ -211,50 +231,57 @@ class EnrollmentManager:
             "expires_at": now + ttl,
         }
         with self._lock:
-            self._purge_locked(now)
+            exp_r, exp_c = self._purge_locked(now)
             if len(self._join_codes) >= self.max_pending:
                 raise BoardError("Too many active worker join codes. Revoke unused ones first.", 429)
             self._join_codes[code_id] = rec
-
+            rec_snap = dict(rec)
+        self._purge_db(self._store, exp_r, exp_c)
+        save_join_code_db(self._store, rec_snap)
+        record_audit_event(
+            self._store, action="join_code.created", actor=rec_snap["created_by"], target=code_id,
+            detail={
+                "roles": role_list, "fallbacks": fb_list, "harness": rec_snap["harness"],
+                "label": rec_snap["label"], "require_approval": rec_snap["require_approval"],
+                "replace_tokens": rec_snap["replace_tokens"], "expires_in_sec": ttl,
+            },
+        )
         return {
-            "id": code_id,
-            "code": raw_code,
-            "roles": role_list,
-            "fallbacks": fb_list,
-            "harness": rec["harness"],
-            "label": rec["label"],
-            "require_approval": rec["require_approval"],
-            "replace_tokens": rec["replace_tokens"],
-            "expires_in_sec": ttl,
-            "created_by": rec["created_by"],
+            "id": code_id, "code": raw_code, "roles": role_list, "fallbacks": fb_list,
+            "harness": rec_snap["harness"], "label": rec_snap["label"],
+            "require_approval": rec_snap["require_approval"],
+            "replace_tokens": rec_snap["replace_tokens"],
+            "expires_in_sec": ttl, "created_by": rec_snap["created_by"],
         }
 
     def list_join_codes(self) -> List[Dict[str, Any]]:
         now = time.time()
         with self._lock:
-            self._purge_locked(now)
+            exp_r, exp_c = self._purge_locked(now)
             out = [
                 {
-                    "id": jc["id"],
-                    "roles": list(jc["roles"]),
-                    "fallbacks": list(jc["fallbacks"]),
-                    "harness": jc["harness"],
-                    "label": jc["label"],
+                    "id": jc["id"], "roles": list(jc["roles"]), "fallbacks": list(jc["fallbacks"]),
+                    "harness": jc["harness"], "label": jc["label"],
                     "require_approval": bool(jc["require_approval"]),
                     "replace_tokens": bool(jc.get("replace_tokens", False)),
-                    "created_by": jc["created_by"],
-                    "created_at": int(jc["created_at"]),
+                    "created_by": jc["created_by"], "created_at": int(jc["created_at"]),
                     "expires_in_sec": max(0, int(jc["expires_at"] - now)),
                 }
                 for jc in self._join_codes.values()
             ]
+        self._purge_db(self._store, exp_r, exp_c)
         out.sort(key=lambda r: r["created_at"], reverse=True)
         return out
 
     def revoke_join_code(self, code_id: str) -> bool:
         with self._lock:
-            self._purge_locked()
-            return self._join_codes.pop(code_id, None) is not None
+            exp_r, exp_c = self._purge_locked()
+            removed = self._join_codes.pop(code_id, None) is not None
+        self._purge_db(self._store, exp_r, exp_c)
+        if removed:
+            delete_join_code_db(self._store, code_id)
+            record_audit_event(self._store, action="join_code.revoked", target=code_id)
+        return removed
 
     def redeem_join_code(
         self,
@@ -273,27 +300,32 @@ class EnrollmentManager:
         board_url: str = "",
     ) -> Dict[str, Any]:
         """Redeem a single-use worker join code (safe over HTTPS). Never mints admin or human tokens."""
+        eff_store = store if store is not None else self._store
         norm = _normalize_join_code(raw_code)
         if len(norm) < 8:
             raise BoardError("Invalid or expired worker join code.", 403)
         digest = _sha256(norm)
         now = time.time()
         matched: Optional[Dict[str, Any]] = None
+        matched_id = ""
         with self._lock:
-            self._purge_locked(now)
+            exp_r, exp_c = self._purge_locked(now)
             for cid, jc in list(self._join_codes.items()):
                 if hmac.compare_digest(str(jc.get("code_hash", "")), digest):
                     matched = self._join_codes.pop(cid)
+                    matched_id = cid
                     break
+        self._purge_db(eff_store, exp_r, exp_c)
         if matched is None:
             raise BoardError("Invalid or expired worker join code.", 403)
+        delete_join_code_db(eff_store, matched_id)
 
         eff_wid = (worker_id or matched.get("label") or "").strip()
         if not eff_wid:
             raise BoardError("worker_id is required for enrollment.", 400)
         eff_harness = (matched.get("harness") or harness or "custom").strip()
-        if store is not None:
-            h_def = store.resolve_harness(eff_harness)
+        if eff_store is not None:
+            h_def = eff_store.resolve_harness(eff_harness)
             if h_def is not None:
                 eff_harness = str(h_def["id"])
                 agent_type = str(h_def["agent_type"])
@@ -301,36 +333,30 @@ class EnrollmentManager:
         eff_fb = list(matched["fallbacks"])
         eff_label = (matched.get("label") or eff_wid).strip()
 
+        record_audit_event(
+            eff_store, action="join_code.redeemed", actor=eff_wid, target=matched_id, client_ip=client_ip,
+            detail={
+                "worker_id": eff_wid, "harness": eff_harness, "roles": eff_roles,
+                "require_approval": bool(matched.get("require_approval")),
+            },
+        )
         if matched.get("require_approval"):
             return self.create_request(
-                worker_id=eff_wid,
-                hostname=hostname,
-                harness=eff_harness,
-                requested_roles=eff_roles,
-                requested_fallbacks=eff_fb,
-                agent_type=agent_type,
-                mem_avail_mb=mem_avail_mb,
-                meta=meta,
-                client_ip=client_ip,
-                repo_dir=repo_dir,
-                tokens_path=tokens_path,
-                store=store,
-                board_url=board_url,
+                worker_id=eff_wid, hostname=hostname, harness=eff_harness, requested_roles=eff_roles,
+                requested_fallbacks=eff_fb, agent_type=agent_type, mem_avail_mb=mem_avail_mb,
+                meta=meta, client_ip=client_ip, repo_dir=repo_dir, tokens_path=tokens_path,
+                store=eff_store, board_url=board_url,
             )
 
         token_roles = list(dict.fromkeys(eff_roles + eff_fb))
         minted = issue_token(
-            roles=token_roles,
-            harness=eff_harness,
-            label=eff_label,
-            admin=False,
-            human=False,
-            path=tokens_path,
+            roles=token_roles, harness=eff_harness, label=eff_label,
+            admin=False, human=False, path=tokens_path,
         )
+        new_pref = minted["record"]["prefix"]
         revoked_prefixes: List[str] = []
         if matched.get("replace_tokens"):
             match_names = {eff_wid.lower(), eff_label.lower()} - {""}
-            new_pref = minted["record"]["prefix"]
             for tok in list_tokens(tokens_path):
                 if tok.get("admin") or tok.get("human") or tok.get("advisor"):
                     continue
@@ -340,68 +366,51 @@ class EnrollmentManager:
                 if str(tok.get("label") or "").strip().lower() in match_names:
                     if revoke_token(pref, path=tokens_path):
                         revoked_prefixes.append(pref)
-                    if store is not None:
+                    if eff_store is not None:
                         try:
-                            store.revoke_oauth_by_parent_prefix(pref)
+                            eff_store.revoke_oauth_by_parent_prefix(pref)
                         except Exception:
                             pass
-        if store is not None:
+        record_audit_event(
+            eff_store, action="token.issued", actor=eff_wid, target=new_pref, client_ip=client_ip,
+            detail={
+                "source": "join_code", "prefix": new_pref, "roles": token_roles,
+                "label": eff_label, "harness": eff_harness, "revoked_tokens": revoked_prefixes,
+            },
+        )
+        if eff_store is not None:
             try:
-                store.worker_heartbeat(
-                    worker_id=eff_wid,
-                    hostname=(hostname or "unknown").strip()[:128],
-                    harness=eff_harness,
-                    roles=eff_roles,
-                    fallbacks=eff_fb,
-                    status="idle",
-                    last_action="Enrolled via one-time join code",
-                    mem_avail_mb=mem_avail_mb,
-                    agent_type=agent_type,
-                    meta=dict(meta) if isinstance(meta, dict) else {},
+                eff_store.worker_heartbeat(
+                    worker_id=eff_wid, hostname=(hostname or "unknown").strip()[:128],
+                    harness=eff_harness, roles=eff_roles, fallbacks=eff_fb, status="idle",
+                    last_action="Enrolled via one-time join code", mem_avail_mb=mem_avail_mb,
+                    agent_type=agent_type, meta=dict(meta) if isinstance(meta, dict) else {},
                 )
-                store.update_worker_config(
-                    worker_id=eff_wid,
-                    roles=eff_roles,
-                    fallbacks=eff_fb,
-                )
+                eff_store.update_worker_config(worker_id=eff_wid, roles=eff_roles, fallbacks=eff_fb)
             except Exception:
                 pass
         return {
-            "status": "approved",
-            "worker_id": eff_wid,
-            "token": minted["token"],
-            "token_prefix": minted["record"]["prefix"],
-            "roles": eff_roles,
-            "fallbacks": eff_fb,
-            "harness": eff_harness,
-            "board_url": board_url.rstrip("/") if board_url else "",
+            "status": "approved", "worker_id": eff_wid, "token": minted["token"],
+            "token_prefix": new_pref, "roles": eff_roles, "fallbacks": eff_fb,
+            "harness": eff_harness, "board_url": board_url.rstrip("/") if board_url else "",
             "revoked_tokens": revoked_prefixes,
         }
 
     @staticmethod
     def _public_view(rec: Dict[str, Any], now: float) -> Dict[str, Any]:
         return {
-            "request_id": rec["request_id"],
-            "code": rec["code"],
-            "status": rec["status"],
-            "worker_id": rec["worker_id"],
-            "hostname": rec["hostname"],
-            "client_ip": rec["client_ip"],
-            "harness": rec["harness"],
-            "agent_type": rec["agent_type"],
+            "request_id": rec["request_id"], "code": rec["code"], "status": rec["status"],
+            "worker_id": rec["worker_id"], "hostname": rec["hostname"], "client_ip": rec["client_ip"],
+            "harness": rec["harness"], "agent_type": rec["agent_type"],
             "requested_roles": list(rec["requested_roles"]),
             "requested_fallbacks": list(rec["requested_fallbacks"]),
-            "mem_avail_mb": rec.get("mem_avail_mb"),
-            "meta": dict(rec.get("meta") or {}),
-            "repo_dir": rec.get("repo_dir", ""),
-            "created_at": int(rec["created_at"]),
-            "last_seen_at": int(rec["last_seen_at"]),
-            "age_sec": max(0, int(now - rec["created_at"])),
+            "mem_avail_mb": rec.get("mem_avail_mb"), "meta": dict(rec.get("meta") or {}),
+            "repo_dir": rec.get("repo_dir", ""), "created_at": int(rec["created_at"]),
+            "last_seen_at": int(rec["last_seen_at"]), "age_sec": max(0, int(now - rec["created_at"])),
             "expires_in_sec": max(0, int(rec["expires_at"] - now)),
             "assigned_roles": list(rec.get("assigned_roles") or []),
             "assigned_fallbacks": list(rec.get("assigned_fallbacks") or []),
-            "token_prefix": rec.get("token_prefix", ""),
-            "reason": rec.get("reason", ""),
+            "token_prefix": rec.get("token_prefix", ""), "reason": rec.get("reason", ""),
         }
 
     def create_request(
@@ -421,6 +430,7 @@ class EnrollmentManager:
         store: Optional[BoardStore] = None,
         board_url: str = "",
     ) -> Dict[str, Any]:
+        eff_store = store if store is not None else self._store
         wid = (worker_id or "").strip()
         if not wid:
             raise BoardError("worker_id is required for enrollment.", 400)
@@ -430,22 +440,19 @@ class EnrollmentManager:
         fallbacks = [str(r).strip() for r in (requested_fallbacks or []) if str(r).strip()]
         eff_harness = (harness or "custom").strip()[:64]
         eff_agent_type = (agent_type or "cli").strip()[:32]
-        if store is not None:
-            h_def = store.resolve_harness(eff_harness)
+        if eff_store is not None:
+            h_def = eff_store.resolve_harness(eff_harness)
             if h_def is not None:
                 eff_harness = str(h_def["id"])
                 eff_agent_type = str(h_def["agent_type"])
         now = time.time()
 
         with self._lock:
-            self._purge_locked(now)
+            exp_r, exp_c = self._purge_locked(now)
             # Deduplicate any existing pending request for the same worker_id + client_ip
             stale_same = [
-                rid
-                for rid, r in self._requests.items()
-                if r.get("status") == "pending"
-                and r.get("worker_id") == wid
-                and r.get("client_ip") == client_ip
+                rid for rid, r in self._requests.items()
+                if r.get("status") == "pending" and r.get("worker_id") == wid and r.get("client_ip") == client_ip
             ]
             for rid in stale_same:
                 self._requests.pop(rid, None)
@@ -458,71 +465,54 @@ class EnrollmentManager:
             claim_secret = "ecs_" + secrets.token_hex(24)
             code = _make_verify_code()
             rec: Dict[str, Any] = {
-                "request_id": request_id,
-                "code": code,
-                "claim_secret_hash": _sha256(claim_secret),
-                "status": "pending",
-                "worker_id": wid,
-                "hostname": (hostname or "unknown").strip()[:128],
-                "client_ip": (client_ip or "").strip()[:64],
-                "harness": eff_harness,
-                "agent_type": eff_agent_type,
-                "requested_roles": roles,
-                "requested_fallbacks": fallbacks,
-                "mem_avail_mb": mem_avail_mb,
-                "meta": dict(meta) if isinstance(meta, dict) else {},
-                "repo_dir": (repo_dir or "").strip()[:512],
-                "created_at": now,
-                "last_seen_at": now,
+                "request_id": request_id, "code": code, "claim_secret_hash": _sha256(claim_secret),
+                "status": "pending", "worker_id": wid, "hostname": (hostname or "unknown").strip()[:128],
+                "client_ip": (client_ip or "").strip()[:64], "harness": eff_harness,
+                "agent_type": eff_agent_type, "requested_roles": roles, "requested_fallbacks": fallbacks,
+                "mem_avail_mb": mem_avail_mb, "meta": dict(meta) if isinstance(meta, dict) else {},
+                "repo_dir": (repo_dir or "").strip()[:512], "created_at": now, "last_seen_at": now,
                 "expires_at": now + self.pending_ttl_sec,
             }
             self._requests[request_id] = rec
+            rec_snap = dict(rec)
 
+        self._purge_db(eff_store, exp_r + stale_same, exp_c)
+        save_enroll_request_db(eff_store, rec_snap)
+        record_audit_event(
+            eff_store, action="enroll.requested", actor=wid, target=request_id, client_ip=rec_snap["client_ip"],
+            detail={"worker_id": wid, "hostname": rec_snap["hostname"], "harness": eff_harness, "roles": roles, "fallbacks": fallbacks},
+        )
         if self.auto_approve and tokens_path is not None:
             approved = self.approve_request(
-                request_id,
-                roles=roles,
-                fallbacks=fallbacks,
-                harness=rec["harness"],
-                label=wid,
-                tokens_path=tokens_path,
-                store=store,
-                board_url=board_url,
+                request_id, roles=roles, fallbacks=fallbacks, harness=eff_harness,
+                label=wid, tokens_path=tokens_path, store=eff_store, board_url=board_url,
             )
             polled = self.poll_request(request_id, claim_secret)
-            polled["request_id"] = request_id
-            polled["code"] = code
-            polled["auto_approved"] = True
+            polled.update({"request_id": request_id, "code": code, "auto_approved": True})
             polled["token_prefix"] = approved.get("token_prefix", polled.get("token_prefix", ""))
             return polled
 
         return {
-            "request_id": request_id,
-            "code": code,
-            "claim_secret": claim_secret,
-            "status": "pending",
-            "worker_id": wid,
-            "expires_in_sec": self.pending_ttl_sec,
-            "poll_interval_sec": 3,
+            "request_id": request_id, "code": code, "claim_secret": claim_secret, "status": "pending",
+            "worker_id": wid, "expires_in_sec": self.pending_ttl_sec, "poll_interval_sec": 3,
         }
 
     def list_pending(self) -> List[Dict[str, Any]]:
         now = time.time()
         with self._lock:
-            self._purge_locked(now)
-            items = [
-                self._public_view(r, now)
-                for r in self._requests.values()
-                if r.get("status") == "pending"
-            ]
+            exp_r, exp_c = self._purge_locked(now)
+            items = [self._public_view(r, now) for r in self._requests.values() if r.get("status") == "pending"]
+        self._purge_db(self._store, exp_r, exp_c)
         items.sort(key=lambda r: r["created_at"], reverse=True)
         return items
 
     def pending_count(self) -> int:
         now = time.time()
         with self._lock:
-            self._purge_locked(now)
-            return sum(1 for r in self._requests.values() if r.get("status") == "pending")
+            exp_r, exp_c = self._purge_locked(now)
+            cnt = sum(1 for r in self._requests.values() if r.get("status") == "pending")
+        self._purge_db(self._store, exp_r, exp_c)
+        return cnt
 
     def approve_request(
         self,
@@ -537,9 +527,10 @@ class EnrollmentManager:
         store: Optional[BoardStore] = None,
         board_url: str = "",
     ) -> Dict[str, Any]:
+        eff_store = store if store is not None else self._store
         now = time.time()
         with self._lock:
-            self._purge_locked(now)
+            exp_r, exp_c = self._purge_locked(now)
             rec = self._requests.get(request_id)
             if not rec:
                 raise BoardError(f"Enrollment request '{request_id}' not found or expired.", 404)
@@ -552,8 +543,7 @@ class EnrollmentManager:
                 assigned_roles = [r.strip() for r in roles.split(",") if r.strip()]
             else:
                 assigned_roles = [str(r).strip() for r in roles if str(r).strip()]
-            if not assigned_roles:
-                assigned_roles = ["general"]
+            assigned_roles = assigned_roles or ["general"]
 
             if fallbacks is None:
                 assigned_fallbacks = list(rec["requested_fallbacks"])
@@ -564,77 +554,75 @@ class EnrollmentManager:
 
             eff_harness = (harness or rec["harness"] or "custom").strip()
             eff_agent_type = rec["agent_type"]
-            if store is not None:
-                h_def = store.resolve_harness(eff_harness)
+            if eff_store is not None:
+                h_def = eff_store.resolve_harness(eff_harness)
                 if h_def is not None:
                     eff_harness = str(h_def["id"])
                     eff_agent_type = str(h_def["agent_type"])
             eff_label = (label if label is not None else rec["worker_id"]).strip() or rec["worker_id"]
 
-            # Grant token scopes covering both primary roles and fallbacks.
-            # Worker enrollment strictly mints non-admin, non-human worker tokens.
+            # Worker enrollment strictly mints non-admin, non-human worker tokens covering roles + fallbacks.
             token_roles = list(dict.fromkeys(assigned_roles + assigned_fallbacks))
             minted = issue_token(
-                roles=token_roles,
-                harness=eff_harness,
-                label=eff_label,
-                admin=False,
-                human=False,
-                path=tokens_path,
+                roles=token_roles, harness=eff_harness, label=eff_label,
+                admin=False, human=False, path=tokens_path,
             )
-
+            prefix = minted["record"]["prefix"]
             rec["status"] = "approved"
             rec["assigned_roles"] = assigned_roles
             rec["assigned_fallbacks"] = assigned_fallbacks
             rec["harness"] = eff_harness
             rec["agent_type"] = eff_agent_type
             rec["label"] = eff_label
-            rec["token_prefix"] = minted["record"]["prefix"]
+            rec["token_prefix"] = prefix
             rec["handoff_token"] = minted["token"]
             rec["board_url"] = board_url.rstrip("/") if board_url else ""
             rec["expires_at"] = now + self.handoff_ttl_sec
             rec["last_seen_at"] = now
 
+            rec_snap = {k: v for k, v in rec.items() if k != "handoff_token"}
             worker_id = rec["worker_id"]
             hostname = rec["hostname"]
-            agent_type = eff_agent_type
+            client_ip = rec.get("client_ip", "")
             mem_avail_mb = rec.get("mem_avail_mb")
             meta = dict(rec.get("meta") or {})
-            prefix = minted["record"]["prefix"]
 
-        if store is not None:
+        self._purge_db(eff_store, exp_r, exp_c)
+        save_enroll_request_db(eff_store, rec_snap)
+        record_audit_event(
+            eff_store, action="enroll.approved", target=request_id, client_ip=client_ip,
+            detail={
+                "worker_id": worker_id, "token_prefix": prefix, "roles": assigned_roles,
+                "fallbacks": assigned_fallbacks, "harness": eff_harness, "label": eff_label,
+            },
+        )
+        record_audit_event(
+            eff_store, action="token.issued", target=prefix, client_ip=client_ip,
+            detail={
+                "source": "enrollment", "request_id": request_id, "worker_id": worker_id,
+                "prefix": prefix, "roles": token_roles, "label": eff_label, "harness": eff_harness,
+            },
+        )
+        if eff_store is not None:
             try:
-                store.worker_heartbeat(
-                    worker_id=worker_id,
-                    hostname=hostname,
-                    harness=eff_harness,
-                    roles=assigned_roles,
-                    fallbacks=assigned_fallbacks,
-                    status="idle",
-                    last_action="Enrolled via board approval",
-                    mem_avail_mb=mem_avail_mb,
-                    agent_type=agent_type,
-                    meta=meta,
+                eff_store.worker_heartbeat(
+                    worker_id=worker_id, hostname=hostname, harness=eff_harness,
+                    roles=assigned_roles, fallbacks=assigned_fallbacks, status="idle",
+                    last_action="Enrolled via board approval", mem_avail_mb=mem_avail_mb,
+                    agent_type=eff_agent_type, meta=meta,
                 )
             except Exception:
                 pass
-
         return {
-            "ok": True,
-            "request_id": request_id,
-            "worker_id": worker_id,
-            "token_prefix": prefix,
-            "roles": assigned_roles,
-            "fallbacks": assigned_fallbacks,
-            "harness": eff_harness,
-            "label": eff_label,
-            "handoff_ttl_sec": self.handoff_ttl_sec,
+            "ok": True, "request_id": request_id, "worker_id": worker_id, "token_prefix": prefix,
+            "roles": assigned_roles, "fallbacks": assigned_fallbacks, "harness": eff_harness,
+            "label": eff_label, "handoff_ttl_sec": self.handoff_ttl_sec,
         }
 
     def deny_request(self, request_id: str, reason: str = "Denied by board administrator") -> Dict[str, Any]:
         now = time.time()
         with self._lock:
-            self._purge_locked(now)
+            exp_r, exp_c = self._purge_locked(now)
             rec = self._requests.get(request_id)
             if not rec:
                 raise BoardError(f"Enrollment request '{request_id}' not found or expired.", 404)
@@ -644,7 +632,14 @@ class EnrollmentManager:
             rec["reason"] = (reason or "Denied by board administrator").strip()[:240]
             rec.pop("handoff_token", None)
             rec["expires_at"] = now + self.denied_ttl_sec
+            rec_snap = {k: v for k, v in rec.items() if k != "handoff_token"}
             worker_id = rec["worker_id"]
+        self._purge_db(self._store, exp_r, exp_c)
+        save_enroll_request_db(self._store, rec_snap)
+        record_audit_event(
+            self._store, action="enroll.denied", target=request_id, client_ip=rec_snap.get("client_ip", ""),
+            detail={"worker_id": worker_id, "reason": rec_snap["reason"]},
+        )
         return {"ok": True, "request_id": request_id, "worker_id": worker_id, "status": "denied"}
 
     def poll_request(self, request_id: str, claim_secret: str) -> Dict[str, Any]:
@@ -653,50 +648,52 @@ class EnrollmentManager:
             raise BoardError("claim_secret is required.", 400)
         digest = _sha256(secret)
         now = time.time()
+        delete_id = ""
+        err: Optional[BoardError] = None
+        resp: Optional[Dict[str, Any]] = None
 
         with self._lock:
-            self._purge_locked(now)
+            exp_r, exp_c = self._purge_locked(now)
             rec = self._requests.get(request_id)
             if not rec:
-                raise BoardError("Enrollment request not found or expired.", 404)
-            if not hmac.compare_digest(str(rec.get("claim_secret_hash", "")), digest):
-                raise BoardError("Invalid claim_secret.", 403)
+                err = BoardError("Enrollment request not found or expired.", 404)
+            elif not hmac.compare_digest(str(rec.get("claim_secret_hash", "")), digest):
+                err = BoardError("Invalid claim_secret.", 403)
+            else:
+                status = rec.get("status")
+                if status == "pending":
+                    rec["last_seen_at"] = now
+                    resp = {
+                        "status": "pending", "request_id": request_id, "code": rec["code"],
+                        "expires_in_sec": max(0, int(rec["expires_at"] - now)), "poll_interval_sec": 3,
+                    }
+                elif status == "denied":
+                    reason = rec.get("reason", "Denied by board administrator")
+                    self._requests.pop(request_id, None)
+                    delete_id = request_id
+                    resp = {"status": "denied", "request_id": request_id, "reason": reason}
+                elif status == "approved":
+                    raw_token = rec.pop("handoff_token", None)
+                    self._requests.pop(request_id, None)
+                    delete_id = request_id
+                    if not raw_token:
+                        err = BoardError("Enrollment token was already claimed.", 410)
+                    else:
+                        resp = {
+                            "status": "approved", "request_id": request_id, "worker_id": rec["worker_id"],
+                            "token": raw_token, "token_prefix": rec.get("token_prefix", ""),
+                            "roles": list(rec.get("assigned_roles") or ["general"]),
+                            "fallbacks": list(rec.get("assigned_fallbacks") or []),
+                            "harness": rec.get("harness", "custom"), "board_url": rec.get("board_url", ""),
+                        }
+                else:
+                    err = BoardError("Unknown enrollment state.", 500)
 
-            status = rec.get("status")
-            if status == "pending":
-                rec["last_seen_at"] = now
-                return {
-                    "status": "pending",
-                    "request_id": request_id,
-                    "code": rec["code"],
-                    "expires_in_sec": max(0, int(rec["expires_at"] - now)),
-                    "poll_interval_sec": 3,
-                }
-            if status == "denied":
-                reason = rec.get("reason", "Denied by board administrator")
-                self._requests.pop(request_id, None)
-                return {
-                    "status": "denied",
-                    "request_id": request_id,
-                    "reason": reason,
-                }
-            if status == "approved":
-                raw_token = rec.pop("handoff_token", None)
-                self._requests.pop(request_id, None)
-                if not raw_token:
-                    raise BoardError("Enrollment token was already claimed.", 410)
-                return {
-                    "status": "approved",
-                    "request_id": request_id,
-                    "worker_id": rec["worker_id"],
-                    "token": raw_token,
-                    "token_prefix": rec.get("token_prefix", ""),
-                    "roles": list(rec.get("assigned_roles") or ["general"]),
-                    "fallbacks": list(rec.get("assigned_fallbacks") or []),
-                    "harness": rec.get("harness", "custom"),
-                    "board_url": rec.get("board_url", ""),
-                }
-            raise BoardError("Unknown enrollment state.", 500)
+        self._purge_db(self._store, exp_r + ([delete_id] if delete_id else []), exp_c)
+        if err is not None:
+            raise err
+        assert resp is not None
+        return resp
 
 
 class DiscoveryBeacon:

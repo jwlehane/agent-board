@@ -2,7 +2,9 @@
 
 All notable changes to `agent-board` are documented in this file.
 
-## Unreleased (v0.10.0)
+## v0.10.0 — 2026-12-20
+
+Multi-channel push notifications, parallel subagent swarms with model/thinking tiers, SQLite-backed enrollment & security hardening, per-card git worktree isolation, new agent harnesses, and modular backend/frontend splits.
 
 ### Added
 - **Multi-Channel Proactive Push Notifications (`board/notifications.py`, `board/notification_adapters.py`, `board/notification_routes.py`, `board/web/notifications.js`):** Zero-dependency outbound adapters for **Telegram Bot API**, **Slack incoming webhooks**, **Discord webhooks**, **ntfy topics**, and **custom HMAC-SHA256 webhooks** with custom header support.
@@ -10,6 +12,20 @@ All notable changes to `agent-board` are documented in this file.
   - Wired to `task.gate_pending`, `task.review`, `task.blocked`, `task.unblocked` (dependency completion + manual unblock/requeue), and `task.stale` (cooldown-deduplicated stale alert sweep + `sweep_stale_tasks`).
   - Role and minimum-priority filtering, secret redaction in API/UI responses, secret preservation on `PATCH`, SSRF/scheme/CRLF validation, and full backwards compatibility with `AGENT_BOARD_WEBHOOK_URL` / `AGENT_BOARD_WEBHOOK_SECRET`.
   - Admin REST API (`/api/notifications*`), CLI (`agent-board notify list|add|test|delete|check-stale`), MCP tools (`board_notifications`, `board_notification_test`), `#task=<id>` UI deep-links, and the **Push Notifications & Webhooks** management card in the Workers tab.
+- **Parallel Swarms & Model/Thinking Tiers (`board/swarms.py`, `board/web/swarms.js`):** Fan out parallel subtasks under a parent card (`POST /api/swarms`, `POST /api/tasks/<id>/swarm`, MCP `board_swarm`, CLI `agent-board swarm`, and **Spawn Swarm** modal in the Web UI), with optional automatic fan-in synthesis card (`depends_on` all subtasks) and `parent_id` tracking (up to 16 subtasks per call).
+  - Added `model_tier` (`auto`, `fast`, `standard`, `deep`) and `thinking_level` (`auto`, `low`, `medium`, `high`) to tasks and recurring schedules, resolved dynamically at claim time (`effective_model_tier`, `effective_thinking_level`) and exported as `CARD_MODEL_TIER`, `EFFECTIVE_MODEL_TIER`, `CARD_THINKING_LEVEL`, and `EFFECTIVE_THINKING_LEVEL` to adapters.
+  - Added CLI `agent-board edit` / `task-update` and `POST /api/tasks/<id>` / `PATCH /api/tasks/<id>` support for `model_tier`, `thinking_level`, `branch`, and `parent_id`.
+- **SQLite Join Codes, Enrollment Persistence, Rate Limits & Audit Log (`board/security.py`, Migration 13):**
+  - Migration 13 (`swarms_tiers_and_security`) adds `worker_join_codes`, `enrollment_requests`, and `credential_audit_log` tables, plus `parent_id`, `model_tier`, `thinking_level` on `tasks` and `model_tier`, `thinking_level` on `schedules`.
+  - Worker join codes and pending enrollment requests persist across server restarts in SQLite (plaintext handoff tokens are never written to disk).
+  - Thread-safe `SlidingRateLimiter` protects token auth, join/enrollment endpoints, and OAuth flows; `credential_audit_log` records redacted credential/token/invite/enrollment events (`GET /api/audit` and **Audit Log** modal in the Web UI).
+- **Per-Card Git Worktree Isolation (`scripts/worker-worktree.sh`, `scripts/agent-worker.sh`):** Enable `--worktree` (or `worktree: true` / `WORKER_USE_WORKTREE=1` and optional `worktree_root` / `WORKER_WORKTREE_ROOT`) to give each claimed card its own isolated git worktree (`ab/<card_id>` or `CARD_BRANCH`), automatically recording the branch on the card and preserving worktrees that retain uncommitted or unpushed commits on teardown.
+- **New Agent Harnesses & Tier-Aware Adapter Routing (`adapters/grok.sh`, `board/migrations.py`):** Added built-in support for `grok` (Grok Build CLI via `adapters/grok.sh`), `openclaw` (OpenClaw CLI), `t3-code` (T3 Code GUI/orchestrator), and `grokbot` (Grok Bot cloud VM), plus `*_MODEL_{FAST,STANDARD,DEEP}` tier routing across `agy`, `claude`, `codex`, `aider`, `opencode`, and `grok` adapters.
+
+### Changed
+- **Modular Backend & Frontend Splits:**
+  - Extracted `board/catalog_store.py` (`CatalogStoreMixin`), `board/oauth_store.py` (`OAuthStoreMixin`), `board/oauth.py`, `board/admin_routes.py`, `board/swarms.py`, and `board/security.py` out of `store.py`, `server.py`, `mcp.py`, and `discovery.py`.
+  - Extracted zero-build ES modules `board/web/app.js`, `board/web/swarms.js`, and `board/web/notifications.js` from `board/web/index.html`, bringing every core file back under `LINT_BUDGET.md` ceilings.
 
 ## v0.9.0 — 2026-12-19
 

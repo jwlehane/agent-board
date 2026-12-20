@@ -47,7 +47,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     reviewer_principal TEXT,
     review_lease_expires_at INTEGER,
     review_round     INTEGER NOT NULL DEFAULT 0,      -- count of 'changes requested' verdicts
-    import_key       TEXT                             -- stable key of a card imported from a plan (unique when set)
+    import_key       TEXT,                            -- stable key of a card imported from a plan (unique when set)
+    parent_id        TEXT,                            -- optional parent task id for parallel swarm subtasks
+    model_tier       TEXT NOT NULL DEFAULT 'auto',    -- auto | fast | standard | deep
+    thinking_level   TEXT NOT NULL DEFAULT 'auto'     -- auto | low | medium | high
 );
 
 CREATE TABLE IF NOT EXISTS comments (
@@ -211,6 +214,8 @@ CREATE TABLE IF NOT EXISTS schedules (
     priority         INTEGER NOT NULL DEFAULT 1,
     assigned_harness TEXT,
     assigned_worker  TEXT,
+    model_tier       TEXT NOT NULL DEFAULT 'auto',
+    thinking_level   TEXT NOT NULL DEFAULT 'auto',
     repo             TEXT NOT NULL DEFAULT '',
     title_template   TEXT NOT NULL,
     body_template    TEXT NOT NULL DEFAULT '',
@@ -227,6 +232,7 @@ CREATE TABLE IF NOT EXISTS schedules (
 
 CREATE INDEX IF NOT EXISTS idx_tasks_status   ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_tasks_role     ON tasks(role);
+CREATE INDEX IF NOT EXISTS idx_tasks_parent   ON tasks(parent_id);
 CREATE INDEX IF NOT EXISTS idx_comments_task  ON comments(task_id);
 CREATE INDEX IF NOT EXISTS idx_runs_task      ON runs(task_id);
 CREATE INDEX IF NOT EXISTS idx_handoffs_task  ON handoffs(task_id);
@@ -269,3 +275,36 @@ CREATE TABLE IF NOT EXISTS notification_deliveries (
 );
 
 CREATE INDEX IF NOT EXISTS idx_notif_deliv_channel ON notification_deliveries(channel_id, created_at DESC);
+
+-- Persistent worker join codes, enrollment knock requests, and redacted credential audit log.
+CREATE TABLE IF NOT EXISTS worker_join_codes (
+    id TEXT PRIMARY KEY, code_hash TEXT NOT NULL,
+    roles_json TEXT NOT NULL, fallbacks_json TEXT NOT NULL,
+    harness TEXT NOT NULL DEFAULT '', label TEXT NOT NULL DEFAULT '',
+    require_approval INTEGER NOT NULL DEFAULT 0, replace_tokens INTEGER NOT NULL DEFAULT 0,
+    created_by TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS enrollment_requests (
+    request_id TEXT PRIMARY KEY, code TEXT NOT NULL, secret_hash TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending', worker_id TEXT NOT NULL,
+    hostname TEXT NOT NULL DEFAULT 'unknown', client_ip TEXT NOT NULL DEFAULT '',
+    harness TEXT NOT NULL DEFAULT 'custom', agent_type TEXT NOT NULL DEFAULT 'cli',
+    requested_roles_json TEXT NOT NULL, requested_fallbacks_json TEXT NOT NULL,
+    assigned_roles_json TEXT NOT NULL, assigned_fallbacks_json TEXT NOT NULL,
+    mem_avail_mb INTEGER, meta_json TEXT NOT NULL DEFAULT '{}',
+    repo_dir TEXT NOT NULL DEFAULT '', token_prefix TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL,
+    last_seen_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS credential_audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT NOT NULL,
+    actor TEXT NOT NULL DEFAULT '', target TEXT NOT NULL DEFAULT '',
+    client_ip TEXT NOT NULL DEFAULT '', detail_json TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_created ON credential_audit_log(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_join_codes_exp ON worker_join_codes(expires_at);
+CREATE INDEX IF NOT EXISTS idx_enroll_req_exp ON enrollment_requests(expires_at);
