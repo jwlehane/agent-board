@@ -8,18 +8,18 @@ For whoever looks after a client's board. It assumes the desk profile (`sudo bas
 | :--- | :--- |
 | Code (replaced on every install) | `/opt/agent-board`, owned by root |
 | Database and token registry | `/var/lib/agent-board/board.db`, `tokens.json` (user `agent-board`, folder `0750`, files `0600`) |
-| Backups (14 kept, each with a `.json` manifest) | `/var/lib/agent-board/backups/board-YYYYMMDDTHHMMSSZ.db` |
+| Backups (14 kept) | `/var/lib/agent-board/backups/`: for each, `board-YYYYMMDDTHHMMSSZ.db`, `.tokens.json` and the `.json` manifest with both checksums. The offsite copy command gets all three |
 | Settings: host, port, public URL, offsite copy command | `/etc/agent-board/desk.env` |
 | Services | `agent-board.service`; `agent-board-backup.timer` (02:30 nightly); `agent-board-drill.timer` (Sunday 03:30); `agent-board-tunnel.service` |
 | Tunnel config and credentials | `/etc/cloudflared/agent-board.yml`, `/etc/cloudflared/agent-board.json` |
 | CLI (runs as `agent-board` with the desk settings) | `sudo agent-board ...` |
 
-Backups hold `board.db` only. `tokens.json` (hashes of every `abt_` token and approver link) is not in them: see [Moving to a new server](#moving-to-a-new-server).
+A backup holds the database and the token registry. The registry stores hashes, never a usable token, so a backup can sit in the client's cloud drive, and it is all a new server needs.
 
 ## Is it healthy?
 
 ```bash
-sudo agent-board doctor                                   # database, tokens file, last backup and drill
+sudo agent-board doctor                                   # the board answering, database, tokens, last backup and drill
 sudo agent-board public-check https://board.example.com   # the way in, as Claude sees it
 systemctl status agent-board agent-board-tunnel
 systemctl list-timers 'agent-board-*'
@@ -48,37 +48,41 @@ cd ~/agent-board && git pull --ff-only     # the checkout you installed from
 sudo bash install.sh --profile desk
 ```
 
-The installer replaces the code, keeps the database, tokens and settings (host, port, public URL, copy command), migrates the database (saving a copy next to it first), restarts the board, and ends with a backup and a drill. It exits with an error if either fails. `agent-board update` is for the personal install; on a desk it refuses and prints these two steps.
+The installer stops the board, replaces the code, keeps the database, tokens and settings (host, port, public URL, copy command), migrates the database (saving a copy next to it first), starts the board, and ends with a backup and a drill. It exits with an error if either fails. `agent-board update` is for the personal install; on a desk it refuses and prints these two steps.
 
 ## Restore from a backup (same server)
 
-Rehearsed on a staged desk install after a crash: the board came back with exactly the backed-up cards, and the drill and `doctor` passed.
-
 ```bash
-sudo -i
-systemctl stop agent-board
-cd /var/lib/agent-board
-ls -1 backups/                                  # newest last
-B=backups/board-YYYYMMDDTHHMMSSZ.db
-sha256sum "$B"; grep sha256 "${B%.db}.json"     # the two must match; if not, pick another
-mkdir before-restore && mv board.db* before-restore/   # the -wal and -shm files must go too
-install -o agent-board -g agent-board -m 0600 "$B" board.db
-systemctl start agent-board
-agent-board doctor
+sudo agent-board restore --list            # every backup, oldest first: time, cards, tokens; a damaged one says NOT USABLE
+sudo systemctl stop agent-board
+sudo agent-board restore                   # the newest, or name one: sudo agent-board restore board-YYYYMMDDTHHMMSSZ.db
+sudo systemctl start agent-board
+sudo agent-board doctor
+sudo agent-board backup && sudo agent-board drill
 ```
 
-Cards made after that backup are gone from the board; they are still in `before-restore/board.db` until you delete it. Tokens are untouched.
+- **Checks first.** `restore` checks the backup against its manifest and runs SQLite's integrity check before it touches anything, so a bad backup changes nothing. It refuses while the board still answers, and asks before it replaces the board.
+- **Nothing is deleted.** The board it replaces, with its `-wal` and `-shm` files, goes into `/var/lib/agent-board/before-restore-<time>/`. Cards made after the backup live on there until you delete that folder.
+- **Today's tokens stay.** On the same server, the tokens in use now are kept, so a token revoked since the backup stays revoked. `--tokens backup` puts the backup's tokens back instead and names each revoked token it revives.
+- **Back up again at once.** Until the next backup, the newest one is not the board you restored, so the drill would fail.
 
 ## Moving to a new server
 
-1. Install on the new server with the same `--port`, and copy the newest backup across (from `backups/` or the offsite copy), then restore it as above.
-2. Copy `/var/lib/agent-board/tokens.json` from the old server if its disk is still readable (`install -o agent-board -g agent-board -m 0600`). If not, every token must be issued again: the owner's with `sudo agent-board token invite`, a new one for each worker, and hosted assistants reconnect through OAuth.
-3. Copy `/etc/cloudflared/agent-board.json` to the same path, then run `sudo bash scripts/tunnel.sh setup --hostname board.example.com --port PORT`. It logs in to Cloudflare once and reuses the tunnel. Without the credentials file, delete the old tunnel first (`cloudflared tunnel delete agent-board`).
-4. `sudo agent-board public-check https://board.example.com`.
+1. Install on the new server with the same port: `sudo bash install.sh --profile desk --port PORT --no-human-token`. The backup brings the owner's token.
+2. Copy the backup's three files from the old server's `backups/`, or from the offsite copy, into the new server's backups:
+   `sudo install -o agent-board -g agent-board -m 0600 board-YYYYMMDDTHHMMSSZ.* /var/lib/agent-board/backups/`
+3. Restore it by name. The installer's own first backup is newer, so `restore` without a name would pick that empty one:
+   `sudo systemctl stop agent-board && sudo agent-board restore board-YYYYMMDDTHHMMSSZ.db && sudo systemctl start agent-board`
+   The new server has no tokens yet, so the backup's come back. Any token revoked after that backup works again: check `sudo agent-board token list` and revoke what should not be there.
+4. `sudo agent-board backup && sudo agent-board drill`.
+5. Copy `/etc/cloudflared/agent-board.json` to the same path, then run `sudo bash scripts/tunnel.sh setup --hostname board.example.com --port PORT`. It logs in to Cloudflare once and reuses the tunnel. Without the credentials file, delete the old tunnel first (`cloudflared tunnel delete agent-board`).
+6. `sudo agent-board public-check https://board.example.com`. Hosted assistants that signed in before the backup stay signed in; any that first connected after it sign in again.
+
+Rehearsed as a test (`test_moving_to_a_new_server_brings_the_board_and_its_tokens`): two desk installs, the move above, and the old owner token signing in to the new board as an approver.
 
 ## Remove a desk install
 
-Take a final backup and keep a copy somewhere else first.
+Take a final backup (`sudo agent-board backup`) and copy its three files somewhere else first.
 
 ```bash
 sudo -i

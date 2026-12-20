@@ -2,6 +2,32 @@
 
 All notable changes to `agent-board` are documented in this file.
 
+## v0.8.0 — 2026-12-16
+
+A backup is now enough to rebuild a desk on a new server, and putting one back is one command.
+
+### Added
+- **`agent-board restore [BACKUP]`** (`board/backup.py: restore`): makes a backup the live board.
+  - The default is the newest backup; or name a file in the backup directory, or give a path.
+  - It checks the backup against its manifest and runs SQLite's integrity check before it changes anything.
+  - It refuses while the board answers at `AGENT_BOARD_HOST:PORT`, and asks first unless `--yes`.
+  - The replaced database, with its `-wal` and `-shm` files, is moved to `before-restore-<UTC>/` (`0700`), never deleted. A failure partway puts it back.
+  - As root, the new files get the data directory's owner, so the board's own user can open them.
+  - Tokens (`--tokens`): `auto` keeps this machine's tokens if it has any, so a token revoked since the backup stays revoked, and otherwise (a new server) restores the backup's. `keep` never touches them. `backup` replaces them and names each revoked token it brings back.
+  - `--list` shows every backup with its time, cards and tokens, and marks one that no longer matches its manifest as NOT USABLE.
+- **Token registry in backups**: `backup` writes `board-<UTC>.tokens.json` (`0600`) next to the database, with its checksum and token count in the manifest.
+  - The registry stores hashes and short prefixes only, never a usable token.
+  - A registry that cannot be read fails the backup before anything is written.
+  - `drill` checks the copy against the manifest, and pruning removes it with its backup.
+
+### Changed
+- The offsite copy command now runs once per file: the database, the token registry, then the manifest last. The offsite copy alone is enough to check and restore a backup.
+- Re-running the desk installer stops `agent-board.service` before it replaces the code and migrates, and starts it again at the end. With `--no-start` it warns that a running board stays on the old code.
+- The runbook's restore and move sections use `restore`. The move was rehearsed as a test: two desk installs, the backup's files copied across, restore by name, and the old owner token signing in to the new board as an approver.
+
+### Fixed
+- `doctor` checked `127.0.0.1:8731` whatever the board's configured address. It now checks `AGENT_BOARD_HOST:AGENT_BOARD_PORT`, so a desk on another port no longer reports UNREACHABLE.
+
 ## v0.7.0 — 2026-12-15
 
 ### Added
