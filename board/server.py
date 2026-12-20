@@ -378,7 +378,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 self._send_bytes(HTTPStatus.OK, "text/css; charset=utf-8", css_path.read_bytes())
                 return
 
-            if path in ("/notifications.js", "/app.js", "/swarms.js"):
+            if path in ("/notifications.js", "/app.js", "/swarms.js", "/initiatives.js"):
                 fname = path.lstrip("/")
                 js_path = WEB_DIR / fname
                 if not js_path.is_file():
@@ -467,7 +467,8 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     if not ident:
                         return
                     task_id = unquote(parts[2])
-                    detail = self.server.store.get_task_detail(task_id)
+                    allowed = None if reads_all_lanes(ident) else list(ident.get("roles") or [])
+                    detail = self.server.store.get_task_detail(task_id, allowed_roles=allowed)
                     if not authorized_to_read(ident, detail["task"]["role"]):
                         raise BoardError("Token not authorized for this task's role.", 403)
                     self._send_json(HTTPStatus.OK, detail)
@@ -788,6 +789,21 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
 
             if path.startswith("/api/tasks/"):
                 parts = path.strip("/").split("/")
+                if len(parts) == 6 and parts[3] == "comments" and parts[5] == "redact":
+                    if not self._require_admin(ident):
+                        return
+                    task_id = unquote(parts[2])
+                    comment_id = _parse_int(unquote(parts[4]), "comment_id", minimum=1)
+                    actor = str(ident.get("label") or ident.get("prefix") or ident.get("harness") or "admin")
+                    res = self.server.store.redact_comment(
+                        task_id,
+                        comment_id,
+                        actor=actor,
+                        reason=str(body.get("reason") or ""),
+                        client_ip=self._client_ip(),
+                    )
+                    self._send_json(HTTPStatus.OK, res)
+                    return
                 if len(parts) == 4:
                     task_id, verb = unquote(parts[2]), parts[3]
                     if verb == "swarm":

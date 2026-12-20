@@ -2,6 +2,12 @@
 
 All notable changes to `agent-board` are documented in this file.
 
+## Unreleased
+
+### Added
+- **Multi-Phase Initiative Progress Strip (`board/initiatives.py`, `board/web/initiatives.js`):** Compute topological phase layers from `parent_id` trees and `task_dependencies` chains and render an at-a-glance phase stepper in Task Detail with a 3-line rollup (*Current Phase · Shipped · Waiting on You*), lane-scoped masking for unauthorized sibling lanes, and an optional **Initiatives** toolbar filter + overview panel on the Board tab.
+- **Secret-Safe Comment Guardrails & Admin Comment Redaction (`board/initiatives.py`, `board/server.py`, `board/store.py`, `board/web/initiatives.js`):** Detect `passphrase`/`secret`/`token`/`api key`/`password` keywords in `needs_input` block reasons (and secret-like draft text), show an inline warning banner advising out-of-band storage in `~/.config/jlc/secrets.env`, and require explicit confirmation before posting. Added admin-only `POST /api/tasks/<id>/comments/<comment_id>/redact` with a 1-click Web UI **Redact** button that replaces the comment text, scrubs matching SQLite `events.payload` rows (including truncated `reason`/`note` payloads), and records a redacted `credential_audit_log` entry.
+
 ## v0.10.1 — 2026-12-20
 
 Mobile task detail modal layout hardening and `#task/<id>` deep-link routing fix.

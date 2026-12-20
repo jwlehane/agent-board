@@ -1,5 +1,6 @@
 import { initNotifications } from '/notifications.js';
 import { initSwarms } from '/swarms.js';
+import { initInitiatives, isTaskInInitiative } from '/initiatives.js';
 const COLUMNS = [
   ['ready', 'Ready'],
   ['running', 'Running'],
@@ -63,6 +64,7 @@ let userPickedMobileCol = false;
 let doneLimit = 15;
 let archiveLimit = 15;
 let showArchived = false;
+let showInitiativesOnly = false;
 let archiveDays = 7;
 
 function showToast(msg) {
@@ -550,7 +552,9 @@ Authorization: Bearer abt_<your-scoped-token>`;
 
 function renderBoard() {
   const filter = (document.getElementById('filter-role').value || '').trim().toLowerCase();
-  const filtered = filter ? currentTasks.filter((t) => (t.role || '').toLowerCase().includes(filter)) : currentTasks;
+  const roleFiltered = filter ? currentTasks.filter((t) => (t.role || '').toLowerCase().includes(filter)) : currentTasks;
+  const filtered = showInitiativesOnly ? roleFiltered.filter(isTaskInInitiative) : roleFiltered;
+  initiativesUI.renderInitiativesOverview(filtered, showInitiativesOnly);
   const activeColumns = showArchived ? [...COLUMNS, ['archived', 'Archived']] : COLUMNS;
 
   const byStatus = Object.fromEntries(activeColumns.map(([status]) => [status, []]));
@@ -1160,13 +1164,17 @@ async function openTaskDetail(taskId) {
   document.getElementById('td-title').textContent = `${t.id}: ${t.title}`;
 
   const auditRe = /^\[(Completed|Blocked|Approved|Requeued|Archived|Unarchived|stale-sweep)\b/i;
+  const redactedRe = /^\[Redacted by\b/i;
   const commentsHtml = (d.comments || []).map((c) => {
-    const isAudit = auditRe.test((c.body || '').trim());
+    const bodyTxt = (c.body || '').trim();
+    const isRedacted = redactedRe.test(bodyTxt);
+    const isAudit = isRedacted || auditRe.test(bodyTxt);
     const tsStr = fmtAbsTime(c.created_at);
-    return `<div class="comment-item${isAudit ? ' comment-audit' : ''}">
+    const redactBtn = initiativesUI.renderCommentRedactButton(c, isAdmin);
+    return `<div class="comment-item${isAudit ? ' comment-audit' : ''}${isRedacted ? ' comment-redacted' : ''}">
       <div class="comment-head">
         <span>${esc(c.author)}</span>
-        <span title="${esc(tsStr)}">${esc(tsStr)}</span>
+        <span style="display:inline-flex;align-items:center;gap:0.4rem"><span title="${esc(tsStr)}">${esc(tsStr)}</span>${redactBtn}</span>
       </div>
       <div class="comment-body" style="font-size:${isAudit ? '0.77rem' : '0.84rem'};line-height:1.45">${isAudit ? esc(c.body) : renderMarkdown(c.body)}</div>
     </div>`;
@@ -1272,6 +1280,7 @@ async function openTaskDetail(taskId) {
 
   document.getElementById('td-body').innerHTML = `
     ${calloutHtml}
+    ${initiativesUI.renderInitiativeStrip(d)}
     <div class="task-meta">
       <span class="pill">${esc(t.status)}</span>
       <span class="pill">${esc(t.role)}</span>
@@ -1307,8 +1316,9 @@ async function openTaskDetail(taskId) {
     <div style="min-inline-size:0"><strong style="font-size:0.82rem">Comments (${(d.comments || []).length})</strong><div style="display:grid;grid-template-columns:minmax(0,1fr);gap:0.45rem;margin-top:0.4rem;min-inline-size:0">${commentsHtml}</div></div>
     <div class="field">
       <label for="td-comment-input">Add Comment</label>
+      ${initiativesUI.renderSecretGuardBanner(d)}
       <div class="comment-compose">
-        <input id="td-comment-input" placeholder="Write a note or guidance for workers...">
+        <input id="td-comment-input" placeholder="${d.secret_input_warning?.warn ? 'Do not paste secrets here — add to ~/.config/jlc/secrets.env and confirm...' : 'Write a note or guidance for workers...'}">
         <button type="button" class="btn btn-primary" id="td-add-comment">Post</button>
       </div>
     </div>`;
@@ -1335,10 +1345,12 @@ async function openTaskDetail(taskId) {
   }
   document.getElementById('td-foot').innerHTML = `<span class="mono" style="font-size:0.74rem;color:var(--muted)">Created by ${esc(t.created_by)}</span><div style="display:flex;gap:0.5rem;flex-wrap:wrap">${actions.join('')}</div>`;
   swarmsUI.bindTaskSwarmEvents(document.getElementById('td-body'), d);
+  initiativesUI.bindTaskInitiativeAndSecretEvents(document.getElementById('td-body'), d);
 
   document.getElementById('td-add-comment').onclick = async () => {
     const val = document.getElementById('td-comment-input').value.trim();
     if (!val) return;
+    if (!initiativesUI.canSubmitComment(document.getElementById('td-body'), d, val)) return;
     try {
       await api('POST', `/api/tasks/${encodeURIComponent(taskId)}/comment`, { body: val });
       await openTaskDetail(taskId);
@@ -1898,6 +1910,17 @@ document.getElementById('btn-toggle-archived').addEventListener('click', async (
   showArchived = !showArchived;
   e.currentTarget.setAttribute('aria-pressed', String(showArchived));
   await refreshAll();
+});
+
+document.getElementById('btn-toggle-initiatives')?.addEventListener('click', (e) => {
+  showInitiativesOnly = !showInitiativesOnly;
+  e.currentTarget.setAttribute('aria-pressed', String(showInitiativesOnly));
+  renderBoard();
+});
+
+document.getElementById('initiatives-overview')?.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-open-task]');
+  if (btn) openTaskDetail(btn.dataset.openTask);
 });
 
 document.getElementById('kanban-grid').addEventListener('click', (e) => {
@@ -2676,6 +2699,7 @@ document.getElementById('btn-stale-sweep').addEventListener('click', async () =>
 
 const notifUI = initNotifications({ api, esc, showToast, fmtAbsTime, refreshAll, getIsAdmin: () => isAdmin });
 const swarmsUI = initSwarms({ api, esc, showToast, fmtAbsTime, refreshAll, openTaskDetail, getIsAdmin: () => isAdmin });
+const initiativesUI = initInitiatives({ api, esc, showToast, refreshAll, openTaskDetail, getIsAdmin: () => isAdmin });
 populateAgentSelect();
 syncAllLanePickers();
 updateSetupSnippets();

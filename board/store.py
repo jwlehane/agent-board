@@ -31,8 +31,15 @@ from typing import Any, Dict, List, Optional
 
 from board import today as today_mod
 from board.catalog_store import CatalogStoreMixin
+from board.initiatives import (
+    build_initiative_progress_conn,
+    detect_secret_input_risk,
+    is_in_initiative,
+    redact_comment_conn,
+)
 from board.migrations import run_migrations
 from board.oauth_store import OAuthStoreMixin
+from board.security import record_audit_event
 from board.swarms import (
     enrich_subtasks_conn,
     list_subtasks_conn,
@@ -381,7 +388,10 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin):
             t["latest_handoff_conclusion"] = latest_conclusions.get(tid, "")
 
         enrich_dependencies_conn(conn, tasks)
-        return enrich_subtasks_conn(conn, tasks)
+        enriched = enrich_subtasks_conn(conn, tasks)
+        for t in enriched:
+            t["in_initiative"] = is_in_initiative(t)
+        return enriched
 
     # ------------------------------------------------------------------
     # Tasks CRUD & State Machine
@@ -618,7 +628,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin):
             finally:
                 conn.close()
 
-    def get_task_detail(self, task_id: str) -> Dict[str, Any]:
+    def get_task_detail(self, task_id: str, *, allowed_roles: Optional[List[str]] = None) -> Dict[str, Any]:
         with self._lock:
             conn = self._connect()
             try:
@@ -642,6 +652,11 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin):
                     dict(r)
                     for r in conn.execute("SELECT * FROM dead_ends WHERE task_id=? ORDER BY id DESC", (task_id,)).fetchall()
                 ]
+                expanded_roles = (
+                    None
+                    if (allowed_roles is None or "*" in allowed_roles)
+                    else list(dict.fromkeys(list(allowed_roles) + [self._resolve_lane_conn(conn, r) for r in allowed_roles]))
+                )
                 return {
                     "task": task_dict,
                     "comments": comments,
@@ -649,6 +664,8 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin):
                     "handoffs": handoffs,
                     "dead_ends": dead_ends,
                     "subtasks": list_subtasks_conn(conn, task_id),
+                    "initiative": build_initiative_progress_conn(conn, task_id, allowed_roles=expanded_roles),
+                    "secret_input_warning": detect_secret_input_risk(task_dict),
                 }
             finally:
                 conn.close()
@@ -854,6 +871,37 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin):
                 raise
             finally:
                 conn.close()
+
+    def redact_comment(
+        self,
+        task_id: str,
+        comment_id: int,
+        *,
+        actor: str,
+        reason: str = "",
+        client_ip: str = "",
+    ) -> Dict[str, Any]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                res = redact_comment_conn(self, conn, task_id, comment_id, actor=actor, reason=reason)
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+        if not res.get("already_redacted"):
+            record_audit_event(
+                self,
+                action="comment.redacted",
+                actor=actor,
+                target=f"{task_id}#comment:{int(comment_id)}",
+                client_ip=client_ip,
+                detail={"task_id": task_id, "comment_id": int(comment_id), "scrubbed_events": res["scrubbed_events"]},
+            )
+        return res
 
     def handoff_task(
         self,

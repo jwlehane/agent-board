@@ -496,4 +496,67 @@ details.tip-box p, details.tip-box ul { margin: 0.45rem 0 0; color: var(--muted)
 footer.brand-foot { text-align: center; font-size: 0.75rem; color: var(--muted); }
 footer.brand-foot a { color: var(--accent); text-decoration: none; }
 footer.brand-foot a:hover { text-decoration: underline; }
+/* Multi-phase initiative progress strip & secret-safe guardrails */
+.init-strip {
+  display: grid; gap: 0.55rem; padding: 0.7rem 0.85rem; border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--border));
+  background: color-mix(in srgb, var(--accent) 6%, var(--surface-2));
+  min-inline-size: 0; max-inline-size: 100%;
+}
+.init-strip-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.4rem; font-size: 0.84rem; }
+.init-progress { inline-size: 100%; block-size: 8px; accent-color: var(--ok); }
+.init-stepper {
+  list-style: none; margin: 0; padding: 0;
+  display: flex; flex-wrap: wrap; align-items: stretch; gap: 0.45rem;
+  min-inline-size: 0;
+}
+.init-arrow { display: inline-flex; align-items: center; color: var(--muted); font-weight: 700; font-size: 0.9rem; }
+.init-step {
+  flex: 1 1 150px; min-inline-size: 0; display: grid; gap: 0.35rem; align-content: start;
+  padding: 0.48rem 0.6rem; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface); font-size: 0.76rem;
+}
+.init-step[data-phase-status="done"] { border-color: color-mix(in srgb, var(--ok) 55%, var(--border)); }
+.init-step[data-phase-status="waiting_on_you"] { border-color: color-mix(in srgb, var(--warn) 65%, var(--border)); }
+.init-step[data-phase-status="blocked"] { border-color: color-mix(in srgb, var(--danger) 60%, var(--border)); }
+.init-step[data-phase-status="active"] { border-color: var(--accent); }
+.init-step[aria-current="step"] { box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 40%, transparent); }
+.init-step-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem; }
+.init-step-tasks { display: grid; gap: 0.28rem; min-inline-size: 0; }
+.init-task-btn {
+  appearance: none; cursor: pointer; text-align: start; font: inherit; color: var(--text);
+  display: grid; gap: 0.16rem; padding: 0.3rem 0.45rem; border-radius: 6px;
+  border: 1px solid var(--border); background: var(--surface-2); min-inline-size: 0;
+}
+.init-task-btn:hover, .init-task-btn:focus-visible { border-color: var(--accent); outline: none; }
+.init-task-btn[data-focus="true"] { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, var(--surface-2)); }
+.init-task-name { font-weight: 600; font-size: 0.76rem; overflow-wrap: anywhere; }
+.init-task-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem; font-size: 0.68rem; color: var(--muted); }
+.init-rollup { display: grid; gap: 0.28rem; padding-block-start: 0.4rem; border-block-start: 1px dashed var(--border); font-size: 0.78rem; }
+.init-rollup-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem 0.45rem; min-inline-size: 0; }
+.init-chip-btn { appearance: none; cursor: pointer; }
+.init-chip-btn:hover { border-color: var(--accent); }
+.init-overview {
+  display: grid; gap: 0.6rem;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+}
+.init-overview-card {
+  display: grid; gap: 0.4rem; padding: 0.65rem 0.8rem; border-radius: 10px;
+  border: 1px solid var(--border); background: var(--surface); min-inline-size: 0;
+}
+.init-overview-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.35rem; font-size: 0.84rem; }
+.init-overview-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem; }
+.secret-guard-banner {
+  display: grid; gap: 0.35rem; padding: 0.65rem 0.8rem; border-radius: 8px; font-size: 0.8rem;
+  border: 1px solid color-mix(in srgb, var(--warn) 70%, var(--danger));
+  background: color-mix(in srgb, var(--warn) 14%, var(--surface-2));
+  color: var(--text); min-inline-size: 0; overflow-wrap: anywhere;
+}
+.secret-guard-banner code { font-family: var(--font-mono); font-size: 0.78em; padding: 0.05rem 0.3rem; border-radius: 4px; background: color-mix(in srgb, var(--border) 45%, var(--surface)); }
+.secret-guard-ack { display: inline-flex; align-items: center; gap: 0.4rem; font-size: 0.78rem; font-weight: 600; cursor: pointer; }
+.comment-item.comment-redacted { border-color: color-mix(in srgb, var(--danger) 45%, var(--border)); font-style: italic; }
+@media (max-width: 600px) {
+  .init-stepper { flex-direction: column; }
+  .init-arrow { display: none; }
+}
 [hidden] { display: none !important; }
