@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     repo             TEXT,                            -- optional target repo hint
     branch_name      TEXT,
     acceptance       TEXT,                            -- optional acceptance criteria
-    block_kind       TEXT,                            -- dependency | needs_input | capability | transient
+    block_kind       TEXT,                            -- dependency | needs_input | capability | transient | stale
     block_reason     TEXT,
     approved_by      TEXT,                            -- human approval (gate) or builder+reviewer agreement (pair)
     approved_at      INTEGER,

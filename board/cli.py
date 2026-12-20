@@ -44,6 +44,7 @@ from board.discovery import (
     default_pending_enroll_path,
     default_worker_config_path,
     discover_boards,
+    parse_discovery_ports,
     write_secure_json,
 )
 from board.importer import parse_sprint_plan
@@ -585,6 +586,7 @@ def _run_enroll(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         else:
             discovered = discover_boards(
                 http_port=args.port,
+                http_ports=parse_discovery_ports(getattr(args, "ports", None), fallback_port=args.port),
                 discovery_port=args.discovery_port,
                 include_localhost=not args.no_localhost,
                 include_lan=not args.no_lan,
@@ -918,6 +920,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     sp_disc = sub.add_parser("discover", help="Probe localhost, LAN, and Tailscale peers for agent-board servers")
     sp_disc.add_argument("--port", type=int, default=int(os.environ.get("AGENT_BOARD_PORT", str(DEFAULT_HTTP_PORT))))
+    sp_disc.add_argument("--ports", default=os.environ.get("AGENT_BOARD_DISCOVERY_PORTS", ""), help="Comma-separated HTTP ports to probe (e.g. 8731,8732)")
     sp_disc.add_argument("--discovery-port", type=int, default=int(os.environ.get("AGENT_BOARD_DISCOVERY_PORT", str(DEFAULT_DISCOVERY_PORT))))
     sp_disc.add_argument("--no-localhost", action="store_true")
     sp_disc.add_argument("--no-lan", action="store_true")
@@ -935,6 +938,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_enr.add_argument("--mem-avail-mb", type=int, default=None)
     sp_enr.add_argument("--meta-json", default="")
     sp_enr.add_argument("--port", type=int, default=int(os.environ.get("AGENT_BOARD_PORT", str(DEFAULT_HTTP_PORT))))
+    sp_enr.add_argument("--ports", default=os.environ.get("AGENT_BOARD_DISCOVERY_PORTS", ""), help="Comma-separated HTTP ports to probe (e.g. 8731,8732)")
     sp_enr.add_argument("--discovery-port", type=int, default=int(os.environ.get("AGENT_BOARD_DISCOVERY_PORT", str(DEFAULT_DISCOVERY_PORT))))
     sp_enr.add_argument("--no-localhost", action="store_true")
     sp_enr.add_argument("--no-lan", action="store_true")
@@ -1198,6 +1202,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             extra = [args.url] if args.url else None
             boards = discover_boards(
                 http_port=args.port,
+                http_ports=parse_discovery_ports(getattr(args, "ports", None), fallback_port=args.port),
                 discovery_port=args.discovery_port,
                 include_localhost=not args.no_localhost,
                 include_lan=not args.no_lan,

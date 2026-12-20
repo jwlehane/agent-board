@@ -413,8 +413,10 @@ def stale_items(cards: List[Dict[str, Any]], skip_ids: set) -> List[Dict[str, An
         c
         for c in cards
         if c.get("status") == "blocked"
-        and c.get("block_kind") == "dependency"
-        and c.get("stale_level") in ("warn", "danger")
+        and (
+            c.get("block_kind") == "stale"
+            or (c.get("block_kind") == "dependency" and c.get("stale_level") in ("warn", "danger"))
+        )
     ]
     idle = [
         c
