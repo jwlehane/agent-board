@@ -2,6 +2,17 @@
 
 All notable changes to `agent-board` are documented in this file.
 
+## Unreleased
+
+### Fixed
+- **AGY Adapter `--effort` Guard & Fallback (`adapters/agy.sh`):** Only append `--effort` from `CARD_THINKING_LEVEL` when `MODEL` is non-empty or `AGY_ALLOW_EFFORT=1`, preventing crashes on models/CLIs that reject `--effort` with no explicit model. If `agy`/`agy-headless` still rejects `--effort` as unsupported/unknown, retry once cleanly without `--effort` and log a warning.
+
+### Added
+- **CLI Polish (`board/cli.py`):** Added `--refresh` to `agent-board doctor` (bypasses the 24h update-check cache) and `--depends-on` (comma-separated or repeatable) to `agent-board add` for both HTTP and local SQLite modes.
+
+### Docs
+- **README v0.9/v0.10 Sync (`README.md`):** Updated stale `sweep` description (`block_kind='stale'`, skips `[PINNED]`), added Everyday Features sections for Task DAG Dependencies, Native Recurring Routines, Card Editing & Move Lane, and Dead-End Memory, expanded the CLI Cheat Sheet (`edit`, `swarm`, `notify`, `discover`, `enroll`, `join-code`, `doctor --refresh`, `add --depends-on`), updated env vars (`AGY_ALLOW_EFFORT`, `AGENT_BOARD_DISCOVERY_PORTS`), and refreshed the architecture Mermaid diagram and provenance footer.
+
 ## v0.10.1 — 2026-12-20
 
 Mobile task detail modal layout hardening and `#task/<id>` deep-link routing fix.

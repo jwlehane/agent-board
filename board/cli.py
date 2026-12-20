@@ -797,6 +797,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_add.add_argument("--thinking", default="auto", choices=["auto", "low", "medium", "high"])
     sp_add.add_argument("--parent", default=None, help="Optional parent task ID for subtask hierarchy")
     sp_add.add_argument("--branch", default="", help="Optional git branch name")
+    sp_add.add_argument(
+        "--depends-on",
+        action="append",
+        default=[],
+        help="Upstream task ID(s) that must finish first (comma-separated or repeatable)",
+    )
 
     sp_asg = sub.add_parser("assign", help="Retarget a ready/blocked card to an agent type, a worker, or anyone")
     sp_asg.add_argument("task_id")
@@ -922,7 +928,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_unarch.add_argument("task_id")
     sp_unarch.add_argument("--to", choices=["done", "ready"], default="done", help="Target status (default: done)")
     sp_unarch.add_argument("--note", default="")
-    sub.add_parser("doctor", help="Run environment, config, and connectivity diagnostics (redacts secrets)")
+    sp_doc = sub.add_parser("doctor", help="Run environment, config, and connectivity diagnostics (redacts secrets)")
+    sp_doc.add_argument(
+        "--refresh",
+        action="store_true",
+        help="Bypass the 24h update-check cache and query GitHub live",
+    )
 
     sp_disc = sub.add_parser("discover", help="Probe localhost, LAN, and Tailscale peers for agent-board servers")
     sp_disc.add_argument("--port", type=int, default=int(os.environ.get("AGENT_BOARD_PORT", str(DEFAULT_HTTP_PORT))))
@@ -1283,7 +1294,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 b for b in ("claude", "agy", "agy-headless", "codex", "aider", "opencode", "muse", "cloudflared", "tailscale")
                 if shutil.which(b)
             ]
-            upd = check_for_update(__version__)
+            upd = check_for_update(__version__, force=bool(args.refresh))
             arch_days = default_archive_days()
             checks: List[Dict[str, Any]] = []
             checks_error = ""
@@ -1366,26 +1377,26 @@ def main(argv: Optional[List[str]] = None) -> int:
                 res = client._req("GET", "/api/tasks", query=q)
                 _print_out(res.get("tasks", []), args.as_json)
             elif args.cmd == "add":
-                res = client._req(
-                    "POST",
-                    "/api/tasks",
-                    {
-                        "title": args.title,
-                        "body": args.body,
-                        "role": args.role,
-                        "tier": args.tier,
-                        "priority": args.priority,
-                        "repo": args.repo,
-                        "acceptance": args.acceptance,
-                        "assigned_harness": args.agent_type,
-                        "assigned_worker": args.worker,
-                        "reviewer_type": args.reviewer_type,
-                        "model_tier": args.model_tier,
-                        "thinking_level": args.thinking,
-                        "parent_id": args.parent,
-                        "branch_name": args.branch,
-                    },
-                )
+                deps = [d.strip() for raw in (args.depends_on or []) for d in raw.split(",") if d.strip()]
+                payload_add: Dict[str, Any] = {
+                    "title": args.title,
+                    "body": args.body,
+                    "role": args.role,
+                    "tier": args.tier,
+                    "priority": args.priority,
+                    "repo": args.repo,
+                    "acceptance": args.acceptance,
+                    "assigned_harness": args.agent_type,
+                    "assigned_worker": args.worker,
+                    "reviewer_type": args.reviewer_type,
+                    "model_tier": args.model_tier,
+                    "thinking_level": args.thinking,
+                    "parent_id": args.parent,
+                    "branch_name": args.branch,
+                }
+                if deps:
+                    payload_add["depends_on"] = deps
+                res = client._req("POST", "/api/tasks", payload_add)
                 _print_warnings(res)
                 _print_out(res.get("task"), args.as_json)
             elif args.cmd == "assign":
@@ -1605,6 +1616,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     args.as_json,
                 )
             elif args.cmd == "add":
+                deps = [d.strip() for raw in (args.depends_on or []) for d in raw.split(",") if d.strip()]
                 created = store.create_task(
                     args.title,
                     args.body,
@@ -1616,6 +1628,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     assigned_harness=args.agent_type,
                     assigned_worker=args.worker,
                     reviewer_type=args.reviewer_type,
+                    depends_on=deps or None,
                     model_tier=args.model_tier,
                     thinking_level=args.thinking,
                     parent_id=args.parent,
