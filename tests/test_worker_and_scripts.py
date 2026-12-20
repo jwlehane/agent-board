@@ -289,8 +289,9 @@ class TestWorkerAndScripts(unittest.TestCase):
             self.assertIn("high", argv2)
 
     def test_repo_hygiene_and_release_metadata(self) -> None:
-        self.assertEqual(__version__, "0.10.0")
+        self.assertEqual(__version__, "0.10.1")
         changelog = (REPO_DIR / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertIn("v0.10.1", changelog)
         self.assertIn("v0.10.0", changelog)
         self.assertIn("v0.9.0", changelog)
         self.assertIn("v0.8.0", changelog)

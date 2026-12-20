@@ -168,6 +168,21 @@ class TestWorkersJoinCodeAndUx(unittest.TestCase):
             self.assertNotIn(f'id="{field_id}" list="lanes-datalist"', html_txt)
 
         self.assertIn("@container (width < 720px)", css_txt)
+        for css_needle in (
+            "grid-template-columns: minmax(0, 1fr)",
+            ".comment-body",
+            ".comment-compose",
+            ".swm-row",
+            "flex-wrap: wrap",
+            "@media (max-width: 600px)",
+            "dialog.modal",
+        ):
+            self.assertIn(css_needle, css_txt)
+        self.assertIn("function parseTaskHash(hash)", app_js_txt)
+        self.assertIn("/^#task[=/]([A-Za-z0-9_-]+)$/", app_js_txt)
+        self.assertIn("hashchange", app_js_txt)
+        self.assertIn('class="comment-body"', app_js_txt)
+        self.assertIn('class="comment-compose"', app_js_txt)
         for needle in (
             'class="responsive-table"',
             "data-join-worker=",

@@ -2,6 +2,15 @@
 
 All notable changes to `agent-board` are documented in this file.
 
+## v0.10.1 — 2026-12-20
+
+Mobile task detail modal layout hardening and `#task/<id>` deep-link routing fix.
+
+### Fixed
+- **Mobile Task Detail Overflow (`board/web/app.css`, `board/web/app.js`, `board/web/swarms.js`):** Prevented CSS Grid `minmax(auto, 1fr)` blowout inside task detail modals, comments (`.comment-body`), handoffs, callout banners, Markdown lists/code blocks, and swarm subtask rows (`.swm-row`) so long URLs, unbroken paths, and wrapped footers fit cleanly on 360px–412px phone screens.
+  - Added full-width mobile modal sizing under `@media (max-width: 600px)`, wrapping `.modal-head`/`.modal-foot`, responsive `.comment-compose`, and `min-inline-size: 0` / `max-inline-size: 100%` containment on form controls and pills.
+- **Deep-Link Hash Routing (`board/web/app.js`):** Added `parseTaskHash()` matching both `#task/<id>` and `#task=<id>` across all task ID prefixes (not just `t_*`), plus a `hashchange` listener and hash cleanup when closing the task modal.
+
 ## v0.10.0 — 2026-12-20
 
 Multi-channel push notifications, parallel subagent swarms with model/thinking tiers, SQLite-backed enrollment & security hardening, per-card git worktree isolation, new agent harnesses, and modular backend/frontend splits.

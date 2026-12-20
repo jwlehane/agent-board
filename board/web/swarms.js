@@ -19,7 +19,6 @@ export function initSwarms({ api, esc, showToast, fmtAbsTime, refreshAll, openTa
   function makeSubtaskRow(defaults = {}) {
     const row = document.createElement('div');
     row.className = 'swm-row';
-    row.style.cssText = 'display:grid;gap:0.45rem;grid-template-columns:minmax(150px,2fr) minmax(90px,1fr) auto auto auto;align-items:center;padding:0.45rem;border:1px solid var(--border);border-radius:8px;background:var(--surface-2)';
     const roleVal = esc(defaults.role || 'general');
     const titleVal = esc(defaults.title || '');
     const mtVal = defaults.model_tier || 'auto';
@@ -138,16 +137,16 @@ export function initSwarms({ api, esc, showToast, fmtAbsTime, refreshAll, openTa
       : '';
 
     const subtasksList = subtasks.length
-      ? `<div style="display:grid;gap:0.35rem;margin-top:0.4rem">${subtasks.map((st) => {
+      ? `<div style="display:grid;grid-template-columns:minmax(0,1fr);gap:0.35rem;margin-top:0.4rem;min-inline-size:0">${subtasks.map((st) => {
           const sMt = st.effective_model_tier || st.model_tier || 'auto';
           const sTl = st.effective_thinking_level || st.thinking_level || 'auto';
           const sTone = st.status === 'done' ? 'ok' : (st.status === 'blocked' ? 'danger' : '');
-          return `<div style="display:flex;flex-wrap:wrap;align-items:center;gap:0.4rem;padding:0.38rem 0.55rem;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);font-size:0.8rem">
+          return `<div style="display:flex;flex-wrap:wrap;align-items:center;gap:0.4rem;padding:0.38rem 0.55rem;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);font-size:0.8rem;min-inline-size:0;max-inline-size:100%">
             <button type="button" class="pill" data-open-task="${esc(st.id)}" style="cursor:pointer">${esc(st.id)}</button>
             <span class="pill"${sTone ? ` data-tone="${sTone}"` : ''}>${esc(st.status)}</span>
             <span class="pill">${esc(st.role)}</span>
             <span class="pill" title="Effective model / thinking">${esc(sMt)}/${esc(sTl)}</span>
-            <span style="font-weight:600">${esc(st.title)}</span>
+            <span style="font-weight:600;min-inline-size:0;overflow-wrap:anywhere">${esc(st.title)}</span>
           </div>`;
         }).join('')}</div>`
       : '<p class="desc" style="margin-top:0.25rem">No subtasks yet.</p>';

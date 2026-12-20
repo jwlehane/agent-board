@@ -47,11 +47,11 @@ This file tracks current size baselines and soft ceilings so `agent-board` stays
 
 | File | Current Lines | Soft Ceiling | Status |
 |---|---|---|---|
-| `board/web/app.js` | 2,695 | 2,800 | Refactor Watch (split out from `index.html` in v0.10.0) |
+| `board/web/app.js` | 2,711 | 2,800 | Refactor Watch (split out from `index.html` in v0.10.0) |
 | `board/web/index.html` | 1,281 | 1,500 | OK |
-| `board/web/app.css` | 445 | 600 | OK |
+| `board/web/app.css` | 499 | 600 | OK |
 | `board/web/notifications.js` | 333 | 600 | OK |
-| `board/web/swarms.js` | 263 | 600 | OK |
+| `board/web/swarms.js` | 262 | 600 | OK |
 
 ### Scripts (`scripts/`)
 

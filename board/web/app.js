@@ -1168,7 +1168,7 @@ async function openTaskDetail(taskId) {
         <span>${esc(c.author)}</span>
         <span title="${esc(tsStr)}">${esc(tsStr)}</span>
       </div>
-      <div style="font-size:${isAudit ? '0.77rem' : '0.84rem'};line-height:1.45">${isAudit ? esc(c.body) : renderMarkdown(c.body)}</div>
+      <div class="comment-body" style="font-size:${isAudit ? '0.77rem' : '0.84rem'};line-height:1.45">${isAudit ? esc(c.body) : renderMarkdown(c.body)}</div>
     </div>`;
   }).join('') || '<p style="font-size:0.8rem;color:var(--muted)">No comments yet.</p>';
 
@@ -1227,8 +1227,8 @@ async function openTaskDetail(taskId) {
   const runsHtml = runs.length
     ? `<details class="tip-box">
         <summary>Execution Runs (${runs.length})</summary>
-        <div style="display:grid;gap:0.35rem;margin-block-start:0.5rem">
-          ${runs.map((r) => `<div class="mono" style="font-size:0.74rem;padding:0.35rem 0.5rem;border:1px solid var(--border);border-radius:6px">
+        <div style="display:grid;grid-template-columns:minmax(0,1fr);gap:0.35rem;margin-block-start:0.5rem;min-inline-size:0">
+          ${runs.map((r) => `<div class="mono" style="font-size:0.74rem;padding:0.35rem 0.5rem;border:1px solid var(--border);border-radius:6px;min-inline-size:0;overflow-wrap:anywhere">
             #${esc(r.id)} · ${esc(r.worker_id || 'worker')} (${esc(r.harness || '?')}) · <strong>${esc(r.outcome || 'running')}</strong>
             · started ${esc(fmtAbsTime(r.started_at))}${r.ended_at ? ` · ended ${esc(fmtAbsTime(r.ended_at))}` : ''}
             ${r.notes ? `<div style="color:var(--muted);margin-top:0.2rem">${esc(r.notes)}</div>` : ''}
@@ -1241,8 +1241,8 @@ async function openTaskDetail(taskId) {
   const deadEndsHtml = deadEnds.length
     ? `<details class="tip-box">
         <summary>Dead Ends (${deadEnds.length})</summary>
-        <div style="display:grid;gap:0.35rem;margin-block-start:0.5rem">
-          ${deadEnds.map((de) => `<div style="font-size:0.78rem;padding:0.4rem 0.55rem;border:1px solid var(--border);border-radius:6px">
+        <div style="display:grid;grid-template-columns:minmax(0,1fr);gap:0.35rem;margin-block-start:0.5rem;min-inline-size:0">
+          ${deadEnds.map((de) => `<div style="font-size:0.78rem;padding:0.4rem 0.55rem;border:1px solid var(--border);border-radius:6px;min-inline-size:0;overflow-wrap:anywhere">
             <div class="mono" style="font-size:0.7rem;color:var(--muted)">${esc(de.author || 'agent')} (${esc(de.harness || '?')}) · ${esc(fmtAbsTime(de.created_at))}</div>
             <div><strong>Approach:</strong> ${esc(de.approach)}</div>
             <div><strong>Why failed:</strong> ${esc(de.why_failed)}</div>
@@ -1304,11 +1304,11 @@ async function openTaskDetail(taskId) {
     ${handoffsHtml}
     ${runsHtml}
     ${deadEndsHtml}
-    <div><strong style="font-size:0.82rem">Comments (${(d.comments || []).length})</strong><div style="display:grid;gap:0.45rem;margin-top:0.4rem">${commentsHtml}</div></div>
+    <div style="min-inline-size:0"><strong style="font-size:0.82rem">Comments (${(d.comments || []).length})</strong><div style="display:grid;grid-template-columns:minmax(0,1fr);gap:0.45rem;margin-top:0.4rem;min-inline-size:0">${commentsHtml}</div></div>
     <div class="field">
       <label for="td-comment-input">Add Comment</label>
-      <div style="display:flex;gap:0.5rem">
-        <input id="td-comment-input" style="flex:1" placeholder="Write a note or guidance for workers...">
+      <div class="comment-compose">
+        <input id="td-comment-input" placeholder="Write a note or guidance for workers...">
         <button type="button" class="btn btn-primary" id="td-add-comment">Post</button>
       </div>
     </div>`;
@@ -2688,8 +2688,24 @@ updateSetupSnippets();
     openInviteClaim();
   }
 }
-const initialTaskMatch = location.hash.match(/^#task=(t_[A-Za-z0-9_-]+)$/);
+function parseTaskHash(hash) {
+  const m = String(hash || '').match(/^#task[=/]([A-Za-z0-9_-]+)$/);
+  return m ? m[1] : '';
+}
+
+document.getElementById('task-detail-dialog')?.addEventListener('close', () => {
+  if (parseTaskHash(location.hash)) {
+    history.replaceState(null, '', location.pathname + location.search);
+  }
+});
+
+window.addEventListener('hashchange', () => {
+  const tid = parseTaskHash(location.hash);
+  if (tid) openTaskDetail(tid).catch((err) => showToast(err.message));
+});
+
+const initialTaskId = parseTaskHash(location.hash);
 refreshAll().then(() => {
-  if (initialTaskMatch) openTaskDetail(initialTaskMatch[1]);
+  if (initialTaskId) openTaskDetail(initialTaskId).catch((err) => showToast(err.message));
 });
 setInterval(refreshAll, 10000);
