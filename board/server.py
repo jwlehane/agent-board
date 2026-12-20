@@ -57,7 +57,10 @@ from board.mcp import (
 )
 from board.demo import seed_business_demo
 from board.importer import parse_sprint_plan
+from board.notification_routes import handle_notification_route
+from board.notifications import NotificationManager
 from board.schedules import ScheduleManager
+from board.webhooks import register_board_context, unregister_board_context
 from board.store import BoardError, BoardStore, default_archive_days, default_db_path
 from board.tokens import (
     authorized_for_role,
@@ -149,6 +152,8 @@ class AgentBoardServer(ThreadingHTTPServer):
         self.allow_remote_enroll = bool(allow_remote_enroll)
         self.enrollment = EnrollmentManager(auto_approve=auto_approve_enrollment)
         self.schedules = ScheduleManager(store)
+        self.notifications = NotificationManager(store)
+        register_board_context(store.db_path, board_url=self.public_url, board_name=self.board_name)
         self._scheduler_stop = threading.Event()
         self._scheduler_thread: Optional[threading.Thread] = None
         if scheduler_interval_sec and float(scheduler_interval_sec) > 0:
@@ -158,6 +163,10 @@ class AgentBoardServer(ThreadingHTTPServer):
                 while not self._scheduler_stop.wait(interval):
                     try:
                         self.schedules.tick_due_schedules()
+                    except Exception:
+                        pass
+                    try:
+                        self.notifications.tick_stale_alerts(board_url=self.public_url, board_name=self.board_name)
                     except Exception:
                         pass
 
@@ -178,6 +187,7 @@ class AgentBoardServer(ThreadingHTTPServer):
 
     def server_close(self) -> None:
         self._scheduler_stop.set()
+        unregister_board_context(self.store.db_path)
         if self.beacon is not None:
             self.beacon.stop()
             self.beacon = None
@@ -348,6 +358,14 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 self._send_bytes(HTTPStatus.OK, "text/css; charset=utf-8", css_path.read_bytes())
                 return
 
+            if path == "/notifications.js":
+                js_path = WEB_DIR / "notifications.js"
+                if not js_path.is_file():
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "notifications.js not found"})
+                    return
+                self._send_bytes(HTTPStatus.OK, "application/javascript; charset=utf-8", js_path.read_bytes())
+                return
+
             if path == "/.well-known/oauth-protected-resource":
                 self._send_json(HTTPStatus.OK, oauth_protected_resource(self._base_url()))
                 return
@@ -500,6 +518,13 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {"schedules": self.server.schedules.list_schedules()})
                 return
 
+            if path.startswith("/api/notifications"):
+                ident = self._require_auth(allow_local_ui=True)
+                if not ident:
+                    return
+                if handle_notification_route(self, "GET", path, qs, ident):
+                    return
+
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})
         except BoardError as exc:
             self._send_json(exc.status_code, {"error": str(exc)})
@@ -647,6 +672,8 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
             if not ident:
                 return
             if self._refuse_advisor_write(ident, path):
+                return
+            if path.startswith("/api/notifications") and handle_notification_route(self, "POST", path, {}, ident):
                 return
             body = self._read_json()
             author = ident.get("label") or ident.get("harness") or "agent"
@@ -1308,6 +1335,8 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 return
             if not self._require_admin(ident):
                 return
+            if path.startswith("/api/notifications") and handle_notification_route(self, "PATCH", path, {}, ident):
+                return
             if path.startswith("/api/schedules/") and len(parts) == 3:
                 sid = unquote(parts[2])
                 body = self._read_json()
@@ -1445,6 +1474,8 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 sid = unquote(parts[2])
                 res = self.server.schedules.delete_schedule(sid)
                 self._send_json(HTTPStatus.OK, res)
+                return
+            if path.startswith("/api/notifications") and handle_notification_route(self, "DELETE", path, {}, ident):
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})
         except BoardError as exc:

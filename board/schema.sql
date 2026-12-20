@@ -237,3 +237,35 @@ CREATE INDEX IF NOT EXISTS idx_oauth_tokens_refresh ON oauth_tokens(refresh_hash
 CREATE INDEX IF NOT EXISTS idx_oauth_tokens_parent  ON oauth_tokens(parent_prefix);
 CREATE INDEX IF NOT EXISTS idx_task_deps_upstream   ON task_dependencies(depends_on_id);
 CREATE INDEX IF NOT EXISTS idx_schedules_due        ON schedules(enabled, next_run_at);
+
+-- Multi-channel proactive push notifications & outbound webhooks.
+CREATE TABLE IF NOT EXISTS notification_channels (
+    id               TEXT PRIMARY KEY,
+    name             TEXT NOT NULL,
+    kind             TEXT NOT NULL,                   -- telegram | slack | discord | ntfy | webhook
+    config_json      TEXT NOT NULL DEFAULT '{}',
+    events_json      TEXT NOT NULL DEFAULT '[]',
+    roles_json       TEXT NOT NULL DEFAULT '["*"]',
+    min_priority     INTEGER NOT NULL DEFAULT 0,
+    enabled          INTEGER NOT NULL DEFAULT 1,
+    last_sent_at     INTEGER,
+    last_status      TEXT NOT NULL DEFAULT '',        -- ok | error | ''
+    last_error       TEXT NOT NULL DEFAULT '',
+    created_by       TEXT NOT NULL DEFAULT 'human',
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS notification_deliveries (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id       TEXT NOT NULL,
+    event            TEXT NOT NULL,
+    task_id          TEXT NOT NULL DEFAULT '',
+    ok               INTEGER NOT NULL,
+    status_code      INTEGER,
+    latency_ms       INTEGER NOT NULL DEFAULT 0,
+    error            TEXT NOT NULL DEFAULT '',
+    created_at       INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_notif_deliv_channel ON notification_deliveries(channel_id, created_at DESC);

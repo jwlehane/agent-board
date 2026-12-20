@@ -31,7 +31,7 @@ from typing import Any, Dict, List, Optional
 
 from board import today as today_mod
 from board.migrations import run_migrations
-from board.webhooks import emit_event
+from board.webhooks import emit_event, set_thread_db
 from board.workflows import (
     enrich_dependencies_conn,
     find_newly_unblocked_conn,
@@ -126,6 +126,7 @@ class BoardStore:
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
+        set_thread_db(self.db_path)
         conn = sqlite3.connect(str(self.db_path), timeout=15.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
@@ -288,7 +289,7 @@ class BoardStore:
 
         event_max: Dict[str, int] = {}
         for r in conn.execute(
-            f"SELECT task_id, MAX(created_at) AS max_at FROM events WHERE task_id IN ({placeholders}) GROUP BY task_id",
+            f"SELECT task_id, MAX(created_at) AS max_at FROM events WHERE task_id IN ({placeholders}) AND kind != 'stale_alert' GROUP BY task_id",
             ids,
         ).fetchall():
             event_max[r["task_id"]] = int(r["max_at"] or 0)
@@ -1007,7 +1008,8 @@ class BoardStore:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
-                if not conn.execute("SELECT 1 FROM tasks WHERE id=?", (task_id,)).fetchone():
+                row = conn.execute("SELECT title, role, status FROM tasks WHERE id=?", (task_id,)).fetchone()
+                if not row:
                     raise BoardError(f"Task '{task_id}' not found.", 404)
                 conn.execute(
                     "UPDATE tasks SET status='ready', block_kind=NULL, block_reason=NULL, lease_expires_at=NULL, "
@@ -1022,6 +1024,8 @@ class BoardStore:
                     )
                 self._log_event(conn, task_id, "requeued", {"author": author, "note": note[:200]})
                 conn.execute("COMMIT")
+                if row["status"] == "blocked":
+                    emit_event("task.unblocked", {"task_id": task_id, "title": row["title"], "role": row["role"], "author": author, "note": note})
                 return {"ok": True, "task_id": task_id, "status": "ready"}
             except Exception:
                 conn.execute("ROLLBACK")
@@ -2218,7 +2222,7 @@ class BoardStore:
                       AND t.created_at < ?
                       AND lower(t.title) NOT LIKE '[pinned]%'
                       AND NOT EXISTS (SELECT 1 FROM comments c WHERE c.task_id = t.id AND c.created_at >= ?)
-                      AND NOT EXISTS (SELECT 1 FROM events e WHERE e.task_id = t.id AND e.created_at >= ?)
+                      AND NOT EXISTS (SELECT 1 FROM events e WHERE e.task_id = t.id AND e.kind != 'stale_alert' AND e.created_at >= ?)
                     ORDER BY t.created_at ASC
                     """,
                     (cutoff, cutoff, cutoff),
@@ -2243,6 +2247,7 @@ class BoardStore:
                 conn.execute("COMMIT")
                 for t in targets:
                     emit_event("task.blocked", {"task_id": t["id"], "title": t["title"], "role": t["role"], "kind": "stale", "reason": reason})
+                    emit_event("task.stale", {"task_id": t["id"], "title": t["title"], "role": t["role"], "status": "blocked", "stale_level": "danger", "days_idle": days, "reason": reason})
                 return {"dry_run": False, "stale_days": days, "count": len(targets), "expired_count": len(targets), "tasks": targets}
             except Exception:
                 conn.execute("ROLLBACK")

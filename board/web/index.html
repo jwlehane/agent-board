@@ -231,6 +231,33 @@
         </div>
       </div>
 
+      <div class="card" id="notifications-card" hidden>
+        <div class="card-head">
+          <div>
+            <h2>Push Notifications &amp; Webhooks <span id="notif-env-pill" class="pill" data-tone="ok" hidden>env webhook active</span></h2>
+            <p class="desc">Send proactive action nudges to Telegram, Slack, Discord, ntfy, or custom HMAC-signed webhooks when cards need approval, review, unblock, or stale triage.</p>
+          </div>
+          <div class="toolbar">
+            <button type="button" class="btn" id="btn-check-stale-alerts">Check Stale Alerts</button>
+            <button type="button" class="btn btn-primary" id="btn-add-notification">+ Add Channel</button>
+          </div>
+        </div>
+        <div tabindex="0" role="region" aria-label="Push notification channels" class="table-wrap">
+          <table class="responsive-table">
+            <thead>
+              <tr>
+                <th>Channel</th>
+                <th>Provider</th>
+                <th>Events &amp; Scope</th>
+                <th>Last Status</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="notifications-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
       <div class="card" id="tokens-card">
         <div class="card-head">
           <h2>Issued Scoped Tokens</h2>
@@ -1072,9 +1099,74 @@
     </form>
   </dialog>
 
+  <dialog id="notification-dialog" class="modal" aria-labelledby="nf-title">
+    <form class="modal-inner" id="notification-form">
+      <input type="hidden" id="nf-mode" value="create"><input type="hidden" id="nf-id" value="">
+      <div class="modal-head"><h3 id="nf-title">Add Notification Channel</h3><button type="button" class="btn btn-sm" data-close="notification-dialog">Close</button></div>
+      <div class="modal-body">
+        <div class="grid-2">
+          <div class="field"><label for="nf-name">Channel Name</label><input id="nf-name" required placeholder="e.g. Ops Telegram"></div>
+          <div class="field"><label for="nf-kind">Provider</label><select id="nf-kind"><option value="telegram">Telegram Bot API</option><option value="slack">Slack Webhook</option><option value="discord">Discord Webhook</option><option value="ntfy">ntfy Topic</option><option value="webhook">Custom HMAC Webhook</option></select></div>
+        </div>
+        <div data-nf-section="telegram" class="grid-2">
+          <div class="field"><label for="nf-tg-token">Bot Token</label><input id="nf-tg-token" type="password" autocomplete="off" placeholder="123456:ABC..."></div>
+          <div class="field"><label for="nf-tg-chat">Chat ID</label><input id="nf-tg-chat" placeholder="-1001234567890"></div>
+          <div class="field"><label for="nf-tg-thread">Topic Thread ID (optional)</label><input id="nf-tg-thread" type="number" min="1" placeholder="Optional"></div>
+          <div class="field"><label for="nf-tg-api">API Base URL</label><input id="nf-tg-api" type="url" value="https://api.telegram.org"></div>
+        </div>
+        <div data-nf-section="slack" class="field" hidden><label for="nf-slack-url">Slack Incoming Webhook URL</label><input id="nf-slack-url" type="password" autocomplete="off" placeholder="https://hooks.slack.com/services/..."></div>
+        <div data-nf-section="discord" class="grid-2" hidden>
+          <div class="field"><label for="nf-dc-url">Discord Webhook URL</label><input id="nf-dc-url" type="password" autocomplete="off" placeholder="https://discord.com/api/webhooks/..."></div>
+          <div class="field"><label for="nf-dc-user">Display Name</label><input id="nf-dc-user" value="Agent Board"></div>
+        </div>
+        <div data-nf-section="ntfy" class="grid-2" hidden>
+          <div class="field"><label for="nf-ntfy-server">Server URL</label><input id="nf-ntfy-server" type="url" value="https://ntfy.sh"></div>
+          <div class="field"><label for="nf-ntfy-topic">Topic</label><input id="nf-ntfy-topic" placeholder="my-agent-board-alerts"></div>
+          <div class="field"><label for="nf-ntfy-token">Access Token (optional)</label><input id="nf-ntfy-token" type="password" autocomplete="off" placeholder="Optional Bearer token"></div>
+        </div>
+        <div data-nf-section="webhook" style="display:grid;gap:0.65rem" hidden>
+          <div class="grid-2">
+            <div class="field"><label for="nf-wh-url">Webhook URL</label><input id="nf-wh-url" type="url" placeholder="https://example.com/hooks/board"></div>
+            <div class="field"><label for="nf-wh-secret">HMAC Secret (optional)</label><input id="nf-wh-secret" type="password" autocomplete="off" placeholder="Optional HMAC-SHA256 signing secret"></div>
+          </div>
+          <div class="field"><label for="nf-wh-headers">Custom Headers JSON (optional)</label><input id="nf-wh-headers" placeholder='{"X-Team":"ops"}'></div>
+        </div>
+        <fieldset style="border:1px solid var(--border);border-radius:8px;padding:0.55rem 0.7rem;display:flex;flex-wrap:wrap;gap:0.45rem 0.85rem">
+          <legend style="font-size:0.78rem;color:var(--muted);padding:0 0.25rem">Events</legend>
+          <label style="font-size:0.8rem"><input type="checkbox" name="nf-event" value="task.gate_pending" checked> Gate pending</label>
+          <label style="font-size:0.8rem"><input type="checkbox" name="nf-event" value="task.review" checked> Ready for review</label>
+          <label style="font-size:0.8rem"><input type="checkbox" name="nf-event" value="task.blocked" checked> Blocked</label>
+          <label style="font-size:0.8rem"><input type="checkbox" name="nf-event" value="task.unblocked" checked> Unblocked</label>
+          <label style="font-size:0.8rem"><input type="checkbox" name="nf-event" value="task.stale" checked> Stale alert</label>
+          <label style="font-size:0.8rem"><input type="checkbox" name="nf-event" value="task.done"> Done</label>
+          <label style="font-size:0.8rem"><input type="checkbox" name="nf-event" value="task.approved"> Approved</label>
+          <label style="font-size:0.8rem"><input type="checkbox" name="nf-event" value="task.archived"> Archived</label>
+          <label style="font-size:0.8rem"><input type="checkbox" name="nf-event" value="schedule.triggered"> Routine triggered</label>
+        </fieldset>
+        <div class="grid-2">
+          <div class="field"><label for="nf-roles">Lane Filter (CSV or *)</label><input id="nf-roles" list="lanes-datalist" value="*"></div>
+          <div class="field"><label for="nf-min-prio">Minimum Priority</label><select id="nf-min-prio"><option value="0">P0+ (All)</option><option value="1">P1+</option><option value="2">P2+</option><option value="3">P3+</option><option value="4">P4+</option><option value="5">P5 only</option></select></div>
+        </div>
+        <div style="display:flex;gap:1rem;flex-wrap:wrap">
+          <label style="font-size:0.82rem;cursor:pointer"><input type="checkbox" id="nf-enabled" checked> Enabled</label>
+          <label id="nf-clear-secret-wrap" style="font-size:0.82rem;cursor:pointer" hidden><input type="checkbox" id="nf-clear-secret"> Clear saved secret/token</label>
+        </div>
+      </div>
+      <div class="modal-foot"><span id="nf-status" class="mono" style="font-size:0.76rem;color:var(--danger)"></span><button type="submit" class="btn btn-primary">Save Channel</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="notification-history-dialog" class="modal" aria-labelledby="nh-title">
+    <div class="modal-inner">
+      <div class="modal-head"><h3 id="nh-title">Delivery History</h3><button type="button" class="btn btn-sm" data-close="notification-history-dialog">Close</button></div>
+      <div class="modal-body" id="notification-history-body"></div>
+    </div>
+  </dialog>
+
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
   <script type="module">
+    import { initNotifications } from '/notifications.js';
     const COLUMNS = [
       ['ready', 'Ready'],
       ['running', 'Running'],
@@ -2531,6 +2623,7 @@ Authorization: Bearer abt_<your-scoped-token>`;
           policyPill.textContent = archiveDays > 0 ? `Auto-archive: ${archiveDays}d` : 'Auto-archive: Off';
         }
         document.getElementById('tokens-card').hidden = !isAdmin;
+        document.getElementById('notifications-card').hidden = !isAdmin;
         document.getElementById('btn-add-worker').hidden = !isAdmin;
         document.getElementById('btn-add-lane').hidden = !isAdmin;
         document.getElementById('btn-add-harness').hidden = !isAdmin;
@@ -2566,14 +2659,17 @@ Authorization: Bearer abt_<your-scoped-token>`;
         const jcBtn = document.getElementById('btn-worker-join-code');
         if (jcBtn) jcBtn.hidden = !isAdmin;
         if (isAdmin) {
-          const [tokRes, pendRes] = await Promise.all([
+          const [tokRes, pendRes, notifRes] = await Promise.all([
             api('GET', '/api/tokens'),
             api('GET', '/api/workers/pending').catch(() => ({ pending: [] })),
+            api('GET', '/api/notifications').catch(() => ({ channels: [] })),
           ]);
           renderTokens(tokRes.tokens || []);
           renderPendingWorkers(pendRes.pending || []);
+          notifUI.render(notifRes);
         } else {
           renderPendingWorkers([]);
+          notifUI.render({ channels: [] });
         }
         document.getElementById('invites-wrap').hidden = !(isAdmin && isHuman);
         if (isAdmin && isHuman) {
@@ -3693,6 +3789,7 @@ Authorization: Bearer abt_<your-scoped-token>`;
       }
     });
 
+    const notifUI = initNotifications({ api, esc, showToast, fmtAbsTime, refreshAll, getIsAdmin: () => isAdmin });
     populateAgentSelect();
     syncAllLanePickers();
     updateSetupSnippets();
@@ -3705,7 +3802,10 @@ Authorization: Bearer abt_<your-scoped-token>`;
         openInviteClaim();
       }
     }
-    refreshAll();
+    const initialTaskMatch = location.hash.match(/^#task=(t_[A-Za-z0-9_-]+)$/);
+    refreshAll().then(() => {
+      if (initialTaskMatch) openTaskDetail(initialTaskMatch[1]);
+    });
     setInterval(refreshAll, 10000);
   </script>
 </body>

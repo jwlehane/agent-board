@@ -2,6 +2,15 @@
 
 All notable changes to `agent-board` are documented in this file.
 
+## Unreleased (v0.10.0)
+
+### Added
+- **Multi-Channel Proactive Push Notifications (`board/notifications.py`, `board/notification_adapters.py`, `board/notification_routes.py`, `board/web/notifications.js`):** Zero-dependency outbound adapters for **Telegram Bot API**, **Slack incoming webhooks**, **Discord webhooks**, **ntfy topics**, and **custom HMAC-SHA256 webhooks** with custom header support.
+  - Migration 12 adds `notification_channels` and `notification_deliveries` tables (delivery history capped at 100 entries per channel).
+  - Wired to `task.gate_pending`, `task.review`, `task.blocked`, `task.unblocked` (dependency completion + manual unblock/requeue), and `task.stale` (cooldown-deduplicated stale alert sweep + `sweep_stale_tasks`).
+  - Role and minimum-priority filtering, secret redaction in API/UI responses, secret preservation on `PATCH`, SSRF/scheme/CRLF validation, and full backwards compatibility with `AGENT_BOARD_WEBHOOK_URL` / `AGENT_BOARD_WEBHOOK_SECRET`.
+  - Admin REST API (`/api/notifications*`), CLI (`agent-board notify list|add|test|delete|check-stale`), MCP tools (`board_notifications`, `board_notification_test`), `#task=<id>` UI deep-links, and the **Push Notifications & Webhooks** management card in the Workers tab.
+
 ## v0.9.0 — 2026-12-19
 
 Proactive multi-agent chaining, native recurring routines, first-class card editing, dead-end memory, and zero-build CSS modularization.

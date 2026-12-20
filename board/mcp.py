@@ -651,6 +651,20 @@ MCP_TOOLS: List[Dict[str, Any]] = [
             "required": ["name", "cadence", "title_template"],
         },
     },
+    {
+        "name": "board_notifications",
+        "description": "List configured push notification channels (redacted, admin only).",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "board_notification_test",
+        "description": "Send a test notification to a configured channel (admin only).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"channel_id": {"type": "string"}},
+            "required": ["channel_id"],
+        },
+    },
 ]
 
 
@@ -917,6 +931,20 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
             skip_if_open=bool(args.get("skip_if_open", True)),
             created_by=author,
         )
+
+    if name == "board_notifications":
+        if not is_admin:
+            raise BoardError("Listing notification channels requires an admin token.", 403)
+        from board.notifications import NotificationManager
+
+        return {"channels": NotificationManager(store).list_channels()}
+
+    if name == "board_notification_test":
+        if not is_admin:
+            raise BoardError("Testing notification channels requires an admin token.", 403)
+        from board.notifications import NotificationManager
+
+        return NotificationManager(store).test_channel(str(args["channel_id"]))
 
     raise BoardError(f"Unknown MCP tool: {name}", 404)
 

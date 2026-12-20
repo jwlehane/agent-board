@@ -49,6 +49,7 @@ from board.discovery import (
 )
 from board.importer import parse_sprint_plan
 from board.migrations import run_migrations
+from board.notification_routes import add_notify_subparser, run_notify_cli
 from board.store import SCHEMA_PATH, BoardError, BoardStore, default_archive_days, default_db_path
 from board.tokens import (
     DEFAULT_INVITE_TTL_SEC,
@@ -1045,6 +1046,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     t_hum.add_argument("--no-human", dest="human", action="store_false")
     t_rev = tok_sub.add_parser("revoke")
     t_rev.add_argument("prefix")
+    add_notify_subparser(sub)
 
     args = p.parse_args(argv)
     env_url = os.environ.get("AGENT_BOARD_URL") or ""
@@ -1511,6 +1513,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             elif args.cmd == "unarchive":
                 res = client._req("POST", f"/api/tasks/{quote(args.task_id, safe='')}/unarchive", {"status": args.to, "note": args.note})
                 _print_out(res, args.as_json)
+            elif args.cmd == "notify":
+                return run_notify_cli(args, None, client)
             elif args.cmd == "worker-heartbeat":
                 hb_payload: Dict[str, Any] = {
                     "worker_id": args.worker_id,
@@ -1723,6 +1727,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     )
             elif args.cmd == "unarchive":
                 _print_out(store.unarchive_task(args.task_id, "local-cli", args.to, args.note), args.as_json)
+            elif args.cmd == "notify":
+                return run_notify_cli(args, store, None)
             elif args.cmd == "worker-heartbeat":
                 meta_obj: Optional[Dict[str, Any]] = None
                 if args.meta_json:
