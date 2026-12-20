@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 from urllib.error import HTTPError, URLError
@@ -16,6 +19,7 @@ from urllib.error import HTTPError, URLError
 REPO_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_DIR))
 
+from board import cli as board_cli  # noqa: E402
 from board.migrations import MIGRATIONS, run_migrations  # noqa: E402
 from board.store import SCHEMA_PATH, BoardStore  # noqa: E402
 from board.updater import check_for_update, parse_semver  # noqa: E402
@@ -261,6 +265,63 @@ class TestMigrationsAndUpdater(unittest.TestCase):
             self.assertIn("--role backend", r_tok.stdout)
             self.assertIn("--fallbacks general", r_tok.stdout)
             self.assertIn("--harness claude", r_tok.stdout)
+
+    def test_cli_doctor_refresh_bypasses_update_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db_path = root / "board.db"
+            state_dir = root / "state"
+            cache_dir = state_dir / "agent-board"
+            cache_dir.mkdir(parents=True)
+            (cache_dir / "update_check.json").write_text(
+                json.dumps(
+                    {
+                        "repo": "jwlehane/agent-board",
+                        "checked_at": int(time.time()),
+                        "checked": True,
+                        "latest": "0.10.0",
+                        "url": "https://github.com/jwlehane/agent-board/releases/tag/v0.10.0",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            fake_resp = mock.MagicMock()
+            fake_resp.read.return_value = json.dumps(
+                {
+                    "tag_name": "v9.9.9",
+                    "html_url": "https://github.com/jwlehane/agent-board/releases/tag/v9.9.9",
+                }
+            ).encode("utf-8")
+            fake_resp.__enter__.return_value = fake_resp
+            fake_resp.__exit__.return_value = False
+
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("AGENT_BOARD_NO_UPDATE_CHECK", "AGENT_BOARD_URL", "AGENT_BOARD_TOKEN")
+            }
+            env["XDG_STATE_HOME"] = str(state_dir)
+            env["AGENT_BOARD_CONFIG"] = str(root / "no-worker.json")
+            env["AGENT_BOARD_TOKENS"] = str(root / "tokens.json")
+
+            with mock.patch.dict(os.environ, env, clear=True):
+                with mock.patch("board.updater.urlopen", return_value=fake_resp) as mock_open:
+                    buf1 = io.StringIO()
+                    with redirect_stdout(buf1):
+                        rc1 = board_cli.main(["--db", str(db_path), "--json", "doctor"])
+                    self.assertEqual(rc1, 0)
+                    out1 = json.loads(buf1.getvalue())
+                    self.assertEqual(out1["update"]["latest"], "0.10.0")
+                    self.assertEqual(mock_open.call_count, 0)
+
+                    buf2 = io.StringIO()
+                    with redirect_stdout(buf2):
+                        rc2 = board_cli.main(["--db", str(db_path), "--json", "doctor", "--refresh"])
+                    self.assertEqual(rc2, 0)
+                    out2 = json.loads(buf2.getvalue())
+                    self.assertEqual(out2["update"]["latest"], "9.9.9")
+                    self.assertTrue(out2["update"]["update_available"])
+                    self.assertEqual(mock_open.call_count, 1)
 
 
 if __name__ == "__main__":

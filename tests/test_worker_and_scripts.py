@@ -261,21 +261,60 @@ class TestWorkerAndScripts(unittest.TestCase):
             prompt_file.write_text("hello", encoding="utf-8")
             run_log = root / "run.log"
 
-            base_env = os.environ.copy()
+            base_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k
+                not in (
+                    "AGY_EFFORT",
+                    "AGY_MODEL",
+                    "AGY_MODEL_FAST",
+                    "AGY_MODEL_STANDARD",
+                    "AGY_MODEL_DEEP",
+                    "AGY_ALLOW_EFFORT",
+                    "AGY_SKIP_PERMISSIONS",
+                    "CARD_THINKING_LEVEL",
+                    "EFFECTIVE_MODEL_TIER",
+                    "EFFECTIVE_THINKING_LEVEL",
+                )
+            }
             base_env["PATH"] = f"{fake_bin}:/usr/bin:/bin"
             base_env["PROMPT_FILE"] = str(prompt_file)
             base_env["CARD_ID"] = "t_1"
             base_env["CARD_PRIORITY"] = "4"
             base_env["CARD_TIER"] = "notify"
             base_env["RUN_LOG"] = str(run_log)
-            base_env.pop("AGY_EFFORT", None)
-            base_env.pop("AGY_MODEL", None)
 
             r1 = subprocess.run(["bash", str(REPO_DIR / "adapters/agy.sh")], env=base_env, capture_output=True, text=True, check=False)
             self.assertEqual(r1.returncode, 0, r1.stderr)
             argv1 = args_log.read_text(encoding="utf-8").splitlines()
             self.assertNotIn("--effort", argv1)
             self.assertNotIn("--model", argv1)
+
+            # CARD_THINKING_LEVEL=high with empty MODEL must NOT pass --effort by default
+            env_no_model = dict(base_env, CARD_THINKING_LEVEL="high")
+            r_nm = subprocess.run(["bash", str(REPO_DIR / "adapters/agy.sh")], env=env_no_model, capture_output=True, text=True, check=False)
+            self.assertEqual(r_nm.returncode, 0, r_nm.stderr)
+            argv_nm = args_log.read_text(encoding="utf-8").splitlines()
+            self.assertNotIn("--effort", argv_nm)
+            self.assertNotIn("--model", argv_nm)
+
+            # AGY_ALLOW_EFFORT=1 opts in to --effort even when MODEL is empty
+            env_allow = dict(base_env, CARD_THINKING_LEVEL="high", AGY_ALLOW_EFFORT="1")
+            r_allow = subprocess.run(["bash", str(REPO_DIR / "adapters/agy.sh")], env=env_allow, capture_output=True, text=True, check=False)
+            self.assertEqual(r_allow.returncode, 0, r_allow.stderr)
+            argv_allow = args_log.read_text(encoding="utf-8").splitlines()
+            self.assertIn("--effort", argv_allow)
+            self.assertIn("high", argv_allow)
+            self.assertNotIn("--model", argv_allow)
+
+            # Explicit AGY_EFFORT passes --effort even when MODEL is empty
+            env_explicit = dict(base_env, AGY_EFFORT="medium")
+            r_exp = subprocess.run(["bash", str(REPO_DIR / "adapters/agy.sh")], env=env_explicit, capture_output=True, text=True, check=False)
+            self.assertEqual(r_exp.returncode, 0, r_exp.stderr)
+            argv_exp = args_log.read_text(encoding="utf-8").splitlines()
+            self.assertIn("--effort", argv_exp)
+            self.assertIn("medium", argv_exp)
 
             env2 = dict(base_env)
             env2["AGY_EFFORT"] = "auto"
@@ -287,6 +326,31 @@ class TestWorkerAndScripts(unittest.TestCase):
             self.assertIn("gemini-test", argv2)
             self.assertIn("--effort", argv2)
             self.assertIn("high", argv2)
+
+            # Fallback retry: if CLI rejects --effort as unsupported, retry once without --effort
+            retry_stub = fake_bin / "agy-headless"
+            retry_stub.write_text(
+                f"""#!/usr/bin/env bash
+for a in "$@"; do
+  if [[ "$a" == "--effort" ]]; then
+    echo "Error: --effort is not supported for the current model" >&2
+    exit 1
+  fi
+done
+printf "%s\\n" "$@" > "{args_log}"
+""",
+                encoding="utf-8",
+            )
+            retry_stub.chmod(0o755)
+            retry_log = root / "retry.log"
+            env_retry = dict(base_env, AGY_MODEL="gemini-test", CARD_THINKING_LEVEL="high", RUN_LOG=str(retry_log))
+            r_retry = subprocess.run(["bash", str(REPO_DIR / "adapters/agy.sh")], env=env_retry, capture_output=True, text=True, check=False)
+            self.assertEqual(r_retry.returncode, 0, r_retry.stderr)
+            argv_retry = args_log.read_text(encoding="utf-8").splitlines()
+            self.assertIn("--model", argv_retry)
+            self.assertIn("gemini-test", argv_retry)
+            self.assertNotIn("--effort", argv_retry)
+            self.assertIn("retrying without --effort", retry_log.read_text(encoding="utf-8"))
 
     def test_repo_hygiene_and_release_metadata(self) -> None:
         self.assertEqual(__version__, "0.10.1")

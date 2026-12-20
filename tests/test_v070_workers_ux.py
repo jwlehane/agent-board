@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -198,6 +201,27 @@ class TestWorkersJoinCodeAndUx(unittest.TestCase):
         self.assertEqual(st_app, 200)
         st_swarms, _ = _http_raw(f"{self.base}/swarms.js")
         self.assertEqual(st_swarms, 200)
+
+        # Behavior check for parseTaskHash across t_* / b_* and #task= / #task/ deep links
+        if shutil.which("node"):
+            m = re.search(r"function parseTaskHash\(hash\)\s*\{[^}]*\}", app_js_txt)
+            self.assertIsNotNone(m, "parseTaskHash not found in board/web/app.js")
+            node_script = (
+                m.group(0)
+                + "\nconsole.log(JSON.stringify(["
+                + "parseTaskHash('#task=t_abc123'),"
+                + "parseTaskHash('#task=b_migrated1'),"
+                + "parseTaskHash('#task/t_legacy1'),"
+                + "parseTaskHash('#task/b_legacy2'),"
+                + "parseTaskHash('#other=1')"
+                + "]));"
+            )
+            proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(
+                json.loads(proc.stdout),
+                ["t_abc123", "b_migrated1", "t_legacy1", "b_legacy2", ""],
+            )
 
 
 if __name__ == "__main__":

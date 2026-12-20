@@ -15,6 +15,8 @@ Covers:
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -271,6 +273,70 @@ class TestProactiveCollaborationV090(unittest.TestCase):
         store_lines = len((REPO_DIR / "board" / "store.py").read_text(encoding="utf-8").splitlines())
         self.assertLess(html_lines, 4000)
         self.assertLess(store_lines, 3100)
+
+    def test_cli_add_depends_on_local_and_http(self) -> None:
+        cli_bin = str(REPO_DIR / "scripts/agent-board")
+        base_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("AGENT_BOARD_URL", "AGENT_BOARD_TOKEN", "AGENT_BOARD_DB")
+        }
+        base_env["AGENT_BOARD_NO_UPDATE_CHECK"] = "1"
+        base_env["AGENT_BOARD_CONFIG"] = str(self.root / "no-worker.json")
+
+        # Local SQLite mode: comma-separated & repeatable --depends-on
+        local_db = self.root / "cli_deps.db"
+        loc_env = dict(base_env, AGENT_BOARD_DB=str(local_db))
+        r1 = subprocess.run([cli_bin, "--json", "add", "Upstream 1", "--role", "general"], env=loc_env, capture_output=True, text=True, check=False)
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        u1 = json.loads(r1.stdout)["id"]
+        r2 = subprocess.run([cli_bin, "--json", "add", "Upstream 2", "--role", "general"], env=loc_env, capture_output=True, text=True, check=False)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        u2 = json.loads(r2.stdout)["id"]
+        r3 = subprocess.run(
+            [cli_bin, "--json", "add", "Downstream local", "--role", "general", "--priority", "5", "--depends-on", f"{u1},{u2}"],
+            env=loc_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        d_local = json.loads(r3.stdout)
+        self.assertEqual(set(d_local["depends_on"]), {u1, u2})
+        self.assertEqual({u["id"] for u in d_local["unmet_dependencies"]}, {u1, u2})
+
+        loc_store = BoardStore(local_db)
+        claimed = loc_store.claim_next(["general"], "claude", "w-loc")
+        self.assertIsNotNone(claimed)
+        self.assertIn(claimed["id"], {u1, u2})
+        loc_store.complete_task(claimed["id"], "w-loc", "done")
+        claimed2 = loc_store.claim_next(["general"], "claude", "w-loc")
+        self.assertIsNotNone(claimed2)
+        self.assertEqual({claimed["id"], claimed2["id"]}, {u1, u2})
+        loc_store.complete_task(claimed2["id"], "w-loc", "done")
+        claimed3 = loc_store.claim_next(["general"], "claude", "w-loc")
+        self.assertIsNotNone(claimed3)
+        self.assertEqual(claimed3["id"], d_local["id"])
+
+        # HTTP mode: repeatable --depends-on flags
+        http_env = dict(base_env, AGENT_BOARD_URL=self.base, AGENT_BOARD_TOKEN=self.admin_tok)
+        h1 = subprocess.run([cli_bin, "--json", "add", "HTTP up 1", "--role", "build"], env=http_env, capture_output=True, text=True, check=False)
+        self.assertEqual(h1.returncode, 0, h1.stderr)
+        hu1 = json.loads(h1.stdout)["id"]
+        h2 = subprocess.run([cli_bin, "--json", "add", "HTTP up 2", "--role", "build"], env=http_env, capture_output=True, text=True, check=False)
+        self.assertEqual(h2.returncode, 0, h2.stderr)
+        hu2 = json.loads(h2.stdout)["id"]
+        h3 = subprocess.run(
+            [cli_bin, "--json", "add", "HTTP down", "--role", "build", "--priority", "5", "--depends-on", hu1, "--depends-on", hu2],
+            env=http_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(h3.returncode, 0, h3.stderr)
+        d_http = json.loads(h3.stdout)
+        self.assertEqual(set(d_http["depends_on"]), {hu1, hu2})
+        self.assertEqual({u["id"] for u in d_http["unmet_dependencies"]}, {hu1, hu2})
 
 
 if __name__ == "__main__":
