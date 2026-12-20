@@ -303,6 +303,48 @@ def _m11_dependencies_and_schedules(conn: sqlite3.Connection, _schema_path: Path
     conn.execute("CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(enabled, next_run_at)")
 
 
+def _m12_notification_channels(conn: sqlite3.Connection, _schema_path: Path = DEFAULT_SCHEMA_PATH) -> None:
+    """Add notification_channels and notification_deliveries tables for push notifications."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS notification_channels (
+            id               TEXT PRIMARY KEY,
+            name             TEXT NOT NULL,
+            kind             TEXT NOT NULL,
+            config_json      TEXT NOT NULL DEFAULT '{}',
+            events_json      TEXT NOT NULL DEFAULT '[]',
+            roles_json       TEXT NOT NULL DEFAULT '["*"]',
+            min_priority     INTEGER NOT NULL DEFAULT 0,
+            enabled          INTEGER NOT NULL DEFAULT 1,
+            last_sent_at     INTEGER,
+            last_status      TEXT NOT NULL DEFAULT '',
+            last_error       TEXT NOT NULL DEFAULT '',
+            created_by       TEXT NOT NULL DEFAULT 'human',
+            created_at       INTEGER NOT NULL,
+            updated_at       INTEGER NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS notification_deliveries (
+            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+            channel_id       TEXT NOT NULL,
+            event            TEXT NOT NULL,
+            task_id          TEXT NOT NULL DEFAULT '',
+            ok               INTEGER NOT NULL,
+            status_code      INTEGER,
+            latency_ms       INTEGER NOT NULL DEFAULT 0,
+            error            TEXT NOT NULL DEFAULT '',
+            created_at       INTEGER NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_notif_deliv_channel ON notification_deliveries(channel_id, created_at DESC)"
+    )
+
+
 MIGRATIONS: List[Tuple[int, str, Callable[..., None]]] = [
     (1, "baseline_schema", _m1_baseline),
     (2, "workers_agent_type_column", _m2_workers_agent_type),
@@ -315,6 +357,7 @@ MIGRATIONS: List[Tuple[int, str, Callable[..., None]]] = [
     (9, "health_checks_table", _m9_health_checks),
     (10, "tasks_import_key", _m10_tasks_import_key),
     (11, "dependencies_and_schedules", _m11_dependencies_and_schedules),
+    (12, "notification_channels", _m12_notification_channels),
 ]
 
 
