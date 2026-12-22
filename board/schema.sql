@@ -312,3 +312,23 @@ CREATE TABLE IF NOT EXISTS credential_audit_log (
 CREATE INDEX IF NOT EXISTS idx_audit_created ON credential_audit_log(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_join_codes_exp ON worker_join_codes(expires_at);
 CREATE INDEX IF NOT EXISTS idx_enroll_req_exp ON enrollment_requests(expires_at);
+
+-- Reusable parameterized Swarm Playbooks (DAG templates).
+CREATE TABLE IF NOT EXISTS playbooks (
+    id               TEXT PRIMARY KEY,
+    name             TEXT NOT NULL,
+    description      TEXT NOT NULL DEFAULT '',
+    category         TEXT NOT NULL DEFAULT 'general',
+    title_template   TEXT NOT NULL DEFAULT '',
+    body_template    TEXT NOT NULL DEFAULT '',
+    default_role     TEXT NOT NULL DEFAULT 'general',
+    default_priority INTEGER NOT NULL DEFAULT 3,
+    default_repo     TEXT NOT NULL DEFAULT '',
+    params_json      TEXT NOT NULL DEFAULT '[]',
+    steps_json       TEXT NOT NULL DEFAULT '[]',
+    synthesis_json   TEXT,
+    builtin          INTEGER NOT NULL DEFAULT 0,
+    created_by       TEXT NOT NULL DEFAULT 'system',
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL
+);

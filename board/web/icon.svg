@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Agent Board">
+  <rect width="512" height="512" rx="108" fill="#0b1120"/>
+  <rect x="44" y="44" width="424" height="424" rx="76" fill="#111827" stroke="#334155" stroke-width="10"/>
+  <!-- Three Kanban / DAG columns with safe maskable padding -->
+  <rect x="96" y="128" width="88" height="256" rx="18" fill="#1e293b"/>
+  <rect x="212" y="128" width="88" height="256" rx="18" fill="#1e293b"/>
+  <rect x="328" y="128" width="88" height="256" rx="18" fill="#1e293b"/>
+  <!-- Cards -->
+  <rect x="110" y="148" width="60" height="48" rx="10" fill="#38bdf8"/>
+  <rect x="110" y="212" width="60" height="40" rx="10" fill="#475569"/>
+  <rect x="226" y="176" width="60" height="52" rx="10" fill="#38bdf8"/>
+  <rect x="226" y="244" width="60" height="40" rx="10" fill="#f59e0b"/>
+  <rect x="342" y="148" width="60" height="48" rx="10" fill="#10b981"/>
+  <rect x="342" y="212" width="60" height="48" rx="10" fill="#10b981"/>
+  <!-- DAG connector lines -->
+  <path d="M170 172 L226 202 M286 202 L342 172 M286 202 L342 236" stroke="#94a3b8" stroke-width="8" stroke-linecap="round" fill="none"/>
+</svg>

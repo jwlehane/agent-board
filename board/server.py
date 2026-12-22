@@ -60,6 +60,8 @@ from board.demo import seed_business_demo
 from board.importer import parse_sprint_plan
 from board.notification_routes import handle_notification_route
 from board.notifications import NotificationManager
+from board.playbook_routes import handle_playbook_route
+from board.playbooks import PlaybookManager
 from board.schedules import ScheduleManager
 from board.security import SlidingRateLimiter, record_audit_event
 from board.webhooks import register_board_context, unregister_board_context
@@ -151,6 +153,7 @@ class AgentBoardServer(ThreadingHTTPServer):
         self.enrollment = EnrollmentManager(auto_approve=auto_approve_enrollment, store=store)
         self.schedules = ScheduleManager(store)
         self.notifications = NotificationManager(store)
+        self.playbooks = PlaybookManager(store)
         register_board_context(store.db_path, board_url=self.public_url, board_name=self.board_name)
         self._scheduler_stop = threading.Event()
         self._scheduler_thread: Optional[threading.Thread] = None
@@ -370,21 +373,39 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_path.read_bytes())
                 return
 
-            if path == "/app.css":
-                css_path = WEB_DIR / "app.css"
+            if path in ("/app.css", "/playbooks.css"):
+                css_path = WEB_DIR / path.lstrip("/")
                 if not css_path.is_file():
-                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "app.css not found"})
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": f"{path.lstrip('/')} not found"})
                     return
                 self._send_bytes(HTTPStatus.OK, "text/css; charset=utf-8", css_path.read_bytes())
                 return
 
-            if path in ("/notifications.js", "/app.js", "/swarms.js", "/initiatives.js", "/deliverables.js"):
+            if path in ("/notifications.js", "/app.js", "/swarms.js", "/initiatives.js", "/deliverables.js", "/playbooks.js", "/pwa.js", "/sw.js"):
                 fname = path.lstrip("/")
                 js_path = WEB_DIR / fname
                 if not js_path.is_file():
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": f"{fname} not found"})
                     return
-                self._send_bytes(HTTPStatus.OK, "application/javascript; charset=utf-8", js_path.read_bytes())
+                hdrs = {"Service-Worker-Allowed": "/"} if path == "/sw.js" else None
+                self._send_bytes(HTTPStatus.OK, "application/javascript; charset=utf-8", js_path.read_bytes(), hdrs)
+                return
+
+            if path == "/manifest.webmanifest":
+                mf_path = WEB_DIR / "manifest.webmanifest"
+                if not mf_path.is_file():
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "manifest.webmanifest not found"})
+                    return
+                self._send_bytes(HTTPStatus.OK, "application/manifest+json; charset=utf-8", mf_path.read_bytes())
+                return
+
+            if path in ("/icon.svg", "/icon-192.png", "/icon-512.png"):
+                icon_path = WEB_DIR / path.lstrip("/")
+                if not icon_path.is_file():
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": f"{path.lstrip('/')} not found"})
+                    return
+                ctype = "image/svg+xml" if path.endswith(".svg") else "image/png"
+                self._send_bytes(HTTPStatus.OK, ctype, icon_path.read_bytes())
                 return
 
             if path == "/.well-known/oauth-protected-resource":
@@ -515,6 +536,13 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 if not ident:
                     return
                 if handle_notification_route(self, "GET", path, qs, ident):
+                    return
+
+            if path.startswith("/api/playbooks"):
+                ident = self._require_auth(allow_local_ui=True)
+                if not ident:
+                    return
+                if handle_playbook_route(self, "GET", path, qs, ident):
                     return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})
@@ -722,6 +750,8 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
             if self._refuse_advisor_write(ident, path):
                 return
             if path.startswith("/api/notifications") and handle_notification_route(self, "POST", path, {}, ident):
+                return
+            if path.startswith("/api/playbooks") and handle_playbook_route(self, "POST", path, {}, ident):
                 return
             if handle_admin_route(self, "POST", path, {}, ident):
                 return
@@ -1294,6 +1324,8 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 return
             if path.startswith("/api/notifications") and handle_notification_route(self, "PATCH", path, {}, ident):
                 return
+            if path.startswith("/api/playbooks") and handle_playbook_route(self, "PATCH", path, {}, ident):
+                return
             if handle_admin_route(self, "PATCH", path, {}, ident):
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})
@@ -1324,6 +1356,8 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, res)
                 return
             if path.startswith("/api/notifications") and handle_notification_route(self, "DELETE", path, {}, ident):
+                return
+            if path.startswith("/api/playbooks") and handle_playbook_route(self, "DELETE", path, {}, ident):
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})
         except BoardError as exc:

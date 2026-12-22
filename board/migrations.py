@@ -363,9 +363,10 @@ def _m13_swarms_tiers_and_security(conn: sqlite3.Connection, _schema_path: Path 
 
 
 def _m14_deliverables_and_shipping(conn: sqlite3.Connection, _schema_path: Path = DEFAULT_SCHEMA_PATH) -> None:
-    """Add awaiting-ship deliverables and shipping tracking columns."""
-    from board.deliverables import apply_migration_v14
-    apply_migration_v14(conn)
+    from board.deliverables import apply_migration_v14; apply_migration_v14(conn)
+
+def _m15_swarm_playbooks(conn: sqlite3.Connection, _schema_path: Path = DEFAULT_SCHEMA_PATH) -> None:
+    from board.playbooks import apply_migration_v15; apply_migration_v15(conn)
 
 
 MIGRATIONS: List[Tuple[int, str, Callable[..., None]]] = [
@@ -383,6 +384,7 @@ MIGRATIONS: List[Tuple[int, str, Callable[..., None]]] = [
     (12, "notification_channels", _m12_notification_channels),
     (13, "swarms_tiers_and_security", _m13_swarms_tiers_and_security),
     (14, "deliverables_and_shipping", _m14_deliverables_and_shipping),
+    (15, "swarm_playbooks", _m15_swarm_playbooks),
 ]
 
 

@@ -9,9 +9,17 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b1120">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Agent Board">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="apple-touch-icon" href="/icon-192.png">
   <title>Agent Board — Multi-Agent Kanban &amp; Worker Monitor</title>
   <link rel="stylesheet" href="/app.css">
+  <link rel="stylesheet" href="/playbooks.css">
 </head>
 <body>
   <div class="shell">
@@ -25,11 +33,16 @@
         <button type="button" class="tab-btn" role="tab" data-tab="board" aria-selected="true">Board</button>
         <button type="button" class="tab-btn" role="tab" data-tab="workers" aria-selected="false">Workers<span id="pending-tab-badge" class="pill" data-tone="warn" hidden style="margin-inline-start:0.35rem;padding:0.02rem 0.4rem;font-size:0.66rem"></span></button>
         <button type="button" class="tab-btn" role="tab" data-tab="setup" aria-selected="false">Setup &amp; DNS</button>
+        <button type="button" class="btn" id="btn-install-pwa" hidden title="Install Agent Board as an app">Install App</button>
         <button type="button" class="btn" id="btn-help" title="Documentation &amp; shortcuts (?)">? Docs</button>
         <button type="button" class="btn" id="btn-signout" hidden title="Clear stored token from this browser">Sign out</button>
         <button type="button" class="btn" id="btn-refresh" title="Refresh now (r)">↻</button>
       </nav>
     </header>
+
+    <section class="offline-banner" id="offline-banner" role="status" aria-live="polite" hidden>
+      <span id="offline-banner-text">Offline read-only mode — showing cached data.</span>
+    </section>
 
     <section class="auth-banner" id="auth-banner" hidden>
       <form id="auth-form" style="display:flex;flex-wrap:wrap;align-items:center;gap:0.65rem;inline-size:100%">
@@ -56,6 +69,7 @@
       </section>
       <div class="toolbar">
         <button type="button" class="btn btn-primary" id="btn-new-task">+ New Task</button>
+        <button type="button" class="btn" id="btn-playbooks" title="Launch a reusable Swarm Playbook DAG template">&#9654; Playbooks</button>
         <button type="button" class="btn" id="btn-new-swarm">+ Swarm</button>
         <button type="button" class="btn" id="btn-standup">Standup</button>
         <button type="button" class="chip" id="btn-toggle-archived" aria-pressed="false">Show Archived</button>
@@ -1272,6 +1286,51 @@
     </div>
   </dialog>
 
+  <dialog id="playbook-dialog" class="modal" aria-labelledby="pb-title">
+    <div class="modal-inner">
+      <div class="modal-head">
+        <h3 id="pb-title">Swarm Playbooks</h3>
+        <div style="display:flex;gap:0.4rem;align-items:center">
+          <button type="button" class="btn btn-sm" id="pb-toggle-builder" hidden>+ New Playbook</button>
+          <button type="button" class="btn btn-sm" data-close="playbook-dialog">Close</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <p class="desc" style="margin:0">Pick a reusable DAG template to spawn linked tasks in one click. Upstream handoffs flow automatically into downstream steps.</p>
+        <div id="pb-grid" class="pb-grid"></div>
+        <div id="pb-builder" class="pb-builder" hidden>
+          <form id="pb-builder-form" style="display:grid;gap:0.55rem">
+            <strong style="font-size:0.84rem">Create Custom Playbook</strong>
+            <div class="grid-2">
+              <div class="field"><label for="pb-b-id">Slug ID</label><input id="pb-b-id" required placeholder="e.g. release-check"></div>
+              <div class="field"><label for="pb-b-name">Display Name</label><input id="pb-b-name" required placeholder="e.g. Release Check"></div>
+              <div class="field"><label for="pb-b-cat">Category</label><select id="pb-b-cat"><option value="engineering">engineering</option><option value="operations">operations</option><option value="research">research</option><option value="general">general</option></select></div>
+              <div class="field"><label for="pb-b-param">Main Parameter</label><input id="pb-b-param" value="subject" placeholder="e.g. subject"></div>
+            </div>
+            <div class="field"><label for="pb-b-title-tmpl">Parent Title Template</label><input id="pb-b-title-tmpl" placeholder="e.g. Release: {{subject}}"></div>
+            <div class="field"><label for="pb-b-desc">Description</label><input id="pb-b-desc" placeholder="What this DAG workflow does"></div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem">
+              <strong style="font-size:0.8rem">Steps (key, title, depends_on, tier, model)</strong>
+              <button type="button" class="btn btn-sm" id="pb-b-add-step">+ Add Step</button>
+            </div>
+            <div id="pb-b-steps" style="display:grid;gap:0.4rem"></div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem;flex-wrap:wrap">
+              <span id="pb-b-status" class="mono" style="font-size:0.74rem;color:var(--danger)"></span>
+              <button type="submit" class="btn btn-sm btn-primary">Save Playbook</button>
+            </div>
+          </form>
+        </div>
+        <form id="pb-launch-form" style="display:grid;gap:0.7rem">
+          <div id="pb-detail" class="pb-detail" hidden></div>
+          <div class="modal-foot" style="padding:0;border:0">
+            <span id="pb-status" class="mono" style="font-size:0.76rem;color:var(--danger)"></span>
+            <button type="submit" class="btn btn-primary" id="pb-launch-submit">Launch Playbook</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </dialog>
+
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
   <script type="module">
@@ -1280,6 +1339,8 @@
     import '/swarms.js';
     import '/initiatives.js';
     import '/deliverables.js';
+    import '/playbooks.js';
+    import '/pwa.js';
   </script>
 </body>
 </html>
