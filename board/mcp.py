@@ -161,6 +161,28 @@ MCP_TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "board_playbooks",
+        "description": "List reusable parameterized Swarm Playbooks (DAG templates).",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "board_playbook_launch",
+        "description": "Preview (dry_run=true) or launch a reusable Swarm Playbook DAG template.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "playbook_id": {"type": "string"},
+                "params": {"type": "object"},
+                "role": {"type": "string"},
+                "priority": {"type": "integer", "minimum": 0, "maximum": 5},
+                "repo": {"type": "string"},
+                "parent_id": {"type": "string"},
+                "dry_run": {"type": "boolean", "default": False},
+            },
+            "required": ["playbook_id"],
+        },
+    },
+    {
         "name": "board_assign",
         "description": (
             "Retarget a ready or blocked card: to an agent type (any available worker of that type), "
@@ -747,6 +769,34 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
         from board.notifications import NotificationManager
 
         return NotificationManager(store).test_channel(str(args["channel_id"]))
+
+    if name == "board_playbooks":
+        from board.playbooks import PlaybookManager
+
+        return {"playbooks": PlaybookManager(store).list_playbooks()}
+
+    if name == "board_playbook_launch":
+        from board.playbooks import PlaybookManager
+
+        mgr = PlaybookManager(store)
+        pid = str(args.get("playbook_id") or "")
+        params_obj = args.get("params") if isinstance(args.get("params"), dict) else {}
+        prio = _mcp_int(args["priority"], 3, "priority") if args.get("priority") is not None else None
+        kw = {
+            "params": params_obj,
+            "role": str(args["role"]) if args.get("role") not in (None, "") else None,
+            "priority": prio,
+            "repo": str(args["repo"]) if args.get("repo") is not None else None,
+            "parent_id": str(args["parent_id"]) if args.get("parent_id") is not None else None,
+        }
+        if args.get("dry_run"):
+            return {"plan": mgr.render_plan(pid, **kw)}
+        return mgr.launch(
+            pid,
+            created_by=author,
+            authorize_role_fn=lambda r: authorized_for_role(identity, r) or authorized_for_role(identity, store.resolve_lane(r)),
+            **kw,
+        )
 
     raise BoardError(f"Unknown MCP tool: {name}", 404)
 

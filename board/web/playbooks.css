@@ -1,0 +1,146 @@
+/* Playbooks modal, DAG chain preview, offline banner & PWA safe-area styles. */
+
+body {
+  padding-block-start: max(0.9rem, env(safe-area-inset-top));
+  padding-block-end: max(2rem, env(safe-area-inset-bottom));
+  padding-inline-start: max(clamp(0.75rem, 2.2vw, 1.75rem), env(safe-area-inset-left));
+  padding-inline-end: max(clamp(0.75rem, 2.2vw, 1.75rem), env(safe-area-inset-right));
+}
+
+.offline-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.55rem 0.85rem;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--warn) 65%, var(--border));
+  background: color-mix(in srgb, var(--warn) 14%, var(--surface));
+  color: var(--text);
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.pb-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: 0.6rem;
+}
+
+.pb-card {
+  appearance: none;
+  cursor: pointer;
+  text-align: start;
+  font: inherit;
+  color: var(--text);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.7rem 0.8rem;
+  display: grid;
+  gap: 0.35rem;
+  align-content: start;
+  min-inline-size: 0;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.pb-card:hover,
+.pb-card:focus-visible {
+  border-color: var(--accent);
+  outline: none;
+}
+
+.pb-card[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--surface-2));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+.pb-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.35rem;
+}
+
+.pb-card-title {
+  font-weight: 700;
+  font-size: 0.86rem;
+  overflow-wrap: anywhere;
+}
+
+.pb-card-desc {
+  margin: 0;
+  font-size: 0.76rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.pb-detail {
+  display: grid;
+  gap: 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  padding: 0.85rem;
+  min-inline-size: 0;
+}
+
+.pb-dag {
+  display: grid;
+  gap: 0.4rem;
+  min-inline-size: 0;
+}
+
+.pb-step {
+  display: grid;
+  gap: 0.25rem;
+  padding: 0.5rem 0.65rem;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: 0.8rem;
+  min-inline-size: 0;
+}
+
+.pb-step-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.pb-step-title {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.pb-step-synth {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  border-style: dashed;
+}
+
+.pb-builder {
+  display: grid;
+  gap: 0.65rem;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  padding: 0.8rem;
+  background: var(--surface-2);
+}
+
+.pb-builder-row {
+  display: grid;
+  grid-template-columns: minmax(90px, 0.8fr) minmax(140px, 1.4fr) minmax(80px, 0.7fr) auto auto auto;
+  gap: 0.4rem;
+  align-items: center;
+  min-inline-size: 0;
+}
+
+@media (max-width: 680px) {
+  .pb-builder-row {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+}

@@ -1,0 +1,49 @@
+{
+  "id": "/",
+  "name": "Agent Board",
+  "short_name": "Agent Board",
+  "description": "Vendor-agnostic multi-agent Kanban board, Swarm Playbooks, and offline Today queue.",
+  "start_url": "/#today",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0b1120",
+  "theme_color": "#0b1120",
+  "categories": ["productivity", "developer", "utilities"],
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Today Queue",
+      "short_name": "Today",
+      "description": "Jump to ranked decisions and blockers needing attention",
+      "url": "/#today",
+      "icons": [{ "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Launch Playbook",
+      "short_name": "Playbooks",
+      "description": "Start a reusable Swarm Playbook DAG workflow",
+      "url": "/#playbooks",
+      "icons": [{ "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    }
+  ]
+}

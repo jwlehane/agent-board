@@ -1,6 +1,8 @@
 import { initNotifications } from '/notifications.js';
 import { initSwarms } from '/swarms.js';
 import { initInitiatives, isTaskInInitiative } from '/initiatives.js';
+import { initPlaybooks } from '/playbooks.js';
+import { initPwa } from '/pwa.js';
 const COLUMNS = [
   ['ready', 'Ready'],
   ['running', 'Running'],
@@ -489,8 +491,10 @@ async function api(method, path, body = null) {
   if (authToken) headers.Authorization = `Bearer ${authToken}`;
   if (body !== null) headers['Content-Type'] = 'application/json';
   const res = await fetch(path, { method, headers, body: body !== null ? JSON.stringify(body) : undefined, cache: 'no-store' });
+  if (typeof pwaUI !== 'undefined' && pwaUI) pwaUI.notifyResponse(res);
   const data = await res.json().catch(() => ({}));
   if (res.status === 401) {
+    if (typeof pwaUI !== 'undefined' && pwaUI) pwaUI.clearOfflineCache();
     document.getElementById('auth-banner').hidden = false;
     throw new Error('Unauthorized');
   }
@@ -1629,6 +1633,7 @@ document.getElementById('auth-form').addEventListener('submit', async (e) => {
   const remember = document.getElementById('auth-remember').checked;
   sessionStorage.removeItem('agent_board_token');
   localStorage.removeItem('agent_board_token');
+  pwaUI.clearOfflineCache();
   if (authToken) {
     if (remember) localStorage.setItem('agent_board_token', authToken);
     else sessionStorage.setItem('agent_board_token', authToken);
@@ -1683,6 +1688,7 @@ document.getElementById('btn-signout').addEventListener('click', () => {
   authToken = '';
   sessionStorage.removeItem('agent_board_token');
   localStorage.removeItem('agent_board_token');
+  pwaUI.clearOfflineCache();
   document.getElementById('token-input').value = '';
   syncSignoutBtn();
   showToast('Signed out — token cleared');
@@ -2697,9 +2703,13 @@ document.getElementById('btn-stale-sweep').addEventListener('click', async () =>
   }
 });
 
+const pwaUI = initPwa({ showToast, refreshAll });
 const notifUI = initNotifications({ api, esc, showToast, fmtAbsTime, refreshAll, getIsAdmin: () => isAdmin });
 const swarmsUI = initSwarms({ api, esc, showToast, fmtAbsTime, refreshAll, openTaskDetail, getIsAdmin: () => isAdmin });
 const initiativesUI = initInitiatives({ api, esc, showToast, refreshAll, openTaskDetail, getIsAdmin: () => isAdmin });
+const playbooksUI = initPlaybooks({
+  api, esc, showToast, refreshAll, openTaskDetail, getIsAdmin: () => isAdmin, getIsAdvisor: () => isAdvisor,
+});
 populateAgentSelect();
 syncAllLanePickers();
 updateSetupSnippets();
@@ -2723,13 +2733,24 @@ document.getElementById('task-detail-dialog')?.addEventListener('close', () => {
   }
 });
 
-window.addEventListener('hashchange', () => {
-  const tid = parseTaskHash(location.hash);
+function handleRouteHash(hash) {
+  if (hash === '#playbooks') {
+    playbooksUI.openPlaybooksDialog();
+    return;
+  }
+  if (hash === '#today') {
+    switchTab('board');
+    document.getElementById('today-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    return;
+  }
+  const tid = parseTaskHash(hash);
   if (tid) openTaskDetail(tid).catch((err) => showToast(err.message));
-});
+}
 
-const initialTaskId = parseTaskHash(location.hash);
+window.addEventListener('hashchange', () => handleRouteHash(location.hash));
+
+const initialHash = location.hash;
 refreshAll().then(() => {
-  if (initialTaskId) openTaskDetail(initialTaskId).catch((err) => showToast(err.message));
+  if (initialHash) handleRouteHash(initialHash);
 });
 setInterval(refreshAll, 10000);

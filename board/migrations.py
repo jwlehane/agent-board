@@ -362,6 +362,12 @@ def _m13_swarms_tiers_and_security(conn: sqlite3.Connection, _schema_path: Path 
         )
 
 
+def _m14_swarm_playbooks(conn: sqlite3.Connection, _schema_path: Path = DEFAULT_SCHEMA_PATH) -> None:
+    """Create playbooks table and seed built-in reusable Swarm Playbook DAG templates."""
+    from board.playbooks import apply_migration_v14
+    apply_migration_v14(conn)
+
+
 MIGRATIONS: List[Tuple[int, str, Callable[..., None]]] = [
     (1, "baseline_schema", _m1_baseline),
     (2, "workers_agent_type_column", _m2_workers_agent_type),
@@ -376,6 +382,7 @@ MIGRATIONS: List[Tuple[int, str, Callable[..., None]]] = [
     (11, "dependencies_and_schedules", _m11_dependencies_and_schedules),
     (12, "notification_channels", _m12_notification_channels),
     (13, "swarms_tiers_and_security", _m13_swarms_tiers_and_security),
+    (14, "swarm_playbooks", _m14_swarm_playbooks),
 ]
 
 

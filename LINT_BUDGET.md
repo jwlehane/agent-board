@@ -15,15 +15,16 @@ This file tracks current size baselines and soft ceilings so `agent-board` stays
 | File | Current Lines | Soft Ceiling | Status |
 |---|---|---|---|
 | `board/store.py` | 2,500 | 2,600 | Watch (split `catalog_store` & `oauth_store` in v0.10.0) |
-| `board/cli.py` | 1,847 | 1,900 | Watch |
-| `board/server.py` | 1,417 | 1,500 | Watch (split `admin_routes` & `notification_routes` in v0.10.0) |
+| `board/cli.py` | 1,853 | 1,900 | Watch |
+| `board/server.py` | 1,451 | 1,500 | Watch (split `admin_routes` & `notification_routes` in v0.10.0) |
 | `board/discovery.py` | 1,038 | 1,100 | OK |
-| `board/mcp.py` | 807 | 900 | OK (split `oauth.py` in v0.10.0) |
+| `board/mcp.py` | 857 | 900 | OK (split `oauth.py` in v0.10.0) |
 | `board/tokens.py` | 643 | 750 | OK |
+| `board/playbooks.py` | 576 | 600 | OK |
 | `board/initiatives.py` | 573 | 600 | OK |
 | `board/today.py` | 515 | 600 | OK |
 | `board/catalog_store.py` | 514 | 600 | OK |
-| `board/migrations.py` | 488 | 600 | OK |
+| `board/migrations.py` | 495 | 600 | OK |
 | `board/backup.py` | 487 | 600 | OK |
 | `board/swarms.py` | 460 | 600 | OK |
 | `board/workflows.py` | 447 | 600 | OK |
@@ -32,9 +33,11 @@ This file tracks current size baselines and soft ceilings so `agent-board` stays
 | `board/notification_adapters.py` | 409 | 600 | OK |
 | `board/notifications.py` | 408 | 600 | OK |
 | `board/security.py` | 394 | 600 | OK |
-| `board/schema.sql` | 310 | 450 | OK |
+| `board/schema.sql` | 330 | 450 | OK |
 | `board/oauth.py` | 304 | 450 | OK |
 | `board/importer.py` | 291 | 450 | OK |
+| `board/playbook_routes.py` | 278 | 450 | OK |
+| `board/playbook_builtins.py` | 219 | 350 | OK |
 | `board/oauth_store.py` | 200 | 350 | OK |
 | `board/public_check.py` | 189 | 350 | OK |
 | `board/demo.py` | 180 | 350 | OK |
@@ -48,12 +51,16 @@ This file tracks current size baselines and soft ceilings so `agent-board` stays
 
 | File | Current Lines | Soft Ceiling | Status |
 |---|---|---|---|
-| `board/web/app.js` | 2,735 | 2,800 | Refactor Watch (split out from `index.html` in v0.10.0) |
-| `board/web/index.html` | 1,284 | 1,500 | OK |
+| `board/web/app.js` | 2,756 | 2,800 | Refactor Watch (split out from `index.html` in v0.10.0) |
+| `board/web/index.html` | 1,345 | 1,500 | OK |
 | `board/web/app.css` | 562 | 600 | OK |
+| `board/web/playbooks.js` | 343 | 600 | OK |
 | `board/web/notifications.js` | 333 | 600 | OK |
 | `board/web/initiatives.js` | 309 | 600 | OK |
 | `board/web/swarms.js` | 262 | 600 | OK |
+| `board/web/sw.js` | 193 | 350 | OK |
+| `board/web/pwa.js` | 148 | 350 | OK |
+| `board/web/playbooks.css` | 146 | 350 | OK |
 
 ### Scripts (`scripts/`)
 
