@@ -34,6 +34,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     started_at       INTEGER,
     completed_at     INTEGER,
     archived_at      INTEGER,
+    deliverables_json TEXT NOT NULL DEFAULT '[]',
+    next_human_action TEXT NOT NULL DEFAULT '',
+    shipped_at       INTEGER,
+    shipped_by       TEXT,
     heartbeat_at     INTEGER,
     lease_expires_at INTEGER,
     -- pair tier: a builder agent hands off, a different reviewer agent must agree

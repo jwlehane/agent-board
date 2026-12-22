@@ -851,12 +851,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_ho.add_argument("--caveats", default="")
     sp_ho.add_argument("--verification-method", default="")
     sp_ho.add_argument("--artifacts", default="")
+    sp_ho.add_argument("--deliverable", action="append", default=[])
+    sp_ho.add_argument("--next-action", default="")
     sp_ho.add_argument("--run-id", type=int, default=None)
 
     sp_done = sub.add_parser("complete", help="Mark task done")
     sp_done.add_argument("task_id")
     sp_done.add_argument("--evidence", default="")
+    sp_done.add_argument("--deliverable", action="append", default=[])
+    sp_done.add_argument("--next-action", default="")
     sp_done.add_argument("--run-id", type=int, default=None)
+
+    sp_ship = sub.add_parser("ship", help="Mark a done card shipped/cleared")
+    sp_ship.add_argument("task_id")
+    sp_ship.add_argument("--note", default="")
 
     sp_blk = sub.add_parser("block", help="Mark task blocked")
     sp_blk.add_argument("task_id")
@@ -1464,6 +1472,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                             "caveats": args.caveats,
                             "verification_method": args.verification_method,
                             "artifacts": args.artifacts,
+                            "deliverables": args.deliverable or None,
+                            "next_human_action": args.next_action,
                             "run_id": args.run_id,
                         },
                     ),
@@ -1471,7 +1481,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                 )
             elif args.cmd == "complete":
                 _print_out(
-                    client._req("POST", f"/api/tasks/{quote(args.task_id, safe='')}/complete", {"evidence": args.evidence, "run_id": args.run_id}),
+                    client._req("POST", f"/api/tasks/{quote(args.task_id, safe='')}/complete", {
+                        "evidence": args.evidence, "run_id": args.run_id,
+                        "deliverables": args.deliverable or None, "next_human_action": args.next_action,
+                    }),
+                    args.as_json,
+                )
+            elif args.cmd == "ship":
+                _print_out(
+                    client._req("POST", f"/api/tasks/{quote(args.task_id, safe='')}/ship", {"note": args.note}),
                     args.as_json,
                 )
             elif args.cmd == "review":
@@ -1697,11 +1715,21 @@ def main(argv: Optional[List[str]] = None) -> int:
                         args.verification_method,
                         args.artifacts,
                         args.run_id,
+                        deliverables=args.deliverable or None,
+                        next_human_action=args.next_action,
                     ),
                     args.as_json,
                 )
             elif args.cmd == "complete":
-                _print_out(store.complete_task(args.task_id, "local-cli", args.evidence, args.run_id), args.as_json)
+                _print_out(
+                    store.complete_task(
+                        args.task_id, "local-cli", args.evidence, args.run_id,
+                        deliverables=args.deliverable or None, next_human_action=args.next_action,
+                    ),
+                    args.as_json,
+                )
+            elif args.cmd == "ship":
+                _print_out(store.ship_task(args.task_id, "local-cli", args.note), args.as_json)
             elif args.cmd == "review":
                 _print_out(
                     store.review_task(

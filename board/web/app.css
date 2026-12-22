@@ -560,3 +560,16 @@ footer.brand-foot a:hover { text-decoration: underline; }
   .init-arrow { display: none; }
 }
 [hidden] { display: none !important; }
+.status-banner-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.45rem; }
+.callout-banner[data-tone="ok"] { border-color: color-mix(in srgb, var(--ok) 55%, var(--border)); background: color-mix(in srgb, var(--ok) 11%, var(--surface-2)); }
+.callout-banner[data-tone="neutral"] { border-color: var(--border); background: var(--surface-2); }
+.deliv-chips { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-block-start: 0.25rem; min-inline-size: 0; }
+.deliv-chip {
+  display: inline-flex; align-items: center; padding: 0.16rem 0.5rem; border-radius: 999px;
+  font-size: 0.72rem; font-weight: 600; font-family: var(--font-mono); text-decoration: none;
+  border: 1px solid var(--border); background: var(--surface); color: var(--text);
+  max-inline-size: 100%; overflow-wrap: anywhere;
+}
+.deliv-chip.deliv-pr { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); color: var(--accent); }
+.deliv-chip:hover { text-decoration: underline; }
+.today-ship-extras { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.45rem; padding: 0 0.75rem 0.6rem; min-inline-size: 0; }
