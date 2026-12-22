@@ -4,6 +4,9 @@ All notable changes to `agent-board` are documented in this file.
 
 ## Unreleased
 
+### Added
+- **Awaiting-Ship Deliverables, Pinned Status Banner & PR Chips (`board/deliverables.py`, `board/web/deliverables.js`, Migration 14):** Extracts GitHub PR and HTTPS deliverable URLs from `handoff`/`complete` (plus explicit `--deliverable` / `--next-action` flags across REST, CLI, and MCP `board_ship`), keeps unshipped `done` cards surfaced in **Today** (`kind='awaiting_ship'`, `tier='decision'`) and protected from auto-archival until cleared via **Mark Shipped / Cleared** (`POST /api/tasks/<id>/ship`), and pins a unified **Current Status & Next Action** banner with clickable PR/deliverable chips at the top of Task Detail.
+
 ### Fixed
 - **AGY Adapter `--effort` Guard & Fallback (`adapters/agy.sh`):** Only append `--effort` from `CARD_THINKING_LEVEL` when `MODEL` is non-empty or `AGY_ALLOW_EFFORT=1`, preventing crashes on models/CLIs that reject `--effort` with no explicit model. If `agy`/`agy-headless` still rejects `--effort` as unsupported/unknown, retry once cleanly without `--effort` and log a warning.
 

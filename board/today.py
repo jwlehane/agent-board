@@ -488,6 +488,8 @@ def build(
     if isinstance(cards, list):
         items += approval_items(cards)
         items += decision_items(cards)
+        from board.deliverables import awaiting_ship_today_items
+        items += awaiting_ship_today_items(cards, now_ts)
         items += input_items(cards)
         unc, grouped = uncovered_items(cards, snapshots.get("workers"), snapshots.get("claims"), grace_sec=grace_sec)
         items += unc

@@ -1,6 +1,7 @@
 import { initNotifications } from '/notifications.js';
 import { initSwarms } from '/swarms.js';
 import { initInitiatives, isTaskInInitiative } from '/initiatives.js';
+import { initDeliverables } from '/deliverables.js';
 import { initPlaybooks } from '/playbooks.js';
 import { initPwa } from '/pwa.js';
 const COLUMNS = [
@@ -640,6 +641,7 @@ function renderBoard() {
           ${assignmentChip(t)}
           ${pairChip(t)}
           ${swarmsUI.renderTierBadge(t)}
+          ${deliverablesUI.renderDoneCardBadge(t)}
           ${(t.subtasks_summary && Number(t.subtasks_summary.total || 0) > 0)
             ? `<span class="pill" data-tone="${t.subtasks_summary.done === t.subtasks_summary.total ? 'ok' : ''}" title="Subtasks: ${esc(t.subtasks_summary.done)} done, ${esc(t.subtasks_summary.running || 0)} running, ${esc(t.subtasks_summary.blocked || 0)} blocked">${esc(t.subtasks_summary.done)}/${esc(t.subtasks_summary.total)} subtasks</span>`
             : ''}
@@ -1108,6 +1110,7 @@ const TODAY_LABELS = {
   approve_start: ['Approve to start', 'warn'],
   approve_result: ['Approve result', 'warn'],
   decision: ['Decide', 'warn'],
+  awaiting_ship: ['Awaiting Ship', 'warn'],
   input: ['Answer', 'warn'],
 };
 
@@ -1154,6 +1157,7 @@ function renderToday() {
           <span class="today-title">${esc(it.title)}</span>
           <span class="today-why">${esc(it.why)}${action}</span>
         </button>
+        ${deliverablesUI.renderTodayShipExtras(it)}
       </li>`;
     }).join('');
   }
@@ -1162,7 +1166,10 @@ function renderToday() {
   more.setAttribute('aria-expanded', String(todayExpanded));
 }
 
+let currentDetailTaskId = '';
+
 async function openTaskDetail(taskId) {
+  currentDetailTaskId = taskId;
   const d = await api('GET', `/api/tasks/${encodeURIComponent(taskId)}`);
   const t = d.task;
   document.getElementById('td-title').textContent = `${t.id}: ${t.title}`;
@@ -1203,20 +1210,7 @@ async function openTaskDetail(taskId) {
     </div>`;
   }).join('');
 
-  let calloutHtml = '';
-  if (t.status === 'review') {
-    const latestHo = (d.handoffs || [])[0];
-    const summary = latestHo ? latestHo.conclusion : (t.latest_handoff_conclusion || 'Ready for human review.');
-    calloutHtml = `<div class="callout-banner" data-tone="review">
-      <strong>Awaiting Review (${esc(fmtCompactAge(t.in_status_sec))})</strong>
-      <span>${renderInlineMd(esc(summary))}</span>
-    </div>`;
-  } else if (t.status === 'blocked') {
-    calloutHtml = `<div class="callout-banner" data-tone="blocked">
-      <strong>Blocked (${esc(t.block_kind || 'needs_input')} · ${esc(fmtCompactAge(t.in_status_sec))})</strong>
-      <span style="white-space:pre-wrap">${renderInlineMd(esc(t.block_reason || 'Action needed to unblock this card.'))}</span>
-    </div>`;
-  }
+  const calloutHtml = deliverablesUI.renderStatusBanner(d);
 
   const nowSec = Math.floor(Date.now() / 1000);
   const timingParts = [
@@ -2706,6 +2700,12 @@ document.getElementById('btn-stale-sweep').addEventListener('click', async () =>
 const pwaUI = initPwa({ showToast, refreshAll });
 const notifUI = initNotifications({ api, esc, showToast, fmtAbsTime, refreshAll, getIsAdmin: () => isAdmin });
 const swarmsUI = initSwarms({ api, esc, showToast, fmtAbsTime, refreshAll, openTaskDetail, getIsAdmin: () => isAdmin });
+const deliverablesUI = initDeliverables({
+  api, showToast, refreshAll, esc, fmtCompactAge,
+  getOpenTaskId: () => currentDetailTaskId,
+  openTaskDetail: (id) => openTaskDetail(id),
+  getIsAdvisor: () => isAdvisor,
+});
 const initiativesUI = initInitiatives({ api, esc, showToast, refreshAll, openTaskDetail, getIsAdmin: () => isAdmin });
 const playbooksUI = initPlaybooks({
   api, esc, showToast, refreshAll, openTaskDetail, getIsAdmin: () => isAdmin, getIsAdvisor: () => isAdvisor,
@@ -2728,6 +2728,7 @@ function parseTaskHash(hash) {
 }
 
 document.getElementById('task-detail-dialog')?.addEventListener('close', () => {
+  currentDetailTaskId = '';
   if (parseTaskHash(location.hash)) {
     history.replaceState(null, '', location.pathname + location.search);
   }

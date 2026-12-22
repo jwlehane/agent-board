@@ -70,25 +70,25 @@ class TestPlaybooksAndPwa(unittest.TestCase):
         srv.shutdown()
         srv.server_close()
 
-    def test_migration_v14_seeds_builtins_idempotently(self) -> None:
+    def test_migration_v15_seeds_builtins_idempotently(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "legacy.db"
-            # Apply only migrations 1..13, then run full migrations to verify v14 upgrade path.
+            # Apply only migrations 1..14, then run full migrations to verify v15 upgrade path.
             conn = sqlite3.connect(str(db_path))
             conn.row_factory = sqlite3.Row
             conn.execute(
                 "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL)"
             )
             for ver, name, fn in MIGRATIONS:
-                if ver <= 13:
+                if ver <= 14:
                     fn(conn, SCHEMA_PATH)
                     conn.execute("INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, 1700000000)", (ver, name))
             conn.commit()
             conn.close()
 
             res = run_migrations(db_path, SCHEMA_PATH)
-            self.assertEqual(res["current_version"], 14)
-            self.assertEqual([a["version"] for a in res["applied"]], [14])
+            self.assertEqual(res["current_version"], 15)
+            self.assertEqual([a["version"] for a in res["applied"]], [15])
             self.assertIsNotNone(res["backup_path"])
 
             store = BoardStore(db_path)

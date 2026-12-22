@@ -381,7 +381,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 self._send_bytes(HTTPStatus.OK, "text/css; charset=utf-8", css_path.read_bytes())
                 return
 
-            if path in ("/notifications.js", "/app.js", "/swarms.js", "/initiatives.js", "/playbooks.js", "/pwa.js", "/sw.js"):
+            if path in ("/notifications.js", "/app.js", "/swarms.js", "/initiatives.js", "/deliverables.js", "/playbooks.js", "/pwa.js", "/sw.js"):
                 fname = path.lstrip("/")
                 js_path = WEB_DIR / fname
                 if not js_path.is_file():
@@ -878,6 +878,8 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                             artifacts=str(body.get("artifacts") or ""),
                             run_id=run_id,
                             principal=str(ident.get("prefix") or ""),
+                            deliverables=body.get("deliverables"),
+                            next_human_action=str(body.get("next_human_action") or ""),
                         )
                     elif verb == "review":
                         res = self.server.store.review_task(
@@ -896,6 +898,14 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                             author=author,
                             evidence=str(body.get("evidence") or ""),
                             run_id=run_id,
+                            deliverables=body.get("deliverables"),
+                            next_human_action=str(body.get("next_human_action") or ""),
+                        )
+                    elif verb == "ship":
+                        res = self.server.store.ship_task(
+                            task_id=task_id,
+                            actor=author,
+                            note=str(body.get("note") or ""),
                         )
                     elif verb == "assign":
                         res = self.server.store.assign_task(

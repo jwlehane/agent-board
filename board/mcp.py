@@ -282,6 +282,8 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 "caveats": {"type": "string"},
                 "verification_method": {"type": "string"},
                 "artifacts": {"type": "string"},
+                "deliverables": {"type": "array", "description": "Optional PR/deploy URLs or {url,label,kind} objects."},
+                "next_human_action": {"type": "string", "description": "Optional release action needed from a human."},
             },
             "required": ["task_id", "observation", "conclusion"],
         },
@@ -320,6 +322,20 @@ MCP_TOOLS: List[Dict[str, Any]] = [
             "properties": {
                 "task_id": {"type": "string"},
                 "evidence": {"type": "string"},
+                "deliverables": {"type": "array", "description": "Optional PR/deploy URLs or {url,label,kind} objects."},
+                "next_human_action": {"type": "string", "description": "Optional release action needed from a human."},
+            },
+            "required": ["task_id"],
+        },
+    },
+    {
+        "name": "board_ship",
+        "description": "Mark a completed (done) card as shipped/cleared so it leaves Today Awaiting Ship.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "note": {"type": "string"},
             },
             "required": ["task_id"],
         },
@@ -640,6 +656,8 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
             verification_method=str(args.get("verification_method") or ""),
             artifacts=str(args.get("artifacts") or ""),
             principal=str(identity.get("prefix") or ""),
+            deliverables=args.get("deliverables"),
+            next_human_action=str(args.get("next_human_action") or ""),
         )
 
     if name == "board_complete":
@@ -650,6 +668,18 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
             task_id=str(args["task_id"]),
             author=author,
             evidence=str(args.get("evidence") or ""),
+            deliverables=args.get("deliverables"),
+            next_human_action=str(args.get("next_human_action") or ""),
+        )
+
+    if name == "board_ship":
+        detail = store.get_task_detail(str(args["task_id"]))
+        if not authorized_for_role(identity, detail["task"]["role"]):
+            raise BoardError("Token not authorized for this task's role.", 403)
+        return store.ship_task(
+            task_id=str(args["task_id"]),
+            actor=author,
+            note=str(args.get("note") or ""),
         )
 
     if name == "board_block":

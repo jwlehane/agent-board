@@ -240,7 +240,7 @@ def render_template(template: str, values: Dict[str, str]) -> str:
     return rendered.strip()
 
 
-def apply_migration_v14(conn: sqlite3.Connection) -> None:
+def apply_migration_v15(conn: sqlite3.Connection) -> None:
     """Create the playbooks table and idempotently seed built-in templates."""
     conn.execute(PLAYBOOKS_TABLE_SQL)
     now = int(time.time())
