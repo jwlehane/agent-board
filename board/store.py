@@ -29,6 +29,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from board import deliverables as deliverables_mod
 from board import today as today_mod
 from board.catalog_store import CatalogStoreMixin
 from board.initiatives import (
@@ -218,7 +219,9 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin):
         now = int(time.time())
         cutoff = now - self.archive_days * 86400
         rows = conn.execute(
-            "SELECT id FROM tasks WHERE status='done' AND COALESCE(completed_at, created_at) < ?",
+            "SELECT id FROM tasks WHERE status='done' AND COALESCE(completed_at, created_at) < ? "
+            "AND NOT (shipped_at IS NULL AND (COALESCE(next_human_action, '') != '' "
+            "OR COALESCE(deliverables_json, '[]') LIKE '%\"kind\": \"pr\"%'))",
             (cutoff,),
         ).fetchall()
         for r in rows:
@@ -390,6 +393,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin):
         enrich_dependencies_conn(conn, tasks)
         enriched = enrich_subtasks_conn(conn, tasks)
         for t in enriched:
+            deliverables_mod.enrich_deliverables(t)
             t["in_initiative"] = is_in_initiative(t)
         return enriched
 
@@ -916,6 +920,8 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin):
         artifacts: str = "",
         run_id: Optional[int] = None,
         principal: str = "",
+        deliverables: Any = None,
+        next_human_action: str = "",
     ) -> Dict[str, Any]:
         """Submit findings and move the card to ``review``.
 
@@ -949,9 +955,16 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin):
                         now,
                     ),
                 )
+                merged_deliv = deliverables_mod.merge_deliverables(
+                    row["deliverables_json"], text=f"{artifacts}\n{conclusion}", explicit=deliverables
+                )
+                next_act = deliverables_mod.infer_next_human_action(
+                    next_human_action, merged_deliv, existing=str(row["next_human_action"] or "")
+                )
                 conn.execute(
-                    "UPDATE tasks SET status='review', lease_expires_at=NULL, updated_at=?, status_changed_at=? WHERE id=?",
-                    (now, now, task_id),
+                    "UPDATE tasks SET status='review', lease_expires_at=NULL, deliverables_json=?, "
+                    "next_human_action=?, updated_at=?, status_changed_at=? WHERE id=?",
+                    (json.dumps(merged_deliv), next_act, now, now, task_id),
                 )
                 if row["tier"] == "pair":
                     conn.execute(
@@ -989,6 +1002,8 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin):
         author: str,
         evidence: str = "",
         run_id: Optional[int] = None,
+        deliverables: Any = None,
+        next_human_action: str = "",
     ) -> Dict[str, Any]:
         """Mark a card done. An unapproved gate card is refused for every caller, admin included."""
         now = int(time.time())
@@ -1011,9 +1026,20 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin):
                         "a different agent then reviews it.",
                         403,
                     )
+                merged_deliv = deliverables_mod.merge_deliverables(
+                    row["deliverables_json"], text=evidence, explicit=deliverables
+                )
+                next_act = deliverables_mod.infer_next_human_action(
+                    next_human_action, merged_deliv, existing=str(row["next_human_action"] or "")
+                )
+                needs_ship = bool(next_act) or deliverables_mod.has_pr_deliverable(merged_deliv)
                 conn.execute(
-                    "UPDATE tasks SET status='done', completed_at=?, lease_expires_at=NULL, updated_at=?, status_changed_at=? WHERE id=?",
-                    (now, now, now, task_id),
+                    "UPDATE tasks SET status='done', completed_at=?, lease_expires_at=NULL, "
+                    "deliverables_json=?, next_human_action=?, "
+                    "shipped_at=CASE WHEN ? THEN NULL ELSE shipped_at END, "
+                    "shipped_by=CASE WHEN ? THEN NULL ELSE shipped_by END, "
+                    "updated_at=?, status_changed_at=? WHERE id=?",
+                    (now, json.dumps(merged_deliv), next_act, int(needs_ship), int(needs_ship), now, now, task_id),
                 )
                 if evidence:
                     conn.execute(
@@ -1031,7 +1057,31 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin):
                 emit_event("task.done", {"task_id": task_id, "title": row["title"], "role": row["role"], "author": author})
                 for u in newly_unblocked:
                     emit_event("task.unblocked", {"task_id": u["id"], "unblocked_by": task_id, "role": u["role"], "title": u["title"]})
-                return {"ok": True, "task_id": task_id, "status": "done", "unblocked": [u["id"] for u in newly_unblocked]}
+                return {
+                    "ok": True, "task_id": task_id, "status": "done",
+                    "unblocked": [u["id"] for u in newly_unblocked],
+                    "deliverables": merged_deliv, "next_human_action": next_act,
+                    "awaiting_ship": needs_ship,
+                }
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def ship_task(self, task_id: str, actor: str, note: str = "") -> Dict[str, Any]:
+        """Mark a completed card shipped/cleared so it leaves the Awaiting Ship queue."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                res = deliverables_mod.mark_shipped_conn(
+                    conn, task_id, actor=actor, note=note,
+                    log_event_fn=self._log_event, error_cls=BoardError,
+                )
+                conn.execute("COMMIT")
+                emit_event("task.shipped", {"task_id": task_id, "title": res["title"], "role": res["role"], "actor": res["shipped_by"]})
+                return res
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
@@ -2202,7 +2252,9 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin):
                         snapshots["cards"] = []
                     else:
                         rows = conn.execute(
-                            "SELECT * FROM tasks WHERE status IN ('ready', 'review', 'blocked')"
+                            "SELECT * FROM tasks WHERE (status IN ('ready', 'review', 'blocked') "
+                            "OR (status = 'done' AND shipped_at IS NULL AND ("
+                            "COALESCE(next_human_action, '') != '' OR COALESCE(deliverables_json, '[]') != '[]')))"
                             f"{role_clause} ORDER BY priority DESC, created_at ASC LIMIT 1000",
                             role_params,
                         ).fetchall()
