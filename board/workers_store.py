@@ -276,6 +276,7 @@ class WorkersStoreMixin:
         self,
         hours: int = 24,
         allowed_roles: Optional[List[str]] = None,
+        workspace: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Return a structured daily standup digest for humans or external tools."""
         now = int(time.time())
@@ -306,6 +307,10 @@ class WorkersStoreMixin:
                     placeholders = ",".join("?" for _ in allowed_roles)
                     role_clause = f" AND role IN ({placeholders})"
                     role_params = list(allowed_roles)
+                ws_filter = (workspace or "").strip()
+                if ws_filter:
+                    role_clause += " AND LOWER(COALESCE(workspace, '')) = LOWER(?)"
+                    role_params.append(ws_filter)
 
                 counts = {"ready": 0, "running": 0, "review": 0, "blocked": 0, "done": 0, "archived": 0}
                 for r in conn.execute(

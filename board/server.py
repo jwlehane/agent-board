@@ -57,6 +57,8 @@ from board.mcp import (
     resolve_mcp_identity,
 )
 from board.demo import seed_business_demo
+from board.federation import FederationManager
+from board.federation_routes import handle_federation_route
 from board.importer import parse_sprint_plan
 from board.notification_routes import handle_notification_route
 from board.notifications import NotificationManager
@@ -69,6 +71,7 @@ from board.store import BoardError, BoardStore, default_archive_days, default_db
 from board.tokens import (
     authorized_for_role,
     authorized_to_read,
+    can_approve_role,
     default_tokens_path,
     is_advisor,
     is_human,
@@ -95,6 +98,7 @@ STATIC_WEB_ASSETS: Dict[str, tuple[str, str]] = {
     "/initiatives.js": ("initiatives.js", "application/javascript; charset=utf-8"),
     "/deliverables.js": ("deliverables.js", "application/javascript; charset=utf-8"),
     "/playbooks.js": ("playbooks.js", "application/javascript; charset=utf-8"),
+    "/federation.js": ("federation.js", "application/javascript; charset=utf-8"),
     "/pwa.js": ("pwa.js", "application/javascript; charset=utf-8"),
     "/sw.js": ("sw.js", "application/javascript; charset=utf-8"),
     "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json; charset=utf-8"),
@@ -176,6 +180,7 @@ class AgentBoardServer(ThreadingHTTPServer):
         self.schedules = ScheduleManager(store)
         self.notifications = NotificationManager(store)
         self.playbooks = PlaybookManager(store)
+        self.federation = FederationManager(store)
         register_board_context(store.db_path, board_url=self.public_url, board_name=self.board_name)
         self._scheduler_stop = threading.Event()
         self._scheduler_thread: Optional[threading.Thread] = None
@@ -419,7 +424,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 self._send_json(
                     HTTPStatus.OK,
                     {
-                        "identity": ident,
+                        "identity": {**ident, "approver_roles": ident.get("approver_roles")},
                         "board_id": self.server.board_id,
                         "board_name": self.server.board_name,
                         "enrollment_enabled": self.server.enrollment_enabled,
@@ -438,7 +443,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     return
                 hours = _parse_int(qs["hours"], "hours", minimum=1) if "hours" in qs else 24
                 allowed = None if reads_all_lanes(ident) else list(ident.get("roles") or [])
-                self._send_json(HTTPStatus.OK, self.server.store.standup_summary(hours=hours, allowed_roles=allowed))
+                self._send_json(HTTPStatus.OK, self.server.store.standup_summary(hours=hours, allowed_roles=allowed, workspace=qs.get("workspace")))
                 return
 
             if path == "/api/today":
@@ -448,7 +453,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 allowed = None if reads_all_lanes(ident) else list(ident.get("roles") or [])
                 visible = _parse_int(qs["visible"], "visible", minimum=1, maximum=50) if "visible" in qs else 5
                 toks = list_tokens(self.server.tokens_path)
-                self._send_json(HTTPStatus.OK, self.server.store.today(allowed_roles=allowed, visible=visible, active_tokens=toks))
+                self._send_json(HTTPStatus.OK, self.server.store.today(allowed_roles=allowed, visible=visible, active_tokens=toks, workspace=qs.get("workspace", ""), identity=ident))
                 return
 
             if path == "/api/tasks":
@@ -469,6 +474,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     allowed_roles=allowed,
                     limit=limit,
                     include_archived=include_archived,
+                    workspace=qs.get("workspace"),
                 )
                 self._send_json(HTTPStatus.OK, {"tasks": tasks})
                 return
@@ -537,6 +543,12 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 if handle_playbook_route(self, "GET", path, qs, ident):
                     return
 
+            if path == "/api/workspaces" or path.startswith("/api/federation"):
+                ident = self._require_auth(allow_local_ui=True)
+                if ident:
+                    handle_federation_route(self, "GET", path, qs, ident)
+                return
+
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})
         except BoardError as exc:
             self._send_json(exc.status_code, {"error": str(exc)})
@@ -575,6 +587,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
             role=parent_role,
             priority=prio,
             repo=str(body.get("repo") or ""),
+            workspace=str(body.get("workspace") or ""),
             subtasks=subtasks,
             synthesis=synthesis,
             created_by=str(body.get("created_by") or author),
@@ -745,6 +758,8 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 return
             if path.startswith("/api/playbooks") and handle_playbook_route(self, "POST", path, {}, ident):
                 return
+            if path.startswith("/api/federation") and handle_federation_route(self, "POST", path, {}, ident):
+                return
             if handle_admin_route(self, "POST", path, {}, ident):
                 return
             body = self._read_json()
@@ -779,6 +794,8 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     model_tier=str(body.get("model_tier") or "auto"),
                     thinking_level=str(body.get("thinking_level") or "auto"),
                     branch_name=str(body.get("branch_name") or ""),
+                    workspace=str(body.get("workspace") or ""),
+                    remote_ref=str(body.get("remote_ref") or ""),
                 )
                 self._send_json(HTTPStatus.CREATED, {"task": task, "warnings": task.get("warnings", [])})
                 return
@@ -918,6 +935,9 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                         res = self.server.store.unblock_or_requeue(task_id, author=author, note=str(body.get("note") or ""))
                     elif verb == "approve":
                         if not self._require_human(ident, "Approving a card"):
+                            return
+                        if not can_approve_role(ident, detail["task"]["role"]):
+                            self._send_json(HTTPStatus.FORBIDDEN, {"error": f"This human token is scoped to approver lanes {ident.get('approver_roles')} and cannot approve '{detail['task']['role']}'.", "needs_human_scope": True})
                             return
                         complete_if_review = _parse_bool(body["complete_if_review"], "complete_if_review") if "complete_if_review" in body else True
                         res = self.server.store.approve_task(
@@ -1299,6 +1319,8 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     acceptance=str(body["acceptance"]) if "acceptance" in body and body["acceptance"] is not None else None,
                     repo=str(body["repo"]) if "repo" in body and body["repo"] is not None else None,
                     branch_name=str(body["branch_name"]) if "branch_name" in body and body["branch_name"] is not None else None,
+                    workspace=str(body["workspace"]) if "workspace" in body and body["workspace"] is not None else None,
+                    remote_ref=str(body["remote_ref"]) if "remote_ref" in body and body["remote_ref"] is not None else None,
                     parent_id=str(body["parent_id"]) if body.get("parent_id") is not None else None,
                     has_parent_id=("parent_id" in body),
                     model_tier=str(body["model_tier"]) if "model_tier" in body and body["model_tier"] is not None else None,
@@ -1317,6 +1339,8 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
             if path.startswith("/api/notifications") and handle_notification_route(self, "PATCH", path, {}, ident):
                 return
             if path.startswith("/api/playbooks") and handle_playbook_route(self, "PATCH", path, {}, ident):
+                return
+            if path.startswith("/api/federation") and handle_federation_route(self, "PATCH", path, {}, ident):
                 return
             if handle_admin_route(self, "PATCH", path, {}, ident):
                 return
@@ -1350,6 +1374,8 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
             if path.startswith("/api/notifications") and handle_notification_route(self, "DELETE", path, {}, ident):
                 return
             if path.startswith("/api/playbooks") and handle_playbook_route(self, "DELETE", path, {}, ident):
+                return
+            if path.startswith("/api/federation") and handle_federation_route(self, "DELETE", path, {}, ident):
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})
         except BoardError as exc:

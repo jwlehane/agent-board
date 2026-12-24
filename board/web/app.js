@@ -1,4 +1,5 @@
 import { initNotifications } from '/notifications.js';
+import { initFederation } from '/federation.js';
 import { initSwarms } from '/swarms.js';
 import { initInitiatives, isTaskInInitiative } from '/initiatives.js';
 import { initDeliverables } from '/deliverables.js';
@@ -57,6 +58,10 @@ let currentHarnesses = [];
 let isAdmin = false;
 let isHuman = false;
 let isAdvisor = false;
+let myApproverRoles = null;
+let currentWorkspace = '';
+let federatedTodayMode = false;
+let fedTodayData = null;
 let todayData = null;
 let todayError = '';
 let todayExpanded = false;
@@ -475,12 +480,54 @@ function todayLabel(it) {
   return [it.tier, ''];
 }
 
+function renderRemoteRefChip(ref) {
+  const raw = String(ref || '').trim();
+  if (!raw) return '';
+  const sep = raw.indexOf('|');
+  const label = sep >= 0 ? raw.slice(0, sep).trim() : raw;
+  const url = sep >= 0 ? raw.slice(sep + 1).trim() : '';
+  if (/^https?:\/\//i.test(url)) {
+    return `<a class="deliv-chip deliv-pr" href="${esc(url)}" target="_blank" rel="noopener noreferrer">↗ ${esc(label || url)}</a>`;
+  }
+  return `<span class="pill" data-tone="pair">${esc(raw)}</span>`;
+}
+
+function renderWorkspaceFilter(workspaces) {
+  const sel = document.getElementById('filter-workspace');
+  if (!sel) return;
+  const prev = currentWorkspace;
+  const opts = ['<option value="">All workspaces</option>'];
+  let hasPrev = !prev;
+  for (const w of workspaces || []) {
+    const name = typeof w === 'string' ? w : String(w?.name || '').trim();
+    if (!name) continue;
+    if (name === prev) hasPrev = true;
+    const meta = typeof w === 'object' && w.open_count != null ? ` (${w.open_count} open)` : (w?.source === 'remote' ? ' (remote)' : '');
+    opts.push(`<option value="${esc(name)}"${name === prev ? ' selected' : ''}>${esc(name)}${esc(meta)}</option>`);
+  }
+  if (prev && !hasPrev) opts.push(`<option value="${esc(prev)}" selected>${esc(prev)}</option>`);
+  sel.innerHTML = opts.join('');
+  sel.value = prev;
+}
+
+function canApproveLane(lane) {
+  if (!isHuman) return false;
+  if (!Array.isArray(myApproverRoles) || !myApproverRoles.length) return true;
+  const low = myApproverRoles.map((r) => String(r || '').trim().toLowerCase());
+  return low.includes('*') || low.includes(String(lane || '').trim().toLowerCase());
+}
+
 function renderToday() {
   const list = document.getElementById('today-list');
   const more = document.getElementById('btn-today-more');
   const sub = document.getElementById('today-sub');
   if (todayError) {
     list.innerHTML = `<li><p class="today-error">Could not load Today (${esc(todayError)}). Until it loads, nobody can tell what needs you.</p></li>`;
+    more.hidden = true;
+    return;
+  }
+  if (federatedTodayMode && (isAdmin || isHuman) && fedTodayData) {
+    federationUI.renderFederatedToday(fedTodayData, list);
     more.hidden = true;
     return;
   }
@@ -505,10 +552,14 @@ function renderToday() {
         ? `data-today-task="${esc(ids[0])}"`
         : (it.lane ? `data-today-lane="${esc(it.lane)}"` : (ids.length ? `data-today-task="${esc(ids[0])}"` : ''));
       const action = it.action && it.action.label ? ` ${esc(it.action.label)}.` : '';
-      return `<li class="today-item" data-tier="${esc(it.tier)}" data-kind="${esc(it.kind)}">
+      const outOfScope = it.can_approve === false;
+      const scopePill = outOfScope
+        ? `<span class="pill" data-tone="warn" title="Your human token is scoped to other lanes">Not your lane</span> `
+        : '';
+      return `<li class="today-item" data-tier="${esc(it.tier)}" data-kind="${esc(it.kind)}"${outOfScope ? ' data-can-approve="false"' : ''}>
         <button type="button" ${target} title="${esc(it.action?.label || '')}">
-          <span class="pill"${tone ? ` data-tone="${tone}"` : ''}>${esc(label)}</span>
-          <span class="today-title">${esc(it.title)}</span>
+          <span class="pill"${tone ? ` data-tone="${tone}"` : ''}>${esc(outOfScope ? `${label} (other lane)` : label)}</span>
+          <span class="today-title">${scopePill}${esc(it.title)}</span>
           <span class="today-why">${esc(it.why)}${action}</span>
         </button>
         ${deliverablesUI.renderTodayShipExtras(it)}
@@ -640,6 +691,8 @@ async function openTaskDetail(taskId) {
       <span class="pill" data-tone="${tierToneOf(t.tier)}">${esc(t.tier)}</span>
       <span>priority ${esc(t.priority)}</span>
       ${t.repo ? `<span>repo: ${esc(t.repo)}</span>` : ''}
+      ${t.workspace ? `<span class="pill">ws: ${esc(t.workspace)}</span>` : ''}
+      ${t.remote_ref ? renderRemoteRefChip(t.remote_ref) : ''}
       ${t.worker_id ? `<span>worker: ${esc(t.worker_id)}</span>` : ''}
       ${t.approved_by ? `<span class="pill" data-tone="ok">approved by ${esc(t.approved_by)}</span>` : ''}
     </div>
@@ -678,11 +731,14 @@ async function openTaskDetail(taskId) {
   const actions = [];
   if (t.status === 'review' || (t.tier === 'gate' && !t.approved_by && t.status !== 'archived')) {
     const base = t.tier === 'pair' ? 'Approve as human' : 'Approve';
-    const lbl = isHuman ? base : `${base} (human token)`;
-    const tip = t.tier === 'pair'
-      ? 'A second agent normally reviews pair cards; a human approval overrides that'
-      : 'Approvals need a human approver';
-    actions.push(`<button type="button" class="btn btn-primary" id="td-approve" title="${esc(tip)}">${lbl}</button>`);
+    const laneOk = !isHuman || canApproveLane(t.role);
+    const lbl = !isHuman ? `${base} (human token)` : (laneOk ? base : `${base} (lane restricted)`);
+    const tip = !laneOk
+      ? `Your human token is scoped to: ${(myApproverRoles || []).join(', ')}`
+      : (t.tier === 'pair'
+        ? 'A second agent normally reviews pair cards; a human approval overrides that'
+        : 'Approvals need a human approver');
+    actions.push(`<button type="button" class="btn ${laneOk ? 'btn-primary' : ''}" id="td-approve"${laneOk ? '' : ' disabled'} title="${esc(tip)}">${lbl}</button>`);
   }
   if (t.status === 'blocked' || t.status === 'review') {
     actions.push(`<button type="button" class="btn" id="td-unblock">Requeue to Ready</button>`);
@@ -814,6 +870,7 @@ async function refreshAll(surfaceError = false) {
     isAdmin = Boolean(me.identity?.admin);
     isHuman = Boolean(me.identity?.human);
     isAdvisor = Boolean(me.identity?.advisor);
+    myApproverRoles = Array.isArray(me.identity?.approver_roles) ? me.identity.approver_roles : null;
     document.getElementById('btn-add-human').hidden = !isHuman;
     document.getElementById('btn-add-advisor').hidden = !isAdmin;
     document.getElementById('advisor-pill').hidden = !isAdvisor;
@@ -829,6 +886,8 @@ async function refreshAll(surfaceError = false) {
     }
     document.getElementById('tokens-card').hidden = !isAdmin;
     document.getElementById('notifications-card').hidden = !isAdmin;
+    const fedCard = document.getElementById('federation-card');
+    if (fedCard) fedCard.hidden = !isAdmin;
     const auditBtn = document.getElementById('btn-audit-log');
     if (auditBtn) auditBtn.hidden = !isAdmin;
     document.getElementById('btn-add-worker').hidden = !isAdmin;
@@ -843,17 +902,26 @@ async function refreshAll(surfaceError = false) {
       updatePill.hidden = true;
     }
 
-    const tasksUrl = showArchived ? '/api/tasks?include_archived=1&limit=500' : '/api/tasks';
-    const [tRes, wRes, lRes, hRes, sRes, todayRes] = await Promise.all([
+    const wsQs = currentWorkspace ? `workspace=${encodeURIComponent(currentWorkspace)}` : '';
+    const tasksParams = [showArchived ? 'include_archived=1&limit=500' : '', wsQs].filter(Boolean).join('&');
+    const tasksUrl = tasksParams ? `/api/tasks?${tasksParams}` : '/api/tasks';
+    const todayUrl = `/api/today?visible=5${wsQs ? `&${wsQs}` : ''}`;
+    const useFedToday = federatedTodayMode && (isAdmin || isHuman);
+    const [tRes, wRes, lRes, hRes, sRes, wsRes, todayRes] = await Promise.all([
       api('GET', tasksUrl),
       api('GET', '/api/workers'),
       api('GET', '/api/lanes').catch(() => ({ lanes: [] })),
       api('GET', '/api/harnesses').catch(() => ({ harnesses: [] })),
       api('GET', '/api/schedules').catch(() => ({ schedules: [] })),
-      api('GET', '/api/today?visible=5').then((d) => ({ ok: d }), (err) => ({ err: err.message || String(err) })),
+      api('GET', '/api/workspaces').catch(() => ({ workspaces: [] })),
+      (useFedToday ? federationUI.loadFederatedToday(currentWorkspace) : api('GET', todayUrl))
+        .then((d) => ({ ok: d }), (err) => ({ err: err.message || String(err) })),
     ]);
-    todayData = todayRes.ok || null;
+    renderWorkspaceFilter(wsRes.workspaces || []);
+    fedTodayData = useFedToday ? (todayRes.ok || null) : null;
+    todayData = useFedToday ? null : (todayRes.ok || null);
     todayError = todayRes.err || '';
+    await federationUI.loadBoards();
     renderToday();
     currentTasks = tRes.tasks || [];
     workersUI.renderLanes(lRes.lanes || []);
@@ -948,6 +1016,15 @@ document.querySelectorAll('[data-close]').forEach((btn) => {
 
 document.getElementById('btn-refresh').addEventListener('click', refreshAll);
 document.getElementById('filter-role').addEventListener('input', renderBoard);
+document.getElementById('filter-workspace')?.addEventListener('change', (e) => {
+  currentWorkspace = e.target.value;
+  refreshAll();
+});
+document.getElementById('btn-today-federated')?.addEventListener('click', (e) => {
+  federatedTodayMode = !federatedTodayMode;
+  e.currentTarget.setAttribute('aria-pressed', String(federatedTodayMode));
+  refreshAll();
+});
 
 document.getElementById('auth-form').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -970,7 +1047,8 @@ document.getElementById('btn-standup').addEventListener('click', async () => {
   body.textContent = 'Loading standup digest...';
   dlg.showModal();
   try {
-    const s = await api('GET', '/api/standup?hours=24');
+    const standupUrl = `/api/standup?hours=24${currentWorkspace ? `&workspace=${encodeURIComponent(currentWorkspace)}` : ''}`;
+    const s = await api('GET', standupUrl);
     const c = s.counts;
     const w = s.workers;
     const listHtml = (items, empty, mode = '') => items.length
@@ -1019,6 +1097,8 @@ document.getElementById('btn-signout').addEventListener('click', () => {
 
 document.getElementById('btn-new-task').addEventListener('click', () => {
   document.getElementById('nt-status').textContent = '';
+  const ntWs = document.getElementById('nt-workspace');
+  if (ntWs && !ntWs.value && currentWorkspace) ntWs.value = currentWorkspace;
   populateAssignmentSelects();
   syncReviewerField();
   document.getElementById('new-task-dialog').showModal();
@@ -1085,6 +1165,8 @@ document.getElementById('new-task-form').addEventListener('submit', async (e) =>
     model_tier: String(fd.get('model_tier') || 'auto'),
     thinking_level: String(fd.get('thinking_level') || 'auto'),
   };
+  const wsVal = String(fd.get('workspace') || '').trim();
+  if (wsVal) payload.workspace = wsVal;
   if (parentIdVal) payload.parent_id = parentIdVal;
   try {
     const res = await api('POST', '/api/tasks', payload);
@@ -1217,6 +1299,13 @@ document.getElementById('btn-stale-sweep').addEventListener('click', async () =>
 
 const pwaUI = initPwa({ showToast, refreshAll });
 const notifUI = initNotifications({ api, esc, showToast, fmtAbsTime, refreshAll, getIsAdmin: () => isAdmin });
+const federationUI = initFederation({
+  api, esc, showToast, fmtAbsTime, refreshAll,
+  getIsAdmin: () => isAdmin,
+  getWorkspaceFilter: () => currentWorkspace,
+  getIsHuman: () => isHuman,
+  todayLabel,
+});
 const swarmsUI = initSwarms({ api, esc, showToast, fmtAbsTime, refreshAll, openTaskDetail, getIsAdmin: () => isAdmin });
 const deliverablesUI = initDeliverables({
   api, showToast, refreshAll, esc, fmtCompactAge,

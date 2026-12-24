@@ -179,6 +179,7 @@ def _create_node_conn(
     deps: List[str],
     now: int,
     gate_events: List[Dict[str, Any]],
+    workspace: str = "",
     extra_event: Optional[Dict[str, Any]] = None,
 ) -> str:
     task_id = "t_" + secrets.token_hex(5)
@@ -193,6 +194,9 @@ def _create_node_conn(
             model_tier, thinking_level, now, now, now,
         ),
     )
+    ws_clean = (workspace or "").strip()[:64]
+    if ws_clean and any(r[1] == "workspace" for r in conn.execute("PRAGMA table_info(tasks)").fetchall()):
+        conn.execute("UPDATE tasks SET workspace=? WHERE id=?", (ws_clean, task_id))
     if deps:
         set_dependencies_conn(conn, task_id, deps)
     ev: Dict[str, Any] = {
@@ -224,6 +228,7 @@ def _spec_fields(
     default_priority: int,
     default_mt: str,
     default_tl: str,
+    default_workspace: str = "",
     fallback_title: str = "",
 ) -> Dict[str, Any]:
     from board.store import BoardError, VALID_TIERS
@@ -244,6 +249,7 @@ def _spec_fields(
         "tier": tier,
         "priority": _clamp_priority(spec.get("priority"), default=default_priority),
         "repo": str(spec.get("repo") or "").strip() or default_repo,
+        "workspace": str(spec.get("workspace") or "").strip()[:64] or default_workspace,
         "branch_name": str(spec.get("branch_name") or "").strip(),
         "acceptance": str(spec.get("acceptance") or ""),
         "assigned_harness": canon_h,
@@ -263,6 +269,7 @@ def spawn_swarm_conn(
     role: str = "general",
     priority: int = 3,
     repo: str = "",
+    workspace: str = "",
     subtasks: List[Dict[str, Any]],
     synthesis: Optional[Dict[str, Any]] = None,
     created_by: str = "human",
@@ -278,6 +285,7 @@ def spawn_swarm_conn(
     now = int(time.time())
     gate_events: List[Dict[str, Any]] = []
     parent_clean = (parent_id or "").strip()
+    ws_override = (workspace or "").strip()[:64]
     if parent_clean:
         p_row = conn.execute("SELECT * FROM tasks WHERE id=?", (parent_clean,)).fetchone()
         if not p_row:
@@ -286,6 +294,7 @@ def spawn_swarm_conn(
         parent_title = str(p_row["title"] or "")
         parent_role = str(p_row["role"] or "general")
         parent_repo = str(p_row["repo"] or "")
+        default_ws = ws_override or (str(p_row["workspace"] or "") if "workspace" in p_row.keys() else "")
         eff_parent_priority = _clamp_priority(p_row["priority"], default=3)
     else:
         parent_title = (title or "").strip()
@@ -293,12 +302,14 @@ def spawn_swarm_conn(
             raise BoardError("title is required when parent_id is not provided.", 400)
         parent_role = store._resolve_lane_conn(conn, (role or "general").strip() or "general")
         parent_repo = (repo or "").strip()
+        default_ws = ws_override
         eff_parent_priority = _clamp_priority(priority, default=3)
         eff_parent_id = _create_node_conn(
             store, conn, parent_id=None, title=parent_title, body=body or "", role=parent_role,
             tier="notify", priority=eff_parent_priority, repo=parent_repo, branch_name="",
             acceptance="", created_by=created_by, assigned_harness=None, assigned_worker=None,
             model_tier="deep", thinking_level="high", deps=[], now=now, gate_events=gate_events,
+            workspace=default_ws,
         )
 
     default_repo = parent_repo or (repo or "").strip()
@@ -311,6 +322,7 @@ def spawn_swarm_conn(
         fields = _spec_fields(
             store, conn, spec, label=f"subtasks[{idx}]", default_role=parent_role,
             default_repo=default_repo, default_priority=2, default_mt="auto", default_tl="auto",
+            default_workspace=default_ws,
         )
         raw_indices = spec.get("depends_on_indices")
         idx_deps: List[str] = []
@@ -334,7 +346,7 @@ def spawn_swarm_conn(
         sf = _spec_fields(
             store, conn, synthesis, label="synthesis", default_role=parent_role, default_repo=default_repo,
             default_priority=max(2, eff_parent_priority), default_mt="deep", default_tl="high",
-            fallback_title=f"Synthesize: {parent_title}",
+            default_workspace=default_ws, fallback_title=f"Synthesize: {parent_title}",
         )
         synth_deps = _dedupe(created_child_ids + _parse_dep_list(synthesis.get("depends_on"), "synthesis.depends_on"))
         synth_id = _create_node_conn(
@@ -390,7 +402,7 @@ def add_swarm_subparsers(sub: Any) -> None:
     """Register task edit and swarm CLI subcommands."""
     sp_upd = sub.add_parser("edit", aliases=["task-update"], help="Update task fields, routing, model/thinking tiers, or parent")
     sp_upd.add_argument("task_id")
-    for flag in ("--title", "--body", "--role", "--tier", "--acceptance", "--repo", "--branch", "--agent-type", "--worker", "--depends-on", "--model-tier", "--thinking", "--parent"):
+    for flag in ("--title", "--body", "--role", "--tier", "--acceptance", "--repo", "--branch", "--workspace", "--remote-ref", "--agent-type", "--worker", "--depends-on", "--model-tier", "--thinking", "--parent"):
         sp_upd.add_argument(flag, default=None)
     sp_upd.add_argument("--priority", type=int, default=None)
 
@@ -401,6 +413,7 @@ def add_swarm_subparsers(sub: Any) -> None:
     sp_sw.add_argument("--role", default="general")
     sp_sw.add_argument("--priority", type=int, default=3)
     sp_sw.add_argument("--repo", default="")
+    sp_sw.add_argument("--workspace", default="")
     sp_sw.add_argument("--subtasks-json", default="")
     sp_sw.add_argument("--subtask", action="append", default=[], help="Format: role:model_tier:title or role:title")
     sp_sw.add_argument("--synthesis-title", default="")
@@ -415,6 +428,7 @@ def run_swarm_cli(args: Any, store: Any, client: Any) -> int:
         mapping = (
             ("title", "title"), ("body", "body"), ("role", "role"), ("priority", "priority"),
             ("tier", "tier"), ("acceptance", "acceptance"), ("repo", "repo"), ("branch", "branch_name"),
+            ("workspace", "workspace"), ("remote_ref", "remote_ref"),
             ("agent_type", "assigned_harness"), ("worker", "assigned_worker"), ("depends_on", "depends_on"),
             ("model_tier", "model_tier"), ("thinking", "thinking_level"), ("parent", "parent_id"),
         )
@@ -453,6 +467,8 @@ def run_swarm_cli(args: Any, store: Any, client: Any) -> int:
             "parent_id": args.parent, "title": args.title, "body": args.body, "role": args.role,
             "priority": args.priority, "repo": args.repo, "subtasks": subtasks, "synthesis": synthesis,
         }
+        if args.workspace:
+            payload["workspace"] = args.workspace
         res = client._req("POST", "/api/swarms", body=payload) if client is not None else store.spawn_swarm(**payload)
         print(json.dumps(res, indent=2))
         return 0

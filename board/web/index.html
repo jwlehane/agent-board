@@ -63,7 +63,10 @@
           <h2 id="today-title">Today</h2>
           <span class="desc" id="today-sub">What needs you, most important first.</span>
           <span class="pill" id="advisor-pill" data-tone="pair" hidden title="This token reads every lane and can comment. It cannot change anything else.">Advisor · read-only</span>
-          <button type="button" class="chip" id="btn-today-more" hidden aria-expanded="false"></button>
+          <div style="margin-inline-start:auto;display:inline-flex;gap:0.35rem;align-items:center">
+            <button type="button" class="chip" id="btn-today-federated" aria-pressed="false" hidden title="Aggregate Today across local and connected remote boards">All Boards</button>
+            <button type="button" class="chip" id="btn-today-more" hidden aria-expanded="false"></button>
+          </div>
         </div>
         <ol class="today-list" id="today-list"></ol>
       </section>
@@ -75,6 +78,7 @@
         <button type="button" class="chip" id="btn-toggle-archived" aria-pressed="false">Show Archived</button>
         <button type="button" class="chip" id="btn-toggle-initiatives" aria-pressed="false" title="Show only multi-phase initiatives (parent/subtasks or dependency chains)">Initiatives</button>
         <input type="search" id="filter-role" list="lanes-datalist" placeholder="Filter by role (e.g. backend, review)">
+        <select id="filter-workspace" aria-label="Filter by workspace"><option value="">All workspaces</option></select>
         <span class="pill" id="board-summary">Loading...</span>
         <span class="pill" id="archive-policy-pill" title="Configured via AGENT_BOARD_ARCHIVE_DAYS">Auto-archive: 7d</span>
         <button type="button" class="pill" id="btn-stale-sweep" data-tone="warn" hidden style="cursor:pointer" title="Inspect and sweep stale cards"></button>
@@ -275,6 +279,26 @@
         </div>
       </div>
 
+      <div class="card" id="federation-card" hidden>
+        <div class="card-head">
+          <div>
+            <h2>Connected Boards (Federation)</h2>
+            <p class="desc">Aggregate Today queues across spoke boards and optionally dispatch tasks with bidirectional links.</p>
+          </div>
+          <div class="toolbar">
+            <button type="button" class="btn btn-primary" id="btn-add-federation-board">+ Add Board</button>
+          </div>
+        </div>
+        <div tabindex="0" role="region" aria-label="Connected remote boards" class="table-wrap">
+          <table class="responsive-table">
+            <thead>
+              <tr><th>Board</th><th>Workspace</th><th>Access</th><th>Status</th><th>Actions</th></tr>
+            </thead>
+            <tbody id="federation-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
       <div class="card" id="tokens-card">
         <div class="card-head">
           <h2>Issued Scoped Tokens</h2>
@@ -444,6 +468,10 @@
           <div class="field">
             <label for="nt-repo">Repository Hint (optional)</label>
             <input id="nt-repo" name="repo" placeholder="e.g. org/repo">
+          </div>
+          <div class="field">
+            <label for="nt-workspace">Workspace / Project (optional)</label>
+            <input id="nt-workspace" name="workspace" placeholder="e.g. client-a, platform">
           </div>
           <div class="field">
             <label for="nt-agent-type">Agent Type</label>
@@ -826,6 +854,11 @@
         <label style="display:flex;align-items:center;gap:0.45rem;font-size:0.84rem;cursor:pointer" id="et-human-row">
           <input type="checkbox" id="et-human"> Human approver (approves gate cards; only a human can change this)
         </label>
+        <div class="field" id="et-approver-roles-wrap" hidden>
+          <label for="et-approver-roles-custom">Approver Lanes (optional; blank = all allowed lanes)</label>
+          <input type="hidden" id="et-approver-roles">
+          <div class="lane-picker" data-lane-picker="et-approver-roles" data-allow-wildcard="0"></div>
+        </div>
         <p style="margin:0;font-size:0.78rem;color:var(--muted)">Updated rights take effect immediately on both bearer tokens and active OAuth 2.1 sessions without reconnecting.</p>
       </div>
       <div class="modal-foot">
@@ -1102,6 +1135,11 @@
           <input type="checkbox" id="ht-admin"> Also admin (manage workers, lanes &amp; tokens)
         </label>
         <div class="field">
+          <label for="inv-approver-roles-custom">Approver Lanes (optional; blank = any allowed lane)</label>
+          <input type="hidden" id="inv-approver-roles">
+          <div class="lane-picker" data-lane-picker="inv-approver-roles" data-allow-wildcard="0"></div>
+        </div>
+        <div class="field">
           <label for="ht-hours">Link expires in</label>
           <select id="ht-hours">
             <option value="1">1 hour</option>
@@ -1331,11 +1369,52 @@
     </div>
   </dialog>
 
+  <dialog id="federation-dialog" class="modal" aria-labelledby="fed-title">
+    <form class="modal-inner" id="federation-form">
+      <input type="hidden" id="fed-mode" value="create"><input type="hidden" id="fed-id" value="">
+      <div class="modal-head"><h3 id="fed-title">Add Remote Board</h3><button type="button" class="btn btn-sm" data-close="federation-dialog">Close</button></div>
+      <div class="modal-body">
+        <div class="grid-2">
+          <div class="field"><label for="fed-name">Board Name</label><input id="fed-name" required placeholder="e.g. Ops Spoke"></div>
+          <div class="field"><label for="fed-url">Board URL</label><input id="fed-url" type="url" required placeholder="https://ops-board.example.com"></div>
+          <div class="field"><label for="fed-token">Bearer Token</label><input id="fed-token" type="password" autocomplete="off" placeholder="Optional bearer token (abt_...)"></div>
+          <div class="field"><label for="fed-workspace">Workspace Tag (optional)</label><input id="fed-workspace" placeholder="e.g. client-a"></div>
+        </div>
+        <div style="display:flex;gap:1rem;flex-wrap:wrap">
+          <label style="font-size:0.82rem;cursor:pointer"><input type="checkbox" id="fed-enabled" checked> Enabled</label>
+          <label style="font-size:0.82rem;cursor:pointer"><input type="checkbox" id="fed-allow-dispatch"> Allow dispatching tasks to this board</label>
+          <label id="fed-clear-token-wrap" style="font-size:0.82rem;cursor:pointer" hidden><input type="checkbox" id="fed-clear-token"> Clear saved token</label>
+        </div>
+      </div>
+      <div class="modal-foot"><span id="fed-status" class="mono" style="font-size:0.76rem;color:var(--danger)"></span><button type="submit" class="btn btn-primary">Save Board</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="fed-dispatch-dialog" class="modal" aria-labelledby="fd-title-head">
+    <form class="modal-inner" id="fed-dispatch-form">
+      <input type="hidden" id="fd-board-id" value="">
+      <div class="modal-head"><h3 id="fd-title-head">Dispatch Task</h3><button type="button" class="btn btn-sm" data-close="fed-dispatch-dialog">Close</button></div>
+      <div class="modal-body">
+        <div class="field"><label for="fd-title">Task Title</label><input id="fd-title" required placeholder="Task to create on remote board"></div>
+        <div class="grid-2">
+          <div class="field"><label for="fd-role">Lane</label><input id="fd-role" list="lanes-datalist" value="general"></div>
+          <div class="field"><label for="fd-tier">Tier</label><select id="fd-tier"><option value="notify">notify</option><option value="silent">silent</option><option value="pair">pair</option><option value="gate">gate</option></select></div>
+          <div class="field"><label for="fd-priority">Priority (0–5)</label><input id="fd-priority" type="number" min="0" max="5" value="2"></div>
+          <div class="field"><label for="fd-workspace">Workspace (optional)</label><input id="fd-workspace" placeholder="e.g. client-a"></div>
+        </div>
+        <div class="field"><label for="fd-local-task-id">Link Local Task ID (optional)</label><input id="fd-local-task-id" placeholder="e.g. t_abc1234567"></div>
+        <div class="field"><label for="fd-body">Instructions (optional)</label><textarea id="fd-body" rows="3" placeholder="Context for remote workers..."></textarea></div>
+      </div>
+      <div class="modal-foot"><span id="fd-status" class="mono" style="font-size:0.76rem;color:var(--danger)"></span><button type="submit" class="btn btn-primary">Dispatch Task</button></div>
+    </form>
+  </dialog>
+
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
   <script type="module">
     import '/app.js';
     import '/notifications.js';
+    import '/federation.js';
     import '/swarms.js';
     import '/initiatives.js';
     import '/deliverables.js';

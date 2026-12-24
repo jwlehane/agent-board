@@ -215,6 +215,8 @@ def update_task_conn(
     acceptance: Optional[str] = None,
     repo: Optional[str] = None,
     branch_name: Optional[str] = None,
+    workspace: Optional[str] = None,
+    remote_ref: Optional[str] = None,
     parent_id: Optional[str] = None,
     has_parent_id: bool = False,
     model_tier: Optional[str] = None,
@@ -355,10 +357,26 @@ def update_task_conn(
         dep_ids = set_dependencies_conn(conn, task_id, depends_on)
         changes.append(f"depends_on -> {', '.join(dep_ids) if dep_ids else '(none)'}")
 
+    row_keys = set(row.keys())
+    extra_sets: List[str] = []
+    extra_vals: List[Any] = []
+    if workspace is not None and "workspace" in row_keys:
+        ws_clean = workspace.strip()[:64]
+        if ws_clean != str(row["workspace"] or ""):
+            changes.append(f"workspace -> {ws_clean or '(none)'}")
+        extra_sets.append(", workspace=?")
+        extra_vals.append(ws_clean)
+    if remote_ref is not None and "remote_ref" in row_keys:
+        rr_clean = remote_ref.strip()[:256]
+        if rr_clean != str(row["remote_ref"] or ""):
+            changes.append(f"remote_ref -> {rr_clean or '(none)'}")
+        extra_sets.append(", remote_ref=?")
+        extra_vals.append(rr_clean)
+
     conn.execute(
         "UPDATE tasks SET role=?, title=?, body=?, priority=?, tier=?, acceptance=?, repo=?, branch_name=?, "
         "parent_id=?, model_tier=?, thinking_level=?, assigned_harness=?, assigned_worker=?, "
-        "approved_by=?, approved_at=?, updated_at=? WHERE id=?",
+        f"approved_by=?, approved_at=?, updated_at=?{''.join(extra_sets)} WHERE id=?",
         (
             new_role,
             new_title,
@@ -376,6 +394,7 @@ def update_task_conn(
             new_approved_by,
             new_approved_at,
             now,
+            *extra_vals,
             task_id,
         ),
     )

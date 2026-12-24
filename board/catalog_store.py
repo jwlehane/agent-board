@@ -65,6 +65,7 @@ class CatalogStoreMixin:
             "stale_warn_hours": row["stale_warn_hours"],
             "stale_expire_days": row["stale_expire_days"],
             "archive_days": row["archive_days"],
+            "workspace": (row["workspace"] or "") if "workspace" in row.keys() else "",
             "created_at": int(row["created_at"]),
             "updated_at": int(row["updated_at"]),
         }
@@ -205,6 +206,7 @@ class CatalogStoreMixin:
         stale_warn_hours: Optional[int] = None,
         stale_expire_days: Optional[int] = None,
         archive_days: Optional[int] = None,
+        workspace: str = "",
     ) -> Dict[str, Any]:
         from board.store import BoardError, VALID_TIERS
 
@@ -224,8 +226,8 @@ class CatalogStoreMixin:
                 self._check_lane_alias_conflicts(conn, slug, clean_aliases)
                 conn.execute(
                     "INSERT INTO lanes(name, display_name, description, aliases_json, color, default_tier, "
-                    "default_prompt, min_mem_mb, stale_warn_hours, stale_expire_days, archive_days, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "default_prompt, min_mem_mb, stale_warn_hours, stale_expire_days, archive_days, workspace, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         slug,
                         (display_name or slug).strip(),
@@ -238,6 +240,7 @@ class CatalogStoreMixin:
                         int(stale_warn_hours) if stale_warn_hours not in (None, "") else None,
                         int(stale_expire_days) if stale_expire_days not in (None, "") else None,
                         int(archive_days) if archive_days not in (None, "") else None,
+                        (workspace or "").strip()[:64],
                         now,
                         now,
                     ),
@@ -288,10 +291,11 @@ class CatalogStoreMixin:
                     if "archive_days" in fields
                     else cur["archive_days"]
                 )
+                workspace = str(fields["workspace"]).strip()[:64] if "workspace" in fields and fields["workspace"] is not None else cur["workspace"]
                 self._check_lane_alias_conflicts(conn, cur["name"], aliases)
                 conn.execute(
                     "UPDATE lanes SET display_name=?, description=?, aliases_json=?, color=?, default_tier=?, "
-                    "default_prompt=?, min_mem_mb=?, stale_warn_hours=?, stale_expire_days=?, archive_days=?, updated_at=? "
+                    "default_prompt=?, min_mem_mb=?, stale_warn_hours=?, stale_expire_days=?, archive_days=?, workspace=?, updated_at=? "
                     "WHERE name=?",
                     (
                         display_name or cur["name"],
@@ -304,6 +308,7 @@ class CatalogStoreMixin:
                         stale_warn_hours,
                         stale_expire_days,
                         archive_days,
+                        workspace,
                         now,
                         cur["name"],
                     ),

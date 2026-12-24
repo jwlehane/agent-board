@@ -8,7 +8,7 @@
 
 | Token Class | Mint Flag(s) | Typical Scope | Storage & Hygiene |
 | :--- | :--- | :--- | :--- |
-| **Human Approver (`owner`)** | Open an approver link: **Workers → + Invite Approver** in the Web UI (when signed in as an approver), or `agent-board token invite` on the server's terminal for the first one. (`token issue --human --admin --roles '*'` still works on a terminal.) | Everything an admin can do, plus approving `gate` and `review` cards | A person's password manager only. Never in `worker.json`, an MCP config, or `.env`. The installer offers to mint one and does not save it |
+| **Human Approver (`owner`)** | Open an approver link: **Workers → + Invite Approver** in the Web UI (when signed in as an approver), or `agent-board token invite [--approver-roles LANES]` on the server's terminal for the first one. (`token issue --human --admin --roles '*' [--approver-roles LANES]` also works on a terminal.) | Everything an admin can do (or scoped lane approval via `--approver-roles`), plus approving `gate` and `review` cards | A person's password manager only. Never in `worker.json`, an MCP config, or `.env`. The installer offers to mint one and does not save it |
 | **Web Admin (`web-admin`)** | `--admin --harness web-ui --label web-admin` | Full board, sweeps, worker, lane and agent-type controls, token management across desktop & mobile browsers. Cannot approve; the UI asks for a human approver token when you click **Approve** | Stored once in your password manager under `board.yourdomain.com` + browser `localStorage` (**Remember on this browser**) |
 | **CLI / Automation Admin** | `--admin --harness cli --label <host>-cli` | Host automation scripts, standup digests, scheduled sweeps, CLI administration | Stored locally on the host with `chmod 600` (`~/.config/agent-board/cli.token`) |
 | **Advisor (`v0.5.0`)** | `--advisor --label <name>` (or **Workers → + Advisor Token** in the Web UI) | Reads every lane (cards, Today, standup, workers, lanes, agent types) and comments on cards. Nothing else: every other write is `403`. Never admin, human or lane-scoped | Give it to a consultant, bookkeeper or AI assistant you want advice from. Safe in an MCP config: the worst it can do is comment |
@@ -19,14 +19,14 @@
 - **Per-Lane Isolation:** Scoped lane tokens cannot inspect other lanes, approve `gate`-tier tasks, pause/reconfigure workers, or mint/revoke tokens.
 - **Advisors Only Read (`v0.5.0`):** An advisor token can be paired with no other capability. Over MCP it sees only `board_list`, `board_show`, `board_today`, `board_workers`, `board_lanes` and `board_comment`.
 - **One Token per Agent:** `pair` cards tell builder and reviewer apart by token. Two agents sharing a token count as one agent and cannot review each other's work.
-- **Human-Only Approval (`v0.4.0`):** Only tokens minted `--human` can approve. A lane-scoped human token approves only within its lanes. MCP and OAuth sessions are never human, even when authorized with a human token, so connect agents with ordinary scoped tokens.
+- **Human-Only Approval (`v0.4.0` / `v1.1.0`):** Only tokens minted `--human` can approve. A lane-scoped human token (`--roles`) or a token with `--approver-roles` approves only within its allowed lanes (`can_approve_role`), while keeping read/admin visibility independent if needed. MCP and OAuth sessions are never human, even when authorized with a human token, so connect agents with ordinary scoped tokens.
 - **Persistent OAuth 2.1 & Cascading Revocation (`v0.3.1`):** Hosted MCP clients (such as Claude Web / Mobile / Duet) exchange the consent flow into SHA-256 hashed `abo_*` access tokens (24h) and single-use rotating `abr_*` refresh tokens (90d) persisted in SQLite WAL (`oauth_clients`, `oauth_tokens`). Revoking the parent `abt_*` token immediately invalidates all downstream OAuth sessions.
 
 ---
 
 ## 2. Getting a Token onto Another Device (Phone, Tablet, or Second Host)
 
-**For a person's approver token, send an approver link (`v0.5.0`).** Signed in as an approver, open **Workers → + Invite Approver**, name the person or device, pick how long the link lasts, and tap **Create Link** (on a phone, **Share…** opens the share sheet). They open it, tap **Create My Token**, then **Sign In With It**: the token is created in their own browser and their password manager offers to save it. The link works once, so a copy left in a chat is useless after it is used. Cancel unused links under **Approver links**. From a terminal: `agent-board token invite --label jordan-phone`.
+**For a person's approver token, send an approver link (`v0.5.0`).** Signed in as an approver, open **Workers → + Invite Approver**, name the person or device, optionally set **Approver lanes** (`--approver-roles`), pick how long the link lasts, and tap **Create Link** (on a phone, **Share…** opens the share sheet). They open it, tap **Create My Token**, then **Sign In With It**: the token is created in their own browser and their password manager offers to save it. The link works once, so a copy left in a chat is useless after it is used. Cancel unused links under **Approver links**. From a terminal: `agent-board token invite --label jordan-phone --approver-roles accounting,billing`.
 
 For agent and worker tokens, avoid pasting secrets into unencrypted chat logs or shared clipboards. Choose one of these four methods:
 
@@ -200,10 +200,10 @@ Use the Web UI (**Workers → + Add Worker / Connect Agent**) and select the IDE
 
 ## 4. UI, CLI & Roadmap Recommendations (What Belongs Where)
 
-| Capability | Status in `v0.11.0` | Notes / Next (`v1.1.0` Backlog) |
+| Capability | Status in `v1.1.0` | Notes / Next |
 | :--- | :--- | :--- |
 | **Scoped Token Minting & Per-Surface Catalog** | Shipped (`+ Add Worker / Connect Agent`, `token issue`) | Includes `grok`, `openclaw`, `t3-code`, `grokbot`, `claude-duet`, IDE stdio MCP, and CLI adapters |
-| **Approver Links (Human-Only Sign-In)** | Shipped (`+ Invite Approver`, `token invite`) | One-time hashed `abi_*` links; scoped multi-human approvers planned for `v1.1.0` (Option A) |
+| **Approver Links & Scoped Multi-Human Approvers (Option A)** | Shipped (`v1.1.0`: `+ Invite Approver`, `--approver-roles`) | One-time hashed `abi_*` links plus per-lane `--approver-roles` on human tokens, invites, and updates |
 | **Advisor Read-Only Tokens** | Shipped (`+ Advisor Token`, `--advisor`) | Reads every lane and comments only; enforced at token, REST, and MCP layers |
 | **Zero-Paste Worker & Join-Code Pairing** | Shipped (SQLite-persisted since `v0.10.0`) | Join codes & pending requests survive restarts; plaintext handoff tokens never hit disk |
 | **Rate Limits & Credential Audit Log** | Shipped (`v0.10.0`, `GET /api/audit`) | Sliding-window per-IP `429` limits on auth/enroll/invite/OAuth + redacted audit modal |
@@ -215,4 +215,4 @@ Use the Web UI (**Workers → + Add Worker / Connect Agent**) and select the IDE
 
 Created by **JLC** ([johnnylehane.com](https://johnnylehane.com))
 
-*Assisted by Google Antigravity (Gemini 4 Neon (High)) · 2026-12-14 · Ref: UNK-197513ba*
+*Assisted by Google Antigravity (Gemini 4 Neon (High), Gemini 4 Carbon (High)) · 2026-12-24 · Ref: GBK-db6f650a*

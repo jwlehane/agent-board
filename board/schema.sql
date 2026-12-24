@@ -54,7 +54,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     import_key       TEXT,                            -- stable key of a card imported from a plan (unique when set)
     parent_id        TEXT,                            -- optional parent task id for parallel swarm subtasks
     model_tier       TEXT NOT NULL DEFAULT 'auto',    -- auto | fast | standard | deep
-    thinking_level   TEXT NOT NULL DEFAULT 'auto'     -- auto | low | medium | high
+    thinking_level   TEXT NOT NULL DEFAULT 'auto',    -- auto | low | medium | high
+    workspace        TEXT NOT NULL DEFAULT '',        -- optional workspace / project grouping
+    remote_ref       TEXT NOT NULL DEFAULT ''         -- optional federated remote reference
 );
 
 CREATE TABLE IF NOT EXISTS comments (
@@ -150,6 +152,7 @@ CREATE TABLE IF NOT EXISTS lanes (
     stale_warn_hours  INTEGER,
     stale_expire_days INTEGER,
     archive_days      INTEGER,
+    workspace         TEXT NOT NULL DEFAULT '',
     created_at        INTEGER NOT NULL,
     updated_at        INTEGER NOT NULL
 );
@@ -221,6 +224,7 @@ CREATE TABLE IF NOT EXISTS schedules (
     model_tier       TEXT NOT NULL DEFAULT 'auto',
     thinking_level   TEXT NOT NULL DEFAULT 'auto',
     repo             TEXT NOT NULL DEFAULT '',
+    workspace        TEXT NOT NULL DEFAULT '',
     title_template   TEXT NOT NULL,
     body_template    TEXT NOT NULL DEFAULT '',
     acceptance       TEXT NOT NULL DEFAULT '',
@@ -237,6 +241,7 @@ CREATE TABLE IF NOT EXISTS schedules (
 CREATE INDEX IF NOT EXISTS idx_tasks_status   ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_tasks_role     ON tasks(role);
 CREATE INDEX IF NOT EXISTS idx_tasks_parent   ON tasks(parent_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_workspace ON tasks(workspace);
 CREATE INDEX IF NOT EXISTS idx_comments_task  ON comments(task_id);
 CREATE INDEX IF NOT EXISTS idx_runs_task      ON runs(task_id);
 CREATE INDEX IF NOT EXISTS idx_handoffs_task  ON handoffs(task_id);
@@ -331,4 +336,21 @@ CREATE TABLE IF NOT EXISTS playbooks (
     created_by       TEXT NOT NULL DEFAULT 'system',
     created_at       INTEGER NOT NULL,
     updated_at       INTEGER NOT NULL
+);
+
+-- Hub-and-spoke multi-board federation remote board registry.
+CREATE TABLE IF NOT EXISTS remote_boards (
+    id             TEXT PRIMARY KEY,
+    name           TEXT NOT NULL,
+    url            TEXT NOT NULL,
+    token          TEXT NOT NULL DEFAULT '',
+    workspace      TEXT NOT NULL DEFAULT '',
+    enabled        INTEGER NOT NULL DEFAULT 1,
+    allow_dispatch INTEGER NOT NULL DEFAULT 0,
+    last_sync_at   INTEGER,
+    last_status    TEXT NOT NULL DEFAULT '',
+    last_error     TEXT NOT NULL DEFAULT '',
+    created_by     TEXT NOT NULL DEFAULT 'human',
+    created_at     INTEGER NOT NULL,
+    updated_at     INTEGER NOT NULL
 );

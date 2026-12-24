@@ -37,6 +37,8 @@ from __future__ import annotations
 import time
 from typing import Any, Dict, Iterable, List, Optional
 
+from board.tokens import can_approve_role
+
 VISIBLE = 5
 
 TIERS = ("health", "approval", "decision", "input", "uncovered", "stale")
@@ -471,6 +473,8 @@ def build(
     now: Optional[int] = None,
     visible: int = VISIBLE,
     grace_sec: int = UNCOVERED_GRACE_SEC,
+    workspace: str = "",
+    identity: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Rank every source into one list. Returns the payload for ``GET /api/today``.
 
@@ -486,6 +490,9 @@ def build(
 
     cards = snapshots.get("cards")
     if isinstance(cards, list):
+        ws = (workspace or "").strip().lower()
+        if ws:
+            cards = [c for c in cards if (c.get("workspace") or "").strip().lower() == ws]
         items += approval_items(cards)
         items += decision_items(cards)
         from board.deliverables import awaiting_ship_today_items
@@ -494,6 +501,11 @@ def build(
         unc, grouped = uncovered_items(cards, snapshots.get("workers"), snapshots.get("claims"), grace_sec=grace_sec)
         items += unc
         items += stale_items(cards, grouped)
+
+    if identity is not None:
+        for it in items:
+            if it["tier"] == "approval":
+                it["can_approve"] = bool(can_approve_role(identity, it.get("lane")))
 
     items.sort(key=lambda i: (-i["score"], i["key"]))
     for rank, it in enumerate(items, 1):

@@ -60,7 +60,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
         ),
         "inputSchema": {
             "type": "object",
-            "properties": {"visible": {"type": "integer", "default": 5, "minimum": 1, "maximum": 50}},
+            "properties": {"visible": {"type": "integer", "default": 5, "minimum": 1, "maximum": 50}, "workspace": {"type": "string"}},
         },
     },
     {
@@ -71,6 +71,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
             "properties": {
                 "status": {"type": "string", "enum": ["ready", "running", "review", "blocked", "done", "archived"]},
                 "role": {"type": "string"},
+                "workspace": {"type": "string"},
                 "limit": {"type": "integer", "default": 50},
                 "include_archived": {"type": "boolean", "default": False},
             },
@@ -136,6 +137,8 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                     "description": "Optional upstream task IDs that must finish (done/archived) before this card becomes claimable.",
                 },
                 "parent_id": {"type": "string", "description": "Optional parent task ID for subtask hierarchy."},
+                "workspace": {"type": "string"},
+                "remote_ref": {"type": "string"},
                 "model_tier": {"type": "string", "enum": ["auto", "fast", "standard", "deep"], "default": "auto"},
                 "thinking_level": {"type": "string", "enum": ["auto", "low", "medium", "high"], "default": "auto"},
             },
@@ -154,6 +157,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 "role": {"type": "string", "default": "general"},
                 "priority": {"type": "integer", "minimum": 0, "maximum": 5, "default": 3},
                 "repo": {"type": "string"},
+                "workspace": {"type": "string"},
                 "subtasks": {"type": "array", "items": {"type": "object"}},
                 "synthesis": {"type": "object"},
             },
@@ -398,6 +402,8 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 "acceptance": {"type": "string"},
                 "repo": {"type": "string"},
                 "branch_name": {"type": "string"},
+                "workspace": {"type": "string"},
+                "remote_ref": {"type": "string"},
                 "parent_id": {"type": "string"},
                 "model_tier": {"type": "string", "enum": ["auto", "fast", "standard", "deep"]},
                 "thinking_level": {"type": "string", "enum": ["auto", "low", "medium", "high"]},
@@ -461,6 +467,25 @@ MCP_TOOLS: List[Dict[str, Any]] = [
             "required": ["channel_id"],
         },
     },
+    {"name": "board_federation_boards", "description": "List registered remote spoke boards (tokens redacted, admin only).", "inputSchema": {"type": "object", "properties": {}}},
+    {
+        "name": "board_federation_today",
+        "description": "Ranked Today items across local and enabled remote spoke boards (local only for non-admin).",
+        "inputSchema": {"type": "object", "properties": {"visible": {"type": "integer", "default": 10, "minimum": 1, "maximum": 50}, "workspace": {"type": "string"}}},
+    },
+    {
+        "name": "board_federation_dispatch",
+        "description": "Dispatch a task to an opted-in remote spoke board (admin only).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "board_id": {"type": "string"}, "title": {"type": "string"}, "body": {"type": "string"},
+                "role": {"type": "string", "default": "general"}, "tier": {"type": "string", "enum": ["silent", "notify", "pair", "gate"], "default": "notify"},
+                "priority": {"type": "integer", "minimum": 0, "maximum": 5, "default": 2}, "workspace": {"type": "string"}, "local_task_id": {"type": "string"},
+            },
+            "required": ["board_id", "title"],
+        },
+    },
 ]
 
 
@@ -490,7 +515,7 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
 
     if name == "board_today":
         visible = _mcp_int(args.get("visible"), 5, "visible")
-        return store.today(allowed_roles=allowed_roles, visible=max(1, min(visible, 50)))
+        return store.today(allowed_roles=allowed_roles, visible=max(1, min(visible, 50)), workspace=str(args.get("workspace") or ""), identity=identity)
 
     if name == "board_list":
         req_role = args.get("role")
@@ -504,6 +529,7 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
             allowed_roles=allowed_roles,
             limit=_mcp_int(args.get("limit"), 50, "limit"),
             include_archived=bool(args.get("include_archived", False)),
+            workspace=str(args["workspace"]) if args.get("workspace") else None,
         )
 
     if name == "board_show":
@@ -532,6 +558,8 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
             parent_id=str(args["parent_id"]) if args.get("parent_id") is not None else None,
             model_tier=str(args.get("model_tier") or "auto"),
             thinking_level=str(args.get("thinking_level") or "auto"),
+            workspace=str(args.get("workspace") or ""),
+            remote_ref=str(args.get("remote_ref") or ""),
         )
 
     if name == "board_swarm":
@@ -563,6 +591,7 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
             role=parent_role,
             priority=_mcp_int(args.get("priority"), 3, "priority"),
             repo=str(args.get("repo") or ""),
+            workspace=str(args.get("workspace") or ""),
             subtasks=subtasks,
             synthesis=synthesis,
             created_by=author,
@@ -737,6 +766,8 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
             acceptance=str(args["acceptance"]) if args.get("acceptance") is not None else None,
             repo=str(args["repo"]) if args.get("repo") is not None else None,
             branch_name=str(args["branch_name"]) if args.get("branch_name") is not None else None,
+            workspace=str(args["workspace"]) if args.get("workspace") is not None else None,
+            remote_ref=str(args["remote_ref"]) if args.get("remote_ref") is not None else None,
             parent_id=str(args["parent_id"]) if args.get("parent_id") is not None else None,
             has_parent_id=("parent_id" in args),
             model_tier=str(args["model_tier"]) if args.get("model_tier") is not None else None,
@@ -826,6 +857,35 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
             created_by=author,
             authorize_role_fn=lambda r: authorized_for_role(identity, r) or authorized_for_role(identity, store.resolve_lane(r)),
             **kw,
+        )
+
+    if name == "board_federation_boards":
+        if not is_admin:
+            raise BoardError("Listing remote boards requires an admin token.", 403)
+        from board.federation import FederationManager
+        return {"boards": FederationManager(store).list_boards()}
+
+    if name == "board_federation_today":
+        from board.federation import FederationManager, annotate_local_today
+        from board.webhooks import get_board_context
+        vis = max(1, min(_mcp_int(args.get("visible"), 10, "visible"), 50))
+        ws = str(args.get("workspace") or "").strip()
+        board_url, board_name = get_board_context(store.db_path)
+        local_td = store.today(allowed_roles=allowed_roles, visible=vis, workspace=ws, identity=identity)
+        kw = {"local_today": local_td, "local_board_id": "local", "local_board_name": board_name or "Local Board", "local_board_url": board_url, "visible": vis, "workspace": ws}
+        return FederationManager(store).aggregate_today(**kw) if is_admin else annotate_local_today(**kw)
+
+    if name == "board_federation_dispatch":
+        if not is_admin:
+            raise BoardError("Dispatching to remote boards requires an admin token.", 403)
+        from board.federation import FederationManager
+        from board.webhooks import get_board_context
+        board_url, _ = get_board_context(store.db_path)
+        return FederationManager(store).dispatch_to_board(
+            str(args["board_id"]), title=str(args["title"]), body=str(args.get("body") or ""),
+            role=str(args.get("role") or "general"), tier=str(args.get("tier") or "notify"),
+            priority=_mcp_int(args.get("priority"), 2, "priority"), workspace=str(args.get("workspace") or ""),
+            local_task_id=str(args.get("local_task_id") or ""), local_board_id="local", local_board_url=board_url, actor=author,
         )
 
     raise BoardError(f"Unknown MCP tool: {name}", 404)

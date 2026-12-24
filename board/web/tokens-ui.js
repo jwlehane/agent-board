@@ -69,12 +69,15 @@ export function initTokensUI({
              <button type="button" class="btn btn-sm btn-danger" data-revoke-prefix="${esc(t.prefix)}">Revoke</button>
            </div>`
         : '—';
+      const appScope = t.human && Array.isArray(t.approver_roles) && t.approver_roles.length
+        ? ` <span class="pill" data-tone="warn" title="Restricted to approving these lanes">approves: ${esc(t.approver_roles.join(', '))}</span>`
+        : '';
       return `<tr>
       <th scope="row" class="mono">${esc(t.prefix)}…</th>
       <td data-label="Label">${esc(t.label || '—')}</td>
       <td data-label="Agent Type" class="mono">${esc(t.harness)}</td>
       <td data-label="Roles" class="mono">${esc((t.roles || []).join(', '))}</td>
-      <td data-label="Rights">${t.advisor ? '<span class="pill" data-tone="pair">advisor</span>' : `${t.human ? '<span class="pill" data-tone="ok">human</span> ' : ''}${t.admin ? '<span class="pill" data-tone="warn">admin</span>' : (t.human ? '' : 'lane')}`}</td>
+      <td data-label="Rights">${t.advisor ? '<span class="pill" data-tone="pair">advisor</span>' : `${t.human ? '<span class="pill" data-tone="ok">human</span> ' : ''}${t.admin ? '<span class="pill" data-tone="warn">admin</span>' : (t.human ? '' : 'lane')}${appScope}`}</td>
       <td data-label="Last Used" class="mono">${lastUsedHtml}</td>
       <td class="cell-actions">${actions}</td>
     </tr>`;
@@ -113,6 +116,11 @@ export function initTokensUI({
     $('invite-claim-dialog').showModal();
   }
 
+  function syncEtApproverWrap(show) {
+    const wrap = $('et-approver-roles-wrap');
+    if (wrap) wrap.hidden = !show;
+  }
+
   function openEditTokenDialog(prefix) {
     const tok = getCurrentTokens().find((x) => x.prefix === prefix);
     if (!tok) return;
@@ -121,10 +129,12 @@ export function initTokensUI({
     $('et-title').textContent = `Edit Token: ${tok.prefix}…`;
     $('et-label').value = tok.label || '';
     renderLanePicker('et-roles', tok.roles || []);
+    renderLanePicker('et-approver-roles', tok.approver_roles || []);
     $('et-admin').checked = Boolean(tok.admin);
     $('et-human').checked = Boolean(tok.human);
     $('et-human').disabled = !isHuman;
     $('et-human-row').title = isHuman ? '' : 'Only a human approver can change this';
+    syncEtApproverWrap(isHuman && Boolean(tok.human));
     $('et-status').textContent = '';
     $('edit-token-dialog').showModal();
   }
@@ -142,10 +152,12 @@ export function initTokensUI({
   function humanDialogFields() {
     const form = $('human-token-form');
     if (!form.reportValidity()) return null;
+    const appRoles = getLanePickerValues('inv-approver-roles');
     return {
       label: $('ht-label').value.trim(),
       roles: $('ht-roles').value.trim() || '*',
       admin: $('ht-admin').checked,
+      ...(appRoles.length ? { approver_roles: appRoles } : {}),
     };
   }
 
@@ -186,6 +198,7 @@ export function initTokensUI({
     $('ht-result').hidden = true;
     $('ht-link-result').hidden = true;
     $('ht-status').textContent = '';
+    renderLanePicker('inv-approver-roles', []);
     $('human-token-dialog').showModal();
   });
 
@@ -291,6 +304,10 @@ export function initTokensUI({
     await revokeTokenByPrefix(btn.dataset.revokePrefix);
   });
 
+  $('et-human')?.addEventListener('change', (e) => {
+    syncEtApproverWrap(getIsHuman() && e.target.checked);
+  });
+
   $('edit-token-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const prefix = $('et-prefix').value;
@@ -304,7 +321,13 @@ export function initTokensUI({
     const patch = { label, roles, admin };
     const tokBefore = getCurrentTokens().find((x) => x.prefix === prefix);
     const humanNow = $('et-human').checked;
-    if (getIsHuman() && tokBefore && Boolean(tokBefore.human) !== humanNow) patch.human = humanNow;
+    if (getIsHuman()) {
+      if (tokBefore && Boolean(tokBefore.human) !== humanNow) patch.human = humanNow;
+      if (humanNow) {
+        const appRoles = getLanePickerValues('et-approver-roles');
+        patch.approver_roles = appRoles.length ? appRoles : null;
+      }
+    }
     try {
       await api('PATCH', `/api/tokens/${encodeURIComponent(prefix)}`, patch);
       $('edit-token-dialog').close();

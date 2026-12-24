@@ -353,8 +353,9 @@ printf "%s\\n" "$@" > "{args_log}"
             self.assertIn("retrying without --effort", retry_log.read_text(encoding="utf-8"))
 
     def test_repo_hygiene_and_release_metadata(self) -> None:
-        self.assertEqual(__version__, "1.0.0")
+        self.assertEqual(__version__, "1.1.0")
         changelog = (REPO_DIR / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertIn("v1.1.0", changelog)
         self.assertIn("v1.0.0", changelog)
         self.assertIn("v0.11.0", changelog)
         self.assertIn("v0.10.1", changelog)

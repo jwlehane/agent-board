@@ -109,6 +109,10 @@ def compute_next_run(cadence: str, after_ts: Optional[int] = None) -> int:
     )
 
 
+def _has_col(conn: sqlite3.Connection, table: str, col: str) -> bool:
+    return any(r[1] == col for r in conn.execute(f"PRAGMA table_info({table})").fetchall())
+
+
 def _format_schedule(row: sqlite3.Row) -> Dict[str, Any]:
     keys = row.keys()
     return {
@@ -123,6 +127,7 @@ def _format_schedule(row: sqlite3.Row) -> Dict[str, Any]:
         "model_tier": str(row["model_tier"] or "auto") if "model_tier" in keys else "auto",
         "thinking_level": str(row["thinking_level"] or "auto") if "thinking_level" in keys else "auto",
         "repo": str(row["repo"] or ""),
+        "workspace": str(row["workspace"] or "") if "workspace" in keys else "",
         "title_template": str(row["title_template"]),
         "body_template": str(row["body_template"] or ""),
         "acceptance": str(row["acceptance"] or ""),
@@ -185,6 +190,7 @@ class ScheduleManager:
         model_tier: str = "auto",
         thinking_level: str = "auto",
         repo: str = "",
+        workspace: str = "",
         acceptance: str = "",
         skip_if_open: bool = True,
         enabled: bool = True,
@@ -246,6 +252,9 @@ class ScheduleManager:
                         now,
                     ),
                 )
+                ws_clean = (workspace or "").strip()[:64]
+                if ws_clean and _has_col(conn, "schedules", "workspace"):
+                    conn.execute("UPDATE schedules SET workspace=? WHERE id=?", (ws_clean, sid))
                 conn.execute("COMMIT")
                 row = conn.execute("SELECT * FROM schedules WHERE id=?", (sid,)).fetchone()
                 return _format_schedule(row)
@@ -309,6 +318,8 @@ class ScheduleManager:
                     """,
                     (name, cadence, role, tier, priority, ah, aw, mt_val, tl_val, repo, title_t, body_t, acceptance, skip_open, enabled, next_run, now, schedule_id),
                 )
+                if "workspace" in fields and fields["workspace"] is not None and _has_col(conn, "schedules", "workspace"):
+                    conn.execute("UPDATE schedules SET workspace=? WHERE id=?", (str(fields["workspace"]).strip()[:64], schedule_id))
                 conn.execute("COMMIT")
                 updated = conn.execute("SELECT * FROM schedules WHERE id=?", (schedule_id,)).fetchone()
                 return _format_schedule(updated)
@@ -370,6 +381,7 @@ class ScheduleManager:
                 finally:
                     conn.close()
 
+        extra_kw = {"workspace": sched["workspace"]} if sched.get("workspace") else {}
         task = self.store.create_task(
             title=_render_template(sched["title_template"], ts),
             body=_render_template(sched["body_template"], ts),
@@ -383,6 +395,7 @@ class ScheduleManager:
             assigned_worker=sched["assigned_worker"],
             model_tier=sched.get("model_tier", "auto"),
             thinking_level=sched.get("thinking_level", "auto"),
+            **extra_kw,
         )
 
         with self.store._lock:

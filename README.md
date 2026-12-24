@@ -216,6 +216,33 @@ agent-board token issue --advisor --label jlc-advisor
 
 Or click **Workers → + Advisor Token** in the Web UI. An advisor token can never also be admin, human or tied to lanes: the board refuses to mint or edit one that way, and ignores those flags if `tokens.json` is edited by hand. Over MCP, an advisor sees only the read tools and `board_comment`.
 
+### Scoped Human Approvers (`v1.1.0`)
+
+Share one board across a team without handing every person full approval power over every lane. When you mint or invite a human approver token, add `--approver-roles` (or pick lanes in the Web UI) so each person approves only their area—for example, finance approves `accounting`, a tech lead approves `backend`, and an owner approves `*`:
+
+```bash
+agent-board token invite --label finance-lead --approver-roles accounting,billing
+agent-board token issue --human --roles '*' --approver-roles backend,frontend --label tech-lead
+```
+
+**Today** marks out-of-scope items clearly, and `POST /api/tasks/<id>/approve` refuses `gate` approvals outside a token's `approver_roles` while keeping all non-human tokens locked out.
+
+### Workspaces (`v1.1.0`)
+
+Group tasks, lanes, and recurring schedules on a single board under named workspaces (such as `client-a`, `internal`, or `ops`) without spinning up extra databases. Pass `--workspace` when creating or filtering cards (`agent-board add`, `list`, `today`, `standup`) or switch workspaces in the Web UI header.
+
+### Hub-and-Spoke Multi-Board Federation (`v1.1.0`)
+
+When different clients or ventures need strict SQLite isolation on separate servers, keep each spoke board independent and pull their **Today** queues into one hub inbox using scoped read-only tokens:
+
+```bash
+agent-board federation add --name "Client Spoke" --board-url https://spoke.example.com --board-token abt_... --workspace client-a --allow-dispatch
+agent-board federation today --workspace client-a
+agent-board federation dispatch BOARD_ID --title "Follow up on invoice" --role billing
+```
+
+If a spoke goes offline or its token expires, **Today** shows a visible health item instead of silently dropping remote tasks. When `--allow-dispatch` is enabled, admins can also send linked cards across boards (`--remote-ref`).
+
 ### Import a Sprint Plan
 
 Turn a Markdown plan into cards in one step. Each `##` heading is a lane and each bullet under it is a card:
@@ -379,9 +406,9 @@ Pass `--url` and `--token` (or set `AGENT_BOARD_URL` and `AGENT_BOARD_TOKEN`) to
 
 | Command | What It Does |
 | :--- | :--- |
-| `agent-board today [--visible 5]` | What needs a person right now, ranked: health, approvals, decisions, questions, uncovered work, stale cards |
-| `agent-board list [--status S] [--role R] [--include-archived]` | List tasks sorted by active priority (`running`, `review`, `blocked`, `ready`, `done`) |
-| `agent-board add TITLE [--role R] [--tier silent\|notify\|pair\|gate] [--priority 0..5]` | Add a new task card (supports `--body`, `--repo`, `--acceptance`, `--agent-type TYPE`, `--worker ID`, `--reviewer-type TYPE` for `pair`, `--depends-on ID[,ID...]`, `--model-tier`, `--thinking`, `--parent`, `--branch`) |
+| `agent-board today [--visible 5] [--workspace WS]` | What needs a person right now, ranked: health, approvals, decisions, questions, uncovered work, stale cards |
+| `agent-board list [--status S] [--role R] [--workspace WS] [--include-archived]` | List tasks sorted by active priority (`running`, `review`, `blocked`, `ready`, `done`) |
+| `agent-board add TITLE [--role R] [--tier silent\|notify\|pair\|gate] [--priority 0..5]` | Add a new task card (supports `--body`, `--repo`, `--acceptance`, `--agent-type TYPE`, `--worker ID`, `--reviewer-type TYPE` for `pair`, `--depends-on ID[,ID...]`, `--model-tier`, `--thinking`, `--parent`, `--branch`, `--workspace`, `--remote-ref`) |
 | `agent-board edit TASK_ID [--title ...] [--role ...] [--tier ...] [--depends-on ...]` | Update an existing card's fields, lane, assignment, dependencies, model/thinking tier, branch, or parent (alias: `task-update`) |
 | `agent-board swarm [--parent ID] --subtask role[:tier]:title [--synthesis-title T]` | Spawn parallel child subtasks under a parent card with an optional fan-in synthesis card (`--subtasks-json` also supported) |
 | `agent-board playbook {list,show,launch,create,delete}` | Browse, preview (`--dry-run`), launch, create, or delete reusable Swarm Playbook DAG templates |
@@ -398,7 +425,8 @@ Pass `--url` and `--token` (or set `AGENT_BOARD_URL` and `AGENT_BOARD_TOKEN`) to
 | `agent-board unblock TASK_ID [--note TEXT]` | Send a `blocked` or `review` card back to `ready` |
 | `agent-board approve TASK_ID [--note TEXT]` | Approve a `gate` or `review` card. Needs a human approver token (`--token`, or typed at the prompt) |
 | `agent-board workers` | Show all registered workers, status, current task, and free RAM |
-| `agent-board standup [--hours 24]` | Print a summary of recent progress and blockers |
+| `agent-board standup [--hours 24] [--workspace WS]` | Print a summary of recent progress and blockers |
+| `agent-board federation {list,add,test,delete,today,dispatch}` | Manage federated remote spoke boards, roll up cross-board `Today`, and dispatch linked tasks (`--workspace`, `--allow-dispatch`) |
 | `agent-board sweep [--stale-days 10] [--apply]` | Preview or expire untouched `ready` cards older than N days |
 | `agent-board archive [TASK_ID \| --older-than N --apply]` | Archive a card or clean up `done` cards older than N days (dry-run by default) |
 | `agent-board unarchive TASK_ID [--to done\|ready]` | Restore an `archived` card to `done` or reopen it to `ready` |
@@ -415,9 +443,9 @@ Pass `--url` and `--token` (or set `AGENT_BOARD_URL` and `AGENT_BOARD_TOKEN`) to
 | `agent-board restore [BACKUP] [--list] [--tokens auto\|keep\|backup] [--yes]` | With the board stopped, check a backup (default: the newest) and make it the live board. The replaced files go to `before-restore-<time>/`. Tokens: `auto` keeps this machine's if it has any, else restores the backup's |
 | `agent-board migrate [--dry-run]` | Preview or apply database upgrades with automatic backup |
 | `agent-board update [--force]` | Back up SQLite, pull `origin/main`, migrate, restart services, run `doctor` |
-| `agent-board token invite [--label NAME] [--hours 24] [--roles R] [--no-admin]` | Create a one-time approver link: opening it gives a person their human approver token in their browser. Needs a human approver token, or an interactive terminal on the server |
+| `agent-board token invite [--label NAME] [--hours 24] [--roles R] [--approver-roles R] [--no-admin]` | Create a one-time approver link: opening it gives a person their human approver token in their browser. Needs a human approver token, or an interactive terminal on the server |
 | `agent-board token invites [--revoke ID]` | List approver links (pending, used, expired, cancelled), or cancel one |
-| `agent-board token {issue,list,update,revoke}` | Create (`--roles`, `--harness`, `--label`, `--admin`, `--human`, `--advisor`), list, edit (`--human/--no-human` needs a human), or revoke tokens |
+| `agent-board token {issue,list,update,revoke}` | Create (`--roles`, `--harness`, `--label`, `--admin`, `--human`, `--approver-roles`, `--advisor`), list, edit (`--human/--no-human` needs a human; `--approver-roles`), or revoke tokens |
 | `agent-board lane {list,add,update,remove}` | Define lanes (`--display-name`, `--description`, `--aliases`, `--color`, `--default-tier`) |
 | `agent-board agent-type {list,add,update,remove}` | Define agent types (`--name`, `--kind cli\|gui\|cloud`, `--adapter`, `--cmd`, `--description`) |
 | `agent-board worker-heartbeat --worker-id ID ...` | Send worker status and pick up any role/pause changes from the server |
@@ -477,4 +505,4 @@ bash uninstall.sh
 
 Created by **JLC** ([johnnylehane.com](https://johnnylehane.com)) • MIT License
 
-*Assisted by Google Antigravity (Gemini 4 Neon) · 2026-12-20 · Ref: GBK-0716a4b3*
+*Assisted by Google Antigravity (Gemini 4 Neon (High), Gemini 4 Carbon (High)) · 2026-12-24 · Ref: GBK-db6f650a*

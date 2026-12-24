@@ -421,6 +421,8 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
         model_tier: str = "auto",
         thinking_level: str = "auto",
         branch_name: str = "",
+        workspace: str = "",
+        remote_ref: str = "",
     ) -> Dict[str, Any]:
         """Create a ready card.
 
@@ -448,6 +450,8 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
         clean_tl = normalize_thinking_level(thinking_level)
         clean_parent_id = (parent_id or "").strip() or None
         clean_branch = (branch_name or "").strip()
+        clean_ws = (workspace or "").strip()[:64]
+        clean_rr = (remote_ref or "").strip()[:256]
         now = int(time.time())
         task_id = "t_" + secrets.token_hex(5)
 
@@ -468,8 +472,8 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                 conn.execute(
                     "INSERT INTO tasks(id, parent_id, title, body, status, role, tier, priority, repo, branch_name, "
                     "acceptance, created_by, assigned_harness, assigned_worker, reviewer_type, model_tier, "
-                    "thinking_level, created_at, updated_at, status_changed_at) "
-                    "VALUES (?, ?, ?, ?, 'ready', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "thinking_level, workspace, remote_ref, created_at, updated_at, status_changed_at) "
+                    "VALUES (?, ?, ?, ?, 'ready', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         task_id,
                         clean_parent_id,
@@ -487,6 +491,8 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                         canon_rt or None,
                         clean_mt,
                         clean_tl,
+                        clean_ws,
+                        clean_rr,
                         now,
                         now,
                         now,
@@ -503,6 +509,8 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                     "model_tier": clean_mt,
                     "thinking_level": clean_tl,
                 }
+                if clean_ws:
+                    ev_payload["workspace"] = clean_ws
                 if clean_parent_id:
                     ev_payload["parent_id"] = clean_parent_id
                 self._log_event(conn, task_id, "created", ev_payload)
@@ -582,6 +590,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
         allowed_roles: Optional[List[str]] = None,
         limit: int = 100,
         include_archived: bool = False,
+        workspace: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         with self._lock:
             conn = self._connect()
@@ -602,6 +611,10 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                     resolved_filter_role = self._resolve_lane_conn(conn, role)
                     clauses.append("role = ?")
                     params.append(resolved_filter_role)
+                ws_filter = (workspace or "").strip()
+                if ws_filter:
+                    clauses.append("LOWER(COALESCE(workspace, '')) = LOWER(?)")
+                    params.append(ws_filter)
                 if allowed_roles is not None and "*" not in allowed_roles:
                     if not allowed_roles:
                         return []
@@ -1496,6 +1509,34 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
             "warnings": warnings,
         }
 
+    def list_workspaces(self, allowed_roles: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+        """Return sorted distinct non-empty workspaces with open and total task counts."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                clauses = ["TRIM(COALESCE(workspace, '')) != ''"]
+                params: List[Any] = []
+                if allowed_roles is not None and "*" not in allowed_roles:
+                    if not allowed_roles:
+                        return []
+                    expanded = list(
+                        dict.fromkeys([r for r in allowed_roles] + [self._resolve_lane_conn(conn, r) for r in allowed_roles])
+                    )
+                    clauses.append(f"role IN ({','.join('?' for _ in expanded)})")
+                    params.extend(expanded)
+                sql = (
+                    "SELECT MIN(TRIM(workspace)) AS name, "
+                    "SUM(CASE WHEN status IN ('ready', 'running', 'review', 'blocked') THEN 1 ELSE 0 END) AS open_count, "
+                    "COUNT(*) AS total_count FROM tasks WHERE " + " AND ".join(clauses) +
+                    " GROUP BY LOWER(TRIM(workspace)) ORDER BY LOWER(TRIM(workspace)) ASC"
+                )
+                return [
+                    {"name": str(r["name"]), "open_count": int(r["open_count"] or 0), "total_count": int(r["total_count"] or 0)}
+                    for r in conn.execute(sql, params).fetchall()
+                ]
+            finally:
+                conn.close()
+
     # ------------------------------------------------------------------
     # Today: the few things only a person can move, ranked (board/today.py)
     # ------------------------------------------------------------------
@@ -1505,6 +1546,8 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
         now: Optional[int] = None,
         visible: int = today_mod.VISIBLE,
         active_tokens: Optional[List[Dict[str, Any]]] = None,
+        workspace: str = "",
+        identity: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Read each source on its own and rank them with ``board.today.build``.
 
@@ -1512,6 +1555,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
         a "could not tell" item instead of a short list that looks complete.
         """
         now_ts = int(time.time()) if now is None else int(now)
+        ws_clean = (workspace or "").strip()
         role_clause = ""
         role_params: List[Any] = []
         scoped_out = False
@@ -1521,6 +1565,9 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
             else:
                 role_clause = f" AND role IN ({','.join('?' for _ in allowed_roles)})"
                 role_params = list(allowed_roles)
+        if ws_clean:
+            role_clause += " AND LOWER(COALESCE(workspace, '')) = LOWER(?)"
+            role_params.append(ws_clean)
 
         snapshots: Dict[str, Any] = {}
         with self._lock:
@@ -1587,4 +1634,4 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                     snapshots["health"] = {"error": str(exc)}
             finally:
                 conn.close()
-        return today_mod.build(snapshots, now=now_ts, visible=visible)
+        return today_mod.build(snapshots, now=now_ts, visible=visible, workspace=ws_clean, identity=identity)

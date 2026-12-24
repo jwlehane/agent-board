@@ -2,6 +2,22 @@
 
 All notable changes to `agent-board` are documented in this file.
 
+## v1.1.0 — 2026-12-24
+
+**Team governance & multi-board scale:** shipped **Option A (Scoped Human Approvers + Workspaces)** and **Option B (Hub-and-Spoke Multi-Board Federation)** backed by Migration 16 (`workspaces_and_federation`), zero-build `/federation.js`, CLI/MCP parity, and strict service-worker bypass rules.
+
+### Added
+- **Scoped Human Approvers (`board/tokens.py`, `board/today.py`, `board/server.py`, `board/web/tokens-ui.js`, `board/web/app.js`):**
+  - Added optional `approver_roles` scoping to `--human` tokens and one-time approver invites (`agent-board token issue --human --approver-roles ...`, `token invite --approver-roles ...`, `token update --approver-roles ...`, plus Web UI approver/invite controls).
+  - Enforced lane-level approval checks (`can_approve_role`) across `POST /api/tasks/<id>/approve` and `Today` (`can_approve` annotation), letting co-owners or team leads approve only their designated lanes while keeping human-only cryptographic gates intact.
+- **Workspaces (`board/store.py`, `board/federation.py`, `board/cli.py`, Migration 16):**
+  - Migration 16 (`workspaces_and_federation`) adds `workspace` columns (and `idx_tasks_workspace`) to `tasks`, `lanes`, and `schedules`, plus `GET /api/workspaces` and `--workspace` filtering across `agent-board add`, `list`, `today`, and `standup`.
+- **Hub-and-Spoke Multi-Board Federation (`board/federation.py`, `board/federation_routes.py`, `board/web/federation.js`, `board/mcp.py`, `board/web/sw.js`, Migration 16):**
+  - Migration 16 adds `remote_ref` on `tasks` and the `remote_boards` SQLite table to register isolated spoke boards with SSRF-checked URLs (`is_valid_webhook_url`), redacted tokens, and opt-in dispatch controls.
+  - Concurrent `GET /api/federation/today` rollup (`agent-board federation today`, MCP `board_federation_today`) merges local and remote `Today` items with `#task/<id>` deep links and surfaces a visible health alert if any spoke is unreachable.
+  - Opt-in cross-board dispatch (`POST /api/federation/boards/<id>/dispatch`, `agent-board federation dispatch`, MCP `board_federation_dispatch`, `--remote-ref`) creates linked tasks across boards with bidirectional `remote_ref` notes and audit logging.
+  - Added the zero-build `/federation.js` UI module (`CACHE_VERSION = 3` in `board/web/sw.js`, caching `/federation.js` while explicitly bypassing `/api/federation`).
+
 ## v1.0.0 — 2026-12-24
 
 **General Availability (GA) milestone:** modularized core backend store (`board/store.py` reduced from `2,552` → `1,590` lines) and zero-build frontend (`board/web/app.js` reduced from `2,757` → `1,311` lines), consolidated static asset routing (`STATIC_WEB_ASSETS`), moved `BUILTIN_HARNESSES` out of `migrations.py` (`468` lines), and bumped the PWA shell cache cleanly.

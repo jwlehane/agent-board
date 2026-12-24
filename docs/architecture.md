@@ -13,11 +13,11 @@ flowchart LR
     end
 
     subgraph Board["agent-board Server (Python 3 stdlib + SQLite WAL)"]
-        API["REST API (/api/*, admin_routes, notification_routes, playbook_routes)"]
+        API["REST API (/api/*, admin_routes, federation_routes, notification_routes, playbook_routes)"]
         MCPB["Streamable HTTP MCP + OAuth 2.1 (/mcp, oauth.py)"]
-        WEB["Zero-Build PWA UI (index.html + app/swarms/playbooks/initiatives/deliverables/notifications/pwa/sw.js)"]
+        WEB["Zero-Build PWA UI (index.html + app/federation/swarms/playbooks/initiatives/deliverables/notifications/pwa/sw.js)"]
         AUTH["Scoped Token Registry + Security (tokens.py, security.py, initiatives.py)"]
-        DB[("SQLite WAL: tasks, runs, handoffs, workers, swarms, playbooks, deliverables, notifications, audit")]
+        DB[("SQLite WAL: tasks, runs, handoffs, workers, swarms, playbooks, remote_boards, deliverables, notifications, audit")]
     end
 
     W1 -->|"Pull + Heartbeat (Bearer abt_*)"| API
@@ -52,12 +52,17 @@ flowchart LR
 16. **Initiatives, Secret-Safe Comment Redaction & Zero-Build PWA (`board/initiatives.py`, `board/web/sw.js`, `board/web/manifest.webmanifest`):**
     - `board/initiatives.py` computes lane-masked topological phase rollups from `parent_id` and `task_dependencies`, flags secret-related `needs_input` blockers (pointing to `AGENT_BOARD_SECRETS_HINT` / `~/.config/agent-board/secrets.env`), and powers admin-only `POST /api/tasks/<id>/comments/<comment_id>/redact` scrubbing matching `events.payload` entries and writing a redacted `credential_audit_log` row.
     - `board/web/sw.js` caches only the static app shell and allowlisted read-only API endpoints (explicitly bypassing `/api/tokens`, `/api/invites`, `/api/audit`, `/api/notifications`, `/oauth/*`, and `/mcp`) and purges caches on sign-out or `401`.
+17. **Scoped Approvers, Workspaces & Hub-and-Spoke Federation (Migration 16 `workspaces_and_federation`, `board/federation.py`, `board/federation_routes.py`, `board/web/federation.js`):**
+    - Migration 16 (`workspaces_and_federation`) idempotently adds `workspace` and `remote_ref` columns across `tasks`, `lanes`, and `schedules` (plus `idx_tasks_workspace`) and creates the `remote_boards` table for isolated hub-and-spoke federation.
+    - Scoped human approvers (`approver_roles` in `board/tokens.py`, enforced by `can_approve_role` in `board/server.py` and annotated in `board/today.py`) restrict `gate` approvals to designated lanes without weakening human-only boundaries.
+    - `board/federation.py` and `board/federation_routes.py` validate spoke URLs against SSRF (`is_valid_webhook_url`), redact tokens in API/UI/audit payloads, concurrently aggregate `GET /api/federation/today` with explicit `remote_unreachable` health alerts, and support opt-in cross-board dispatch (`remote_ref`).
+    - `board/web/federation.js` renders workspace/federation controls in the zero-build SPA, while `board/web/sw.js` (`CACHE_VERSION = 3`) caches `/federation.js` in the app shell and strictly bypasses `/api/federation` so live cross-board tokens and spoke states are never served stale from cache.
 
 ## Modular Backend & Frontend Layout
 
-- **Store mixins (`board/store.py`):** `BoardStore` composes `CatalogStoreMixin` (`board/catalog_store.py` for lanes, harnesses, and `BUILTIN_HARNESSES`), `OAuthStoreMixin` (`board/oauth_store.py`), `ReviewsStoreMixin` (`board/reviews_store.py`), `WorkersStoreMixin` (`board/workers_store.py`), and `MaintenanceStoreMixin` (`board/maintenance_store.py`), delegating DAG workflows (`board/workflows.py`), swarms (`board/swarms.py`), playbooks (`board/playbooks.py`, `board/playbook_builtins.py`), deliverables (`board/deliverables.py`), initiatives/redaction (`board/initiatives.py`), and `Today` ranking (`board/today.py`).
-- **HTTP & MCP routing (`board/server.py`, `board/mcp.py`):** Static frontend assets are served from a declarative `STATIC_WEB_ASSETS` table. Domain route handlers are split into `board/admin_routes.py` (`/api/audit`, `/api/schedules*`, `/api/lanes*`, `/api/harnesses*`, `/api/tokens*`, `/api/invites*`), `board/notification_routes.py` (`/api/notifications*`), and `board/playbook_routes.py` (`/api/playbooks*`), while OAuth 2.1 + PKCE + DCR lives in `board/oauth.py`.
-- **Zero-build ES module PWA UI (`board/web/`):** `board/web/index.html` loads `app.css`, `playbooks.css`, `manifest.webmanifest`, and native ES modules `app.js`, `ui-utils.js`, `workers-ui.js`, `tokens-ui.js`, `swarms.js`, `playbooks.js`, `initiatives.js`, `deliverables.js`, `notifications.js`, and `pwa.js` (registering `sw.js`) directly from the Python stdlib server with no bundler or Node toolchain.
+- **Store mixins (`board/store.py`):** `BoardStore` composes `CatalogStoreMixin` (`board/catalog_store.py` for lanes, harnesses, and `BUILTIN_HARNESSES`), `OAuthStoreMixin` (`board/oauth_store.py`), `ReviewsStoreMixin` (`board/reviews_store.py`), `WorkersStoreMixin` (`board/workers_store.py`), and `MaintenanceStoreMixin` (`board/maintenance_store.py`), delegating DAG workflows (`board/workflows.py`), swarms (`board/swarms.py`), playbooks (`board/playbooks.py`, `board/playbook_builtins.py`), deliverables (`board/deliverables.py`), initiatives/redaction (`board/initiatives.py`), federation (`board/federation.py`), and `Today` ranking (`board/today.py`).
+- **HTTP & MCP routing (`board/server.py`, `board/mcp.py`):** Static frontend assets are served from a declarative `STATIC_WEB_ASSETS` table. Domain route handlers are split into `board/admin_routes.py` (`/api/audit`, `/api/schedules*`, `/api/lanes*`, `/api/harnesses*`, `/api/tokens*`, `/api/invites*`), `board/federation_routes.py` (`/api/workspaces`, `/api/federation/*`), `board/notification_routes.py` (`/api/notifications*`), and `board/playbook_routes.py` (`/api/playbooks*`), while OAuth 2.1 + PKCE + DCR lives in `board/oauth.py`.
+- **Zero-build ES module PWA UI (`board/web/`):** `board/web/index.html` loads `app.css`, `playbooks.css`, `manifest.webmanifest`, and native ES modules `app.js`, `ui-utils.js`, `workers-ui.js`, `tokens-ui.js`, `federation.js`, `swarms.js`, `playbooks.js`, `initiatives.js`, `deliverables.js`, `notifications.js`, and `pwa.js` (registering `sw.js`) directly from the Python stdlib server with no bundler or Node toolchain.
 
 ---
 

@@ -48,6 +48,7 @@ from board.discovery import (
     write_secure_json,
 )
 from board.importer import parse_sprint_plan
+from board.federation_routes import add_federation_subparsers, run_federation_cli
 from board.migrations import run_migrations
 from board.notification_routes import add_notify_subparser, run_notify_cli
 from board.playbook_routes import add_playbook_subparsers, run_playbook_cli
@@ -768,6 +769,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_list = sub.add_parser("list", help="List tasks")
     sp_list.add_argument("--status", default=None)
     sp_list.add_argument("--role", default=None)
+    sp_list.add_argument("--workspace", default="", help="Filter by workspace")
     sp_list.add_argument("--include-archived", action="store_true", help="Include archived tasks when listing all statuses")
 
     sp_add = sub.add_parser("add", help="Create a new task")
@@ -798,6 +800,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_add.add_argument("--thinking", default="auto", choices=["auto", "low", "medium", "high"])
     sp_add.add_argument("--parent", default=None, help="Optional parent task ID for subtask hierarchy")
     sp_add.add_argument("--branch", default="", help="Optional git branch name")
+    sp_add.add_argument("--workspace", default="", help="Optional workspace grouping")
+    sp_add.add_argument("--remote-ref", default="", help="Optional federated remote reference")
     sp_add.add_argument(
         "--depends-on",
         action="append",
@@ -923,8 +927,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                          help="business: a made-up landscaping company, mid-week, for a phone walkthrough")
     sp_today = sub.add_parser("today", help="Show the few things that need a person now, ranked (at most 5)")
     sp_today.add_argument("--visible", type=int, default=5, help="How many items to show (default 5)")
+    sp_today.add_argument("--workspace", default="", help="Filter by workspace")
     sp_st = sub.add_parser("standup", help="Show daily standup digest of recent completions and active work")
     sp_st.add_argument("--hours", type=int, default=24, help="Lookback window in hours (default 24)")
+    sp_st.add_argument("--workspace", default="", help="Filter by workspace")
     sp_sw = sub.add_parser("sweep", help="Find or expire untouched stale ready tasks")
     sp_sw.add_argument("--stale-days", type=int, default=10, help="Age threshold in days (default 10)")
     sp_sw.add_argument("--apply", action="store_true", help="Expire stale cards to blocked (default: dry-run)")
@@ -1046,11 +1052,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         action="store_true",
         help="Read-only advisor token: reads every lane and can comment, nothing else.",
     )
+    t_iss.add_argument("--approver-roles", default=None, help="Comma-separated lanes this human token may approve")
     t_inv = tok_sub.add_parser(
         "invite", help="Create a one-time link that gives a person a human approver token in their browser"
     )
     t_inv.add_argument("--label", default="owner", help="Name for the new token (default: owner)")
     t_inv.add_argument("--roles", default="*", help="Lanes the approver covers (default: all)")
+    t_inv.add_argument("--approver-roles", default=None, help="Comma-separated lanes this human invite may approve")
     t_inv.add_argument("--no-admin", dest="admin", action="store_false",
                        help="Approver without board-management rights")
     t_inv.add_argument("--hours", type=float, default=DEFAULT_INVITE_TTL_SEC / 3600,
@@ -1061,6 +1069,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     t_upd = tok_sub.add_parser("update")
     t_upd.add_argument("prefix")
     t_upd.add_argument("--roles", default=None)
+    t_upd.add_argument("--approver-roles", default=None, help="Comma-separated lanes this human token may approve (empty clears)")
     t_upd.add_argument("--harness", default=None)
     t_upd.add_argument("--label", default=None)
     t_adm = t_upd.add_mutually_exclusive_group()
@@ -1074,6 +1083,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     add_notify_subparser(sub)
     add_swarm_subparsers(sub)
     add_playbook_subparsers(sub)
+    add_federation_subparsers(sub)
 
     args = p.parse_args(argv)
     env_url = os.environ.get("AGENT_BOARD_URL") or ""
@@ -1381,7 +1391,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.url:
             client = HTTPClient(args.url, args.token)
             if args.cmd == "list":
-                q = {"status": args.status, "role": args.role}
+                q = {"status": args.status, "role": args.role, **({"workspace": args.workspace} if args.workspace else {})}
                 if args.include_archived:
                     q["include_archived"] = "1"
                 res = client._req("GET", "/api/tasks", query=q)
@@ -1402,7 +1412,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "model_tier": args.model_tier,
                     "thinking_level": args.thinking,
                     "parent_id": args.parent,
-                    "branch_name": args.branch,
+                    "branch_name": args.branch, "workspace": args.workspace, "remote_ref": args.remote_ref,
                 }
                 if deps:
                     payload_add["depends_on"] = deps
@@ -1521,10 +1531,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 res = client._req("GET", "/api/workers")
                 _print_out(res.get("workers", []), args.as_json)
             elif args.cmd == "standup":
-                res = client._req("GET", "/api/standup", query={"hours": str(args.hours)})
+                res = client._req("GET", "/api/standup", query={"hours": str(args.hours), **({"workspace": args.workspace} if args.workspace else {})})
                 _print_standup(res, args.as_json)
             elif args.cmd == "today":
-                _print_today(client._req("GET", "/api/today", query={"visible": str(args.visible)}), args.as_json)
+                _print_today(client._req("GET", "/api/today", query={"visible": str(args.visible), **({"workspace": args.workspace} if args.workspace else {})}), args.as_json)
             elif args.cmd == "demo":
                 _print_demo(client._req("POST", "/api/demo/business", {}), args.as_json)
             elif args.cmd == "import":
@@ -1560,6 +1570,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 return run_swarm_cli(args, None, client)
             elif args.cmd == "playbook":
                 return run_playbook_cli(args, None, client)
+            elif args.cmd == "federation":
+                return run_federation_cli(args, None, client)
             elif args.cmd == "worker-heartbeat":
                 hb_payload: Dict[str, Any] = {
                     "worker_id": args.worker_id,
@@ -1590,9 +1602,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                             "roles": args.roles,
                             "harness": args.harness,
                             "label": args.label,
-                            "admin": args.admin,
-                            "human": args.human,
-                            "advisor": args.advisor,
+                            "admin": args.admin, "human": args.human, "advisor": args.advisor,
+                            **({"approver_roles": args.approver_roles} if args.approver_roles is not None else {}),
                         },
                     )
                     if args.as_json:
@@ -1602,7 +1613,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 elif args.tok_cmd == "invite":
                     res = client._req(
                         "POST", "/api/invites",
-                        {"label": args.label, "roles": args.roles, "admin": args.admin, "hours": args.hours},
+                        {"label": args.label, "roles": args.roles, "admin": args.admin, "hours": args.hours, **({"approver_roles": args.approver_roles} if args.approver_roles is not None else {})},
                     )
                     _print_invite(res, args.as_json)
                 elif args.tok_cmd == "invites":
@@ -1626,6 +1637,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                         payload["admin"] = args.admin
                     if args.human is not None:
                         payload["human"] = args.human
+                    if args.approver_roles is not None:
+                        payload["approver_roles"] = args.approver_roles
                     res = client._req("PATCH", f"/api/tokens/{quote(args.prefix, safe='')}", payload)
                     _print_out(res.get("token", res), args.as_json)
                 elif args.tok_cmd == "revoke":
@@ -1634,7 +1647,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             store = BoardStore(args.db)
             if args.cmd == "list":
                 _print_out(
-                    store.list_tasks(status=args.status, role=args.role, include_archived=bool(args.include_archived)),
+                    store.list_tasks(status=args.status, role=args.role, include_archived=bool(args.include_archived), workspace=args.workspace or None),
                     args.as_json,
                 )
             elif args.cmd == "add":
@@ -1653,8 +1666,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     depends_on=deps or None,
                     model_tier=args.model_tier,
                     thinking_level=args.thinking,
-                    parent_id=args.parent,
-                    branch_name=args.branch,
+                    parent_id=args.parent, branch_name=args.branch, workspace=args.workspace, remote_ref=args.remote_ref,
                 )
                 _print_warnings(created)
                 _print_out(created, args.as_json)
@@ -1760,9 +1772,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             elif args.cmd == "workers":
                 _print_out(store.list_workers(), args.as_json)
             elif args.cmd == "standup":
-                _print_standup(store.standup_summary(hours=args.hours), args.as_json)
+                _print_standup(store.standup_summary(hours=args.hours, workspace=args.workspace or None), args.as_json)
             elif args.cmd == "today":
-                _print_today(store.today(visible=max(1, min(args.visible, 50))), args.as_json)
+                _print_today(store.today(visible=max(1, min(args.visible, 50)), workspace=args.workspace), args.as_json)
             elif args.cmd == "demo":
                 _print_demo(demo_mod.seed_business_demo(store), args.as_json)
             elif args.cmd == "import":
@@ -1794,6 +1806,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 return run_swarm_cli(args, store, None)
             elif args.cmd == "playbook":
                 return run_playbook_cli(args, store, None)
+            elif args.cmd == "federation":
+                return run_federation_cli(args, store, None)
             elif args.cmd == "worker-heartbeat":
                 meta_obj: Optional[Dict[str, Any]] = None
                 if args.meta_json:
@@ -1823,9 +1837,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     if args.human and not confirm_human_issuance():
                         raise BoardError("Human approver token not minted.", 403)
                     try:
-                        res = issue_token(
-                            args.roles, args.harness, args.label, args.admin, human=args.human, advisor=args.advisor
-                        )
+                        res = issue_token(args.roles, args.harness, args.label, args.admin, human=args.human, advisor=args.advisor, approver_roles=args.approver_roles)
                     except ValueError as exc:
                         raise BoardError(str(exc), 400) from exc
                     if args.as_json:
@@ -1836,8 +1848,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     # Same rule as minting a human token locally: a person at a terminal.
                     if not confirm_human_issuance():
                         raise BoardError("Approver link not created.", 403)
-                    res = create_invite(args.roles, label=args.label, admin=args.admin,
-                                        ttl_sec=int(args.hours * 3600), created_by="terminal")
+                    res = create_invite(args.roles, label=args.label, admin=args.admin, ttl_sec=int(args.hours * 3600), created_by="terminal", approver_roles=args.approver_roles)
                     res["url"] = f"{_local_board_url()}/#invite={res['code']}"
                     _print_invite(res, args.as_json)
                 elif args.tok_cmd == "invites":
@@ -1853,14 +1864,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     if args.human and not confirm_human_issuance():
                         raise BoardError("Human approver flag not granted.", 403)
                     try:
-                        updated = update_token(
-                            args.prefix,
-                            roles=args.roles,
-                            admin=args.admin,
-                            label=args.label,
-                            harness=args.harness,
-                            human=args.human,
-                        )
+                        updated = update_token(args.prefix, roles=args.roles, admin=args.admin, label=args.label, harness=args.harness, human=args.human, approver_roles=args.approver_roles)
                     except ValueError as exc:
                         raise BoardError(str(exc), 400) from exc
                     if updated is None:

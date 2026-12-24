@@ -107,6 +107,21 @@ def save_registry(registry: Dict[str, Any], path: Path | str | None = None) -> N
         pass
 
 
+def _normalize_approver_roles(raw: Optional[List[str] | str]) -> Optional[List[str]]:
+    """Normalize approver_roles CSV/list into a deduplicated lowercase list, or None if empty."""
+    if raw is None:
+        return None
+    items = raw.split(",") if isinstance(raw, str) else list(raw)
+    out: List[str] = []
+    seen: set[str] = set()
+    for item in items:
+        clean = str(item).strip().lower()
+        if clean and clean not in seen:
+            seen.add(clean)
+            out.append(clean)
+    return out or None
+
+
 def issue_token(
     roles: List[str] | str,
     harness: str = "generic",
@@ -115,6 +130,7 @@ def issue_token(
     path: Path | str | None = None,
     human: bool = False,
     advisor: bool = False,
+    approver_roles: Optional[List[str] | str] = None,
 ) -> Dict[str, Any]:
     """Mint a new scoped token, store its SHA-256 hash, and return the raw token once.
 
@@ -136,7 +152,8 @@ def issue_token(
     elif not role_list:
         role_list = ["admin"] if admin else ["general"]
 
-    raw_token, rec = _new_token_record(role_list, harness, label, admin, human, advisor)
+    app_roles = _normalize_approver_roles(approver_roles) if (human and not advisor) else None
+    raw_token, rec = _new_token_record(role_list, harness, label, admin, human, advisor, approver_roles=app_roles)
     with _REGISTRY_LOCK:
         reg = load_registry(path)
         reg["tokens"].append(rec)
@@ -145,7 +162,13 @@ def issue_token(
 
 
 def _new_token_record(
-    role_list: List[str], harness: str, label: str, admin: bool, human: bool, advisor: bool
+    role_list: List[str],
+    harness: str,
+    label: str,
+    admin: bool,
+    human: bool,
+    advisor: bool,
+    approver_roles: Optional[List[str]] = None,
 ) -> tuple[str, Dict[str, Any]]:
     raw_token = "abt_" + secrets.token_hex(24)
     rec = {
@@ -156,6 +179,7 @@ def _new_token_record(
         "admin": bool(admin),
         "human": bool(human),
         "advisor": bool(advisor),
+        "approver_roles": None if (advisor or not human) else approver_roles,
         "label": label,
         "created_at": int(time.time()),
         "last_used_at": None,
@@ -175,6 +199,7 @@ def _invite_state(inv: Dict[str, Any], now: int) -> str:
 
 def _public_invite(inv: Dict[str, Any], now: int) -> Dict[str, Any]:
     item = {k: v for k, v in inv.items() if k != "sha256"}
+    item["approver_roles"] = _normalize_approver_roles(item.get("approver_roles"))
     item["state"] = _invite_state(inv, now)
     return item
 
@@ -187,6 +212,7 @@ def create_invite(
     created_by: str = "",
     path: Path | str | None = None,
     now: Optional[int] = None,
+    approver_roles: Optional[List[str] | str] = None,
 ) -> Dict[str, Any]:
     """Create a one-time link code that mints a human approver token when opened.
 
@@ -208,6 +234,7 @@ def create_invite(
         "sha256": _hash_token(code),
         "label": (label or "").strip()[:80],
         "roles": role_list,
+        "approver_roles": _normalize_approver_roles(approver_roles),
         "admin": bool(admin),
         "created_by": (created_by or "").strip()[:80],
         "created_at": now,
@@ -279,8 +306,10 @@ def redeem_invite(
         if state != "pending":
             raise ValueError(f"This approver link was already {state}. Ask for a new one.")
         name = (label or "").strip()[:80] or match.get("label") or "approver"
-        raw_token, rec = _new_token_record(list(match.get("roles") or ["*"]), "web-ui", name,
-                                           bool(match.get("admin")), True, False)
+        raw_token, rec = _new_token_record(
+            list(match.get("roles") or ["*"]), "web-ui", name, bool(match.get("admin")), True, False,
+            approver_roles=_normalize_approver_roles(match.get("approver_roles")),
+        )
         rec["created_via"] = match["id"]
         reg["tokens"].append(rec)
         match["used_at"] = now
@@ -326,6 +355,8 @@ def _record_to_identity(rec: Dict[str, Any]) -> Dict[str, Any]:
     # edited by hand to say otherwise. This is the one place every token becomes an
     # identity, so every write check downstream fails closed for it.
     roles = [] if advisor else list(rec.get("roles") or [])
+    human = False if advisor else bool(rec.get("human", False))
+    app_roles = _normalize_approver_roles(rec.get("approver_roles")) if (human and not advisor) else None
     default_role = next((r for r in roles if r != "*"), "general")
     return {
         "prefix": rec.get("prefix", ""),
@@ -333,8 +364,9 @@ def _record_to_identity(rec: Dict[str, Any]) -> Dict[str, Any]:
         "role": default_role,
         "harness": rec.get("harness", "generic"),
         "admin": False if advisor else bool(rec.get("admin", False)),
-        "human": False if advisor else bool(rec.get("human", False)),
+        "human": human,
         "advisor": advisor,
+        "approver_roles": app_roles,
         "label": rec.get("label", ""),
     }
 
@@ -343,6 +375,11 @@ def _public_token_record(rec: Dict[str, Any], path: Path | str | None, now: int)
     item = {k: v for k, v in rec.items() if k != "sha256"}
     item["human"] = bool(item.get("human", False))
     item["advisor"] = bool(item.get("advisor", False))
+    item["approver_roles"] = (
+        _normalize_approver_roles(item.get("approver_roles"))
+        if (item["human"] and not item["advisor"])
+        else None
+    )
     disk_lu = item.get("last_used_at")
     cached_lu = _LAST_USED_CACHE.get(_cache_key(path, str(item.get("prefix", ""))))
     if disk_lu is not None and cached_lu is not None:
@@ -404,8 +441,9 @@ def update_token(
     harness: Optional[str] = None,
     path: Path | str | None = None,
     human: Optional[bool] = None,
+    approver_roles: Optional[List[str] | str] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Update roles, admin/human flags, label, or harness of an existing token in place."""
+    """Update roles, admin/human flags, label, harness, or approver_roles of an existing token."""
     pref = (prefix or "").strip()
     if len(pref) < 6:
         return None
@@ -421,7 +459,7 @@ def update_token(
         if target is None:
             return None
 
-        if target.get("advisor") and (bool(admin) or bool(human) or roles is not None):
+        if target.get("advisor") and (bool(admin) or bool(human) or roles is not None or approver_roles is not None):
             raise ValueError(
                 "An advisor token stays read-only: it cannot gain admin, human or lanes. "
                 "Mint a separate token for that."
@@ -439,6 +477,10 @@ def update_token(
             target["admin"] = bool(admin)
         if human is not None:
             target["human"] = bool(human)
+        if not target.get("human") or target.get("advisor"):
+            target["approver_roles"] = None
+        elif approver_roles is not None:
+            target["approver_roles"] = _normalize_approver_roles(approver_roles)
         if label is not None:
             target["label"] = str(label)
         if harness is not None and str(harness).strip():
@@ -561,6 +603,16 @@ def authorized_for_role(identity: Dict[str, Any], role: Optional[str]) -> bool:
         return False
     roles = set(identity.get("roles") or [])
     return "*" in roles or role in roles
+
+
+def can_approve_role(identity: Optional[Dict[str, Any]], role: Optional[str]) -> bool:
+    """May this human identity approve gate cards in ``role``?"""
+    if not identity or not is_human(identity) or is_advisor(identity):
+        return False
+    app_roles = _normalize_approver_roles(identity.get("approver_roles"))
+    if app_roles:
+        return "*" in app_roles or (bool(role) and str(role).strip().lower() in app_roles)
+    return authorized_for_role(identity, role)
 
 
 def authorized_to_read(identity: Dict[str, Any], role: Optional[str]) -> bool:
