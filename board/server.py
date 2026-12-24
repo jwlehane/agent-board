@@ -81,6 +81,28 @@ from board.updater import check_for_update
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 
+STATIC_WEB_ASSETS: Dict[str, tuple[str, str]] = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/app.css": ("app.css", "text/css; charset=utf-8"),
+    "/playbooks.css": ("playbooks.css", "text/css; charset=utf-8"),
+    "/app.js": ("app.js", "application/javascript; charset=utf-8"),
+    "/ui-utils.js": ("ui-utils.js", "application/javascript; charset=utf-8"),
+    "/workers-ui.js": ("workers-ui.js", "application/javascript; charset=utf-8"),
+    "/tokens-ui.js": ("tokens-ui.js", "application/javascript; charset=utf-8"),
+    "/notifications.js": ("notifications.js", "application/javascript; charset=utf-8"),
+    "/swarms.js": ("swarms.js", "application/javascript; charset=utf-8"),
+    "/initiatives.js": ("initiatives.js", "application/javascript; charset=utf-8"),
+    "/deliverables.js": ("deliverables.js", "application/javascript; charset=utf-8"),
+    "/playbooks.js": ("playbooks.js", "application/javascript; charset=utf-8"),
+    "/pwa.js": ("pwa.js", "application/javascript; charset=utf-8"),
+    "/sw.js": ("sw.js", "application/javascript; charset=utf-8"),
+    "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json; charset=utf-8"),
+    "/icon.svg": ("icon.svg", "image/svg+xml"),
+    "/icon-192.png": ("icon-192.png", "image/png"),
+    "/icon-512.png": ("icon-512.png", "image/png"),
+}
+
 
 def _parse_int(val: Any, name: str, minimum: Optional[int] = None, maximum: Optional[int] = None) -> int:
     """Strictly parse an integer parameter, raising HTTP 400 BoardError on invalid input."""
@@ -368,44 +390,14 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 )
                 return
 
-            if path in ("/", "/index.html"):
-                html_path = WEB_DIR / "index.html"
-                self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_path.read_bytes())
-                return
-
-            if path in ("/app.css", "/playbooks.css"):
-                css_path = WEB_DIR / path.lstrip("/")
-                if not css_path.is_file():
-                    self._send_json(HTTPStatus.NOT_FOUND, {"error": f"{path.lstrip('/')} not found"})
-                    return
-                self._send_bytes(HTTPStatus.OK, "text/css; charset=utf-8", css_path.read_bytes())
-                return
-
-            if path in ("/notifications.js", "/app.js", "/swarms.js", "/initiatives.js", "/deliverables.js", "/playbooks.js", "/pwa.js", "/sw.js"):
-                fname = path.lstrip("/")
-                js_path = WEB_DIR / fname
-                if not js_path.is_file():
+            if path in STATIC_WEB_ASSETS:
+                fname, ctype = STATIC_WEB_ASSETS[path]
+                asset_path = WEB_DIR / fname
+                if not asset_path.is_file():
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": f"{fname} not found"})
                     return
                 hdrs = {"Service-Worker-Allowed": "/"} if path == "/sw.js" else None
-                self._send_bytes(HTTPStatus.OK, "application/javascript; charset=utf-8", js_path.read_bytes(), hdrs)
-                return
-
-            if path == "/manifest.webmanifest":
-                mf_path = WEB_DIR / "manifest.webmanifest"
-                if not mf_path.is_file():
-                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "manifest.webmanifest not found"})
-                    return
-                self._send_bytes(HTTPStatus.OK, "application/manifest+json; charset=utf-8", mf_path.read_bytes())
-                return
-
-            if path in ("/icon.svg", "/icon-192.png", "/icon-512.png"):
-                icon_path = WEB_DIR / path.lstrip("/")
-                if not icon_path.is_file():
-                    self._send_json(HTTPStatus.NOT_FOUND, {"error": f"{path.lstrip('/')} not found"})
-                    return
-                ctype = "image/svg+xml" if path.endswith(".svg") else "image/png"
-                self._send_bytes(HTTPStatus.OK, ctype, icon_path.read_bytes())
+                self._send_bytes(HTTPStatus.OK, ctype, asset_path.read_bytes(), hdrs)
                 return
 
             if path == "/.well-known/oauth-protected-resource":

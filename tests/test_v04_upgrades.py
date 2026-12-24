@@ -347,12 +347,15 @@ class TestV04LanesHarnessesAndAPI(unittest.TestCase):
         resp_html = conn.getresponse()
         self.assertEqual(resp_html.status, 200)
         html_txt = resp_html.read().decode("utf-8")
-        conn.request("GET", "/app.js")
-        resp_js = conn.getresponse()
-        self.assertEqual(resp_js.status, 200)
-        app_js_txt = resp_js.read().decode("utf-8")
+        js_chunks = []
+        for asset in ("/app.js", "/ui-utils.js", "/workers-ui.js", "/tokens-ui.js"):
+            conn.request("GET", asset)
+            resp_js = conn.getresponse()
+            self.assertEqual(resp_js.status, 200, asset)
+            js_chunks.append(resp_js.read().decode("utf-8"))
         conn.close()
-        combined_ui = html_txt + "\n" + app_js_txt
+        all_js_txt = "\n".join(p.read_text(encoding="utf-8") for p in sorted((REPO_DIR / "board" / "web").glob("*.js")))
+        combined_ui = html_txt + "\n" + "\n".join(js_chunks) + "\n" + all_js_txt
         for needle in ("renderMarkdown", "lanes-datalist", "aw-with-avmc", "btn-add-lane", "btn-add-harness", "btn-stale-sweep", "## Summary", "## Decision / Action Needed"):
             self.assertIn(needle, combined_ui)
 

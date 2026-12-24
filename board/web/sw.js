@@ -2,7 +2,8 @@
 // Caches the app shell and read-only board/Today endpoints for offline viewing.
 // NEVER caches sensitive auth, token, invite, audit, or notification-secret endpoints.
 
-const SHELL_CACHE = 'agent-board-shell-v1';
+const CACHE_VERSION = 2;
+const SHELL_CACHE = 'agent-board-shell-v1-r2';
 const DATA_CACHE = 'agent-board-data-v1';
 
 const SHELL_ASSETS = [
@@ -11,6 +12,9 @@ const SHELL_ASSETS = [
   '/app.css',
   '/playbooks.css',
   '/app.js',
+  '/ui-utils.js',
+  '/workers-ui.js',
+  '/tokens-ui.js',
   '/swarms.js',
   '/initiatives.js',
   '/notifications.js',

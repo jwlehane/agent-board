@@ -21,6 +21,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from board.catalog_store import BUILTIN_HARNESSES
+
 DEFAULT_SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
 _MIGRATION_LOCK = threading.Lock()
 
@@ -95,37 +97,6 @@ def _m4_oauth_persistent_tables(conn: sqlite3.Connection, _schema_path: Path = D
     conn.execute("CREATE INDEX IF NOT EXISTS idx_oauth_tokens_access  ON oauth_tokens(access_hash)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_oauth_tokens_refresh ON oauth_tokens(refresh_hash)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_oauth_tokens_parent  ON oauth_tokens(parent_prefix)")
-
-
-BUILTIN_HARNESSES: List[Tuple[str, str, str, str, str, str]] = [
-    # (id, name, agent_type, adapter, default_cmd, description)
-    # CLI Pull-Workers
-    ("claude", "Claude Code (CLI)", "cli", "claude", "claude", "Anthropic terminal agent. Runs autonomously via worker-install.sh + adapters/claude.sh."),
-    ("agy", "Google Antigravity CLI (agy)", "cli", "agy", "agy", "Antigravity terminal CLI (uses agy-headless automatically if installed). Pulls tasks via adapters/agy.sh."),
-    ("agy-headless", "Google Antigravity Headless (agy-headless)", "cli", "agy", "agy-headless", "Memory-isolated zero-MCP Antigravity CLI wrapper from agy-vm-control."),
-    ("codex", "OpenAI Codex (CLI)", "cli", "codex", "codex", "OpenAI terminal coding agent. Pulls tasks via adapters/codex.sh or connects via codex mcp add."),
-    ("aider", "Aider (CLI)", "cli", "aider", "aider", "Open-source git-native terminal pair programmer. Pulls tasks via adapters/aider.sh."),
-    ("opencode", "OpenCode (CLI)", "cli", "opencode", "opencode", "Open-source BYO-key terminal coding agent. Pulls tasks via adapters/opencode.sh."),
-    ("muse", "Muse (CLI / Autonomous)", "cli", "muse", "muse", "Persistent CLI/bot worker. Pulls tasks via adapters/muse.sh or direct CLI."),
-    ("grok", "Grok Build (CLI)", "cli", "grok", "grok", "xAI terminal coding agent. Pulls tasks via adapters/grok.sh with model/effort tier routing."),
-    ("openclaw", "OpenClaw (CLI / Autonomous)", "cli", "custom", "openclaw", "Multi-model autonomous workflow runtime connecting via adapters/custom.sh or MCP."),
-    ("hermes", "Hermes Agent (CLI)", "cli", "custom", "hermes", "Autonomous terminal coding and research agent running via custom adapter or CLI."),
-    ("custom", "Custom CLI / Script", "cli", "custom", "", "Any executable CLI agent or shell script via CUSTOM_AGENT_CMD in adapters/custom.sh."),
-    # GUI / IDE Agents
-    ("claude-gui", "Claude Code (GUI) / Claude Desktop", "gui", "mcp", "", "Desktop app supporting local stdio MCP (100% private via agent-board-mcp) or Streamable HTTP."),
-    ("cursor", "Cursor (IDE)", "gui", "mcp", "", "AI-native IDE. Add to .cursor/mcp.json using local agent-board-mcp or Streamable HTTP."),
-    ("windsurf", "Windsurf (IDE)", "gui", "mcp", "", "Collaborative AI IDE. Connects via local stdio MCP bridge or Streamable HTTP."),
-    ("cline", "Cline / Roo Code (VS Code / JetBrains)", "gui", "mcp", "", "Open-source editor agent extension. Connects via local stdio MCP or Streamable HTTP."),
-    ("copilot-ide", "GitHub Copilot (IDE)", "gui", "mcp", "", "VS Code / JetBrains agent mode via .vscode/mcp.json (local stdio or Streamable HTTP)."),
-    ("agy-ide", "Antigravity IDE / App", "gui", "mcp", "", "Antigravity desktop/IDE surface via local stdio MCP or Streamable HTTP."),
-    ("t3-code", "T3 Code (GUI / Orchestrator)", "gui", "mcp", "", "Open-source multi-CLI control plane connecting via local stdio MCP or Streamable HTTP."),
-    # Cloud / Hosted Agents
-    ("claude-duet", "Claude Duet / Web / Mobile (claude.ai)", "cloud", "mcp-http", "", "Cloud-hosted Claude surface. Requires HTTPS /mcp endpoint (Cloudflare Tunnel / Funnel) using OAuth 2.1."),
-    ("devin", "Devin (Cognition Cloud)", "cloud", "mcp-http", "", "Cloud autonomous software engineer. Connects over HTTPS to /mcp with a scoped Bearer token."),
-    ("codex-web", "OpenAI Codex Web / ChatGPT", "cloud", "mcp-http", "", "Hosted OpenAI agent surface. Connects over HTTPS to /mcp with OAuth 2.1 or Bearer auth."),
-    ("copilot-cloud", "GitHub Copilot Coding Agent (Cloud)", "cloud", "mcp-http", "", "Cloud GitHub agent. Connects over HTTPS to /mcp with a scoped Bearer token."),
-    ("grokbot", "Grok Bot (Cloud VM)", "cloud", "mcp-http", "", "Persistent cloud agent VM connecting over HTTPS to /mcp with a scoped Bearer token."),
-]
 
 
 def _m5_tasks_timing_columns(conn: sqlite3.Connection, _schema_path: Path = DEFAULT_SCHEMA_PATH) -> None:

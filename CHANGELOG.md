@@ -2,6 +2,14 @@
 
 All notable changes to `agent-board` are documented in this file.
 
+## v1.0.0 — 2026-12-24
+
+**General Availability (GA) milestone:** modularized core backend store (`board/store.py` reduced from `2,552` → `1,590` lines) and zero-build frontend (`board/web/app.js` reduced from `2,757` → `1,311` lines), consolidated static asset routing (`STATIC_WEB_ASSETS`), moved `BUILTIN_HARNESSES` out of `migrations.py` (`468` lines), and bumped the PWA shell cache cleanly.
+
+### Changed
+- **Backend Store Mixin Split:** Extracted `board/reviews_store.py` (`ReviewsStoreMixin`, 363 lines), `board/workers_store.py` (`WorkersStoreMixin`, 388 lines), and `board/maintenance_store.py` (`MaintenanceStoreMixin`, 267 lines) out of `board/store.py` (1,590 lines); moved `BUILTIN_HARNESSES` to `board/catalog_store.py` (re-exported by `board/migrations.py`, now 468 lines).
+- **Frontend ES Module Split:** Extracted `board/web/ui-utils.js` (262 lines), `board/web/workers-ui.js` (529 lines), and `board/web/tokens-ui.js` (419 lines) out of `board/web/app.js` (1,311 lines); updated `board/web/sw.js` (`CACHE_VERSION = 2`) and replaced repetitive static route branches in `board/server.py` with `STATIC_WEB_ASSETS`.
+
 ## v0.11.0 — 2026-12-23
 
 One-click Swarm Playbooks, installable mobile PWA with offline read mode, awaiting-ship deliverables & PR chips, multi-phase initiative progress strips, secret-safe comment guardrails with admin redaction, `agy.sh --effort` hardening, CLI polish, and complete documentation sync.

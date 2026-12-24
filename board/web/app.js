@@ -4,6 +4,13 @@ import { initInitiatives, isTaskInInitiative } from '/initiatives.js';
 import { initDeliverables } from '/deliverables.js';
 import { initPlaybooks } from '/playbooks.js';
 import { initPwa } from '/pwa.js';
+import {
+  esc, fmtDur, fmtCompactAge, fmtAbsTime, renderInlineMd, renderMarkdown,
+  needsSignoff, tierToneOf, describeReviewer, pairChip,
+  describeAssignment, assignmentChip, parseLaneList,
+} from '/ui-utils.js';
+import { initWorkersUI } from '/workers-ui.js';
+import { initTokensUI } from '/tokens-ui.js';
 const COLUMNS = [
   ['ready', 'Ready'],
   ['running', 'Running'],
@@ -44,19 +51,11 @@ syncSignoutBtn();
 let publicUrl = window.location.origin;
 let currentTasks = [];
 let currentWorkers = [];
-let currentPendingWorkers = [];
 let currentTokens = [];
 let currentLanes = [];
 let currentHarnesses = [];
-let currentSchedules = [];
-let lastMintedWorkerCtx = null;
-let workerTypeFilter = 'all';
-let awTypeFilter = 'all';
-let showAllHarnesses = false;
-let setupDomainTouched = false;
 let isAdmin = false;
 let isHuman = false;
-let inviteCode = '';
 let isAdvisor = false;
 let todayData = null;
 let todayError = '';
@@ -83,135 +82,6 @@ function switchTab(target) {
   ['board', 'workers', 'setup'].forEach((name) => {
     document.getElementById(`panel-${name}`).hidden = name !== target;
   });
-}
-
-function esc(s) {
-  return String(s ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
-}
-
-function fmtDur(sec) {
-  sec = Math.max(0, Number(sec || 0));
-  if (sec < 60) return `${sec}s`;
-  if (sec < 3600) return `${Math.floor(sec / 60)}m`;
-  if (sec < 86400) return `${Math.floor(sec / 3600)}h ${Math.floor((sec % 3600) / 60)}m`;
-  return `${Math.floor(sec / 86400)}d ${Math.floor((sec % 86400) / 3600)}h`;
-}
-
-function fmtCompactAge(sec) {
-  sec = Math.max(0, Number(sec || 0));
-  if (sec < 60) return '<1m';
-  if (sec < 3600) return `${Math.floor(sec / 60)}m`;
-  if (sec < 86400) return `${Math.floor(sec / 3600)}h`;
-  const days = sec / 86400;
-  return days >= 10 ? `${Math.round(days)}d` : `${Math.round(days * 10) / 10}d`;
-}
-
-function fmtAbsTime(ts) {
-  if (!ts) return '—';
-  const d = new Date(Number(ts) * 1000);
-  return Number.isNaN(d.getTime()) ? '—' : d.toLocaleString();
-}
-
-function renderInlineMd(escapedText) {
-  const codeSlots = [];
-  let s = escapedText.replace(/`([^`\n]+)`/g, (_, code) => {
-    const idx = codeSlots.length;
-    codeSlots.push(`<code>${code}</code>`);
-    return `\u0000CODE${idx}\u0000`;
-  });
-  // Markdown links [label](https://...) — strictly http(s)
-  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, lbl, url) =>
-    `<a href="${url}" target="_blank" rel="noopener noreferrer">${lbl}</a>`
-  );
-  // Bare https:// links (avoid already linked href="...")
-  s = s.replace(/(^|[\s(>])(https?:\/\/[^\s<)]+)/g, (_, pre, url) => {
-    const clean = url.replace(/[.,;:!?]+$/, '');
-    const trail = url.slice(clean.length);
-    return `${pre}<a href="${clean}" target="_blank" rel="noopener noreferrer">${clean}</a>${trail}`;
-  });
-  s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
-  s = s.replace(/(^|[^\w*])\*([^*\n]+)\*(?!\w)/g, '$1<em>$2</em>');
-  s = s.replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codeSlots[Number(idx)] || '');
-  return s;
-}
-
-function renderMarkdown(raw) {
-  const text = String(raw ?? '').replace(/\r\n?/g, '\n').trim();
-  if (!text) return '';
-  const escaped = esc(text);
-  const codeBlocks = [];
-  const withPlaceholders = escaped.replace(/```[^\n]*\n([\s\S]*?)```/g, (_, code) => {
-    const idx = codeBlocks.length;
-    codeBlocks.push(`<pre class="md-code"><code>${code.replace(/\n$/, '')}</code></pre>`);
-    return `\n\u0000BLOCK${idx}\u0000\n`;
-  });
-
-  const lines = withPlaceholders.split('\n');
-  const out = [];
-  let listType = null;
-  let paraBuf = [];
-
-  const flushPara = () => {
-    if (!paraBuf.length) return;
-    out.push(`<p>${renderInlineMd(paraBuf.join('<br>'))}</p>`);
-    paraBuf = [];
-  };
-  const closeList = () => {
-    if (!listType) return;
-    out.push(listType === 'ul' ? '</ul>' : '</ol>');
-    listType = null;
-  };
-
-  for (const line of lines) {
-    const trimmed = line.trim();
-    const blockMatch = trimmed.match(/^\u0000BLOCK(\d+)\u0000$/);
-    if (blockMatch) {
-      flushPara();
-      closeList();
-      out.push(codeBlocks[Number(blockMatch[1])] || '');
-      continue;
-    }
-    if (!trimmed) {
-      flushPara();
-      closeList();
-      continue;
-    }
-    const hMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
-    if (hMatch) {
-      flushPara();
-      closeList();
-      const lvl = Math.min(5, hMatch[1].length + 2);
-      out.push(`<h${lvl}>${renderInlineMd(hMatch[2])}</h${lvl}>`);
-      continue;
-    }
-    const ulMatch = trimmed.match(/^[-*]\s+(.+)$/);
-    if (ulMatch) {
-      flushPara();
-      if (listType !== 'ul') {
-        closeList();
-        out.push('<ul>');
-        listType = 'ul';
-      }
-      out.push(`<li>${renderInlineMd(ulMatch[1])}</li>`);
-      continue;
-    }
-    const olMatch = trimmed.match(/^\d+\.\s+(.+)$/);
-    if (olMatch) {
-      flushPara();
-      if (listType !== 'ol') {
-        closeList();
-        out.push('<ol>');
-        listType = 'ol';
-      }
-      out.push(`<li>${renderInlineMd(olMatch[1])}</li>`);
-      continue;
-    }
-    closeList();
-    paraBuf.push(trimmed);
-  }
-  flushPara();
-  closeList();
-  return out.join('');
 }
 
 function getHarnessCatalog() {
@@ -251,11 +121,6 @@ function syncLanesDatalist() {
     }
   }
   dl.innerHTML = opts.join('');
-}
-
-function parseLaneList(raw) {
-  if (Array.isArray(raw)) return raw.map((x) => String(x || '').trim()).filter(Boolean);
-  return String(raw || '').split(',').map((s) => s.trim()).filter(Boolean);
 }
 
 function getLanePickerValues(inputId) {
@@ -375,33 +240,6 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
-function needsSignoff(tier) {
-  return tier === 'gate' || tier === 'pair';
-}
-
-function tierToneOf(tier) {
-  if (tier === 'gate') return 'warn';
-  if (tier === 'pair') return 'pair';
-  return 'ok';
-}
-
-function describeReviewer(rt) {
-  if (!rt) return 'any agent other than the builder may review';
-  if (rt === 'other-type') return 'reviewer must be a different agent type than the builder';
-  return `reviewer must be a ${rt} agent`;
-}
-
-function pairChip(t) {
-  if (t.tier !== 'pair') return '';
-  const round = Number(t.review_round || 0);
-  const roundHtml = round ? `<span class="pill" data-tone="warn" title="Reviewer asked for changes ${round} time(s)">round ${round + 1}</span>` : '';
-  if (t.status !== 'review') return roundHtml;
-  if (t.reviewer_worker) {
-    return `<span class="pill" data-tone="pair" title="Being reviewed">reviewing: ${esc(t.reviewer_worker)}</span>${roundHtml}`;
-  }
-  return `<span class="pill" data-tone="warn" title="${esc(describeReviewer(t.reviewer_type))}">needs reviewer</span>${roundHtml}`;
-}
-
 function reviewerOptions(selected) {
   const opts = [
     `<option value=""${selected ? '' : ' selected'}>Any agent other than the builder</option>`,
@@ -423,24 +261,6 @@ function syncReviewerField() {
     const sel = document.getElementById('nt-reviewer-type');
     sel.innerHTML = reviewerOptions(sel.value);
   }
-}
-
-function describeAssignment(t) {
-  if (t.assigned_worker) return `worker ${t.assigned_worker}`;
-  if (t.assigned_harness) return `any available ${t.assigned_harness} agent`;
-  return 'any agent in the lane';
-}
-
-function assignmentChip(t) {
-  if (t.assigned_worker) {
-    return `<span class="pill" title="Only worker ${esc(t.assigned_worker)} may claim this">for ${esc(t.assigned_worker)}</span>`;
-  }
-  if (t.assigned_harness) {
-    const h = currentHarnesses.find((x) => x.id === t.assigned_harness);
-    const none = t.status === 'ready' && h && !Number(h.online_workers || 0);
-    return `<span class="pill"${none ? ' data-tone="warn"' : ''} title="${none ? 'No worker of this type is online' : 'Any available agent of this type may claim it'}">any ${esc(t.assigned_harness)}</span>`;
-  }
-  return '';
 }
 
 function agentTypeOptions(selected) {
@@ -502,57 +322,6 @@ async function api(method, path, body = null) {
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
   document.getElementById('auth-banner').hidden = true;
   return data;
-}
-
-function updateSetupSnippets() {
-  const domainEl = document.getElementById('dns-domain');
-  const liveBase = (publicUrl || window.location.origin).replace(/\/+$/, '');
-  if (domainEl && !setupDomainTouched) {
-    try {
-      const parsed = new URL(liveBase);
-      if (parsed.protocol === 'https:' && parsed.hostname) {
-        domainEl.value = parsed.hostname;
-      }
-    } catch (_) {}
-  }
-  const domain = (domainEl ? domainEl.value : 'board.example.com').trim() || 'board.example.com';
-  const port = window.location.port || '8731';
-  const isHttps = liveBase.startsWith('https://');
-  const httpsPill = document.getElementById('setup-https-pill');
-  const urlPill = document.getElementById('setup-url-pill');
-  const mcpPill = document.getElementById('setup-mcp-pill');
-  if (httpsPill) {
-    httpsPill.textContent = isHttps ? 'HTTPS Ready (Cloud MCP ok)' : 'Private HTTP (LAN / Tailnet)';
-    httpsPill.dataset.tone = isHttps ? 'ok' : 'warn';
-  }
-  if (urlPill) urlPill.textContent = `URL: ${liveBase}`;
-  if (mcpPill) mcpPill.textContent = `MCP: ${liveBase}/mcp`;
-
-  document.getElementById('cmd-cf-tunnel').textContent =
-`# In the agent-board folder on this machine (sudo for a desk install).
-# Logs in, creates the tunnel, routes DNS, installs the service,
-# sets the board's public URL, then checks it from outside:
-bash scripts/tunnel.sh setup --hostname ${domain} --port ${port}
-
-# Check it again any time, as Claude reaches it:
-agent-board public-check https://${domain}`;
-
-  document.getElementById('cmd-ts-serve').textContent =
-`# Private to your Tailscale tailnet:
-tailscale serve --bg http://127.0.0.1:${port}
-
-# Or expose HTTPS publicly with Funnel (protected by abt_* bearer tokens):
-tailscale funnel --bg http://127.0.0.1:${port}
-
-# Then check the Funnel address from outside:
-agent-board public-check https://<machine>.<tailnet>.ts.net`;
-
-  document.getElementById('cmd-mcp-snippet').textContent =
-`Streamable HTTP MCP URL:  https://${domain}/mcp
-OAuth 2.1 Discovery:      https://${domain}/.well-known/oauth-protected-resource
-
-# Static Bearer Header (for CLI / IDE MCP clients):
-Authorization: Bearer abt_<your-scoped-token>`;
 }
 
 function renderBoard() {
@@ -638,7 +407,7 @@ function renderBoard() {
           <span class="pill">${swatch}${esc(t.role)}</span>
           <span class="pill" data-tone="${tierTone}">${esc(t.tier)}</span>
           <span>p${esc(t.priority)}</span>
-          ${assignmentChip(t)}
+          ${assignmentChip(t, currentHarnesses)}
           ${pairChip(t)}
           ${swarmsUI.renderTierBadge(t)}
           ${deliverablesUI.renderDoneCardBadge(t)}
@@ -686,421 +455,6 @@ function renderBoard() {
       staleBtn.hidden = true;
     }
   }
-}
-
-function renderWorkerMetaPills(meta) {
-  if (!meta || typeof meta !== 'object') return '';
-  const pills = [];
-  if (meta.cgroup_version != null) {
-    pills.push(`<span class="pill" data-tone="${Number(meta.cgroup_version) >= 2 ? 'ok' : ''}" title="Host cgroup hierarchy">cg v${esc(meta.cgroup_version)}</span>`);
-  }
-  if (meta.swap_total_mb != null) {
-    const gb = (Number(meta.swap_total_mb) / 1024).toFixed(1);
-    pills.push(`<span class="pill" data-tone="${Number(meta.swap_total_mb) === 0 ? 'warn' : ''}" title="Total swap configured">swap ${gb}G</span>`);
-  }
-  if (meta.avmc_tier) {
-    pills.push(`<span class="pill" title="avmc memory tier">avmc:${esc(meta.avmc_tier)}</span>`);
-  }
-  if (meta.avmc_open_issues != null) {
-    const n = Number(meta.avmc_open_issues);
-    pills.push(`<span class="pill" data-tone="${n > 0 ? 'warn' : 'ok'}" title="Open avmc host issues">avmc issues:${n}</span>`);
-  }
-  if (meta.node_heap_cap_mb != null) {
-    pills.push(`<span class="pill" title="NODE_OPTIONS max-old-space-size">heap ${esc(meta.node_heap_cap_mb)}M</span>`);
-  }
-  if (meta.agy_bin) {
-    pills.push(`<span class="pill" data-tone="${meta.agy_bin === 'agy-headless' ? 'ok' : ''}" title="Detected AGY binary">${esc(meta.agy_bin)}</span>`);
-  }
-  return pills.length ? `<div class="telemetry-pills">${pills.join('')}</div>` : '';
-}
-
-const TOKEN_SYSTEM_HARNESSES = new Set(['', 'web-ui', 'cli', 'generic']);
-
-function renderPendingWorkers(pending) {
-  currentPendingWorkers = Array.isArray(pending) ? pending : [];
-  const card = document.getElementById('pending-workers-card');
-  const badge = document.getElementById('pending-tab-badge');
-  const countEl = document.getElementById('pending-workers-count');
-  const tbody = document.getElementById('pending-workers-tbody');
-  const count = isAdmin ? currentPendingWorkers.length : 0;
-  if (badge) {
-    badge.textContent = String(count);
-    badge.hidden = count === 0;
-  }
-  if (countEl) countEl.textContent = String(count);
-  if (!card || !tbody) return;
-  card.hidden = count === 0;
-  if (!count) {
-    tbody.innerHTML = '';
-    return;
-  }
-  tbody.innerHTML = currentPendingWorkers.map((p) => {
-    const rolesTxt = (p.requested_roles || ['general']).join(', ');
-    const fbTxt = (p.requested_fallbacks || []).length ? ` -> ${(p.requested_fallbacks || []).join(', ')}` : '';
-    const memTxt = p.mem_avail_mb != null ? `${esc(p.mem_avail_mb)} MiB` : '—';
-    const metaPills = renderWorkerMetaPills(p.meta);
-    return `<tr>
-      <th scope="row"><strong>${esc(p.worker_id)}</strong><br><span class="mono" style="font-size:0.72rem;color:var(--muted)">${esc(p.hostname)}${p.client_ip ? ` · ${esc(p.client_ip)}` : ''}</span>${metaPills}</th>
-      <td data-label="Verify Code"><span class="pill mono" data-tone="warn">${esc(p.code || '—')}</span></td>
-      <td data-label="Harness" class="mono">${esc(p.harness || 'custom')}</td>
-      <td data-label="Requested Lanes" class="mono">${esc(rolesTxt + fbTxt)}</td>
-      <td data-label="RAM Free" class="mono">${memTxt}</td>
-      <td data-label="Expires" class="mono">${fmtDur(p.expires_in_sec)}</td>
-      <td class="cell-actions">
-        <div style="display:flex;gap:0.35rem;flex-wrap:wrap">
-          <button type="button" class="btn btn-sm btn-primary" data-approve-quick="${esc(p.request_id)}">Approve</button>
-          <button type="button" class="btn btn-sm" data-approve-custom="${esc(p.request_id)}">Assign Lanes…</button>
-          <button type="button" class="btn btn-sm btn-danger" data-deny-pending="${esc(p.request_id)}">Deny</button>
-        </div>
-      </td>
-    </tr>`;
-  }).join('');
-}
-
-function workerStatusBadge(w) {
-  if (w.online) {
-    return { label: `Live (${w.status || 'idle'})`, tone: 'ok' };
-  }
-  if (w.paused) {
-    return { label: 'Paused', tone: 'warn' };
-  }
-  if (Number(w.uptime_sec || 0) === 0 && String(w.last_action || '').startsWith('Enrolled')) {
-    return { label: 'Awaiting check-in', tone: 'warn' };
-  }
-  if (w.last_seen_age_sec != null && Number(w.last_seen_age_sec) < 7200) {
-    return { label: `Scheduled (${fmtCompactAge(w.last_seen_age_sec)})`, tone: '' };
-  }
-  return { label: 'Offline', tone: 'danger' };
-}
-
-function mcpStatusBadge(tok) {
-  if (tok.last_used_age_sec == null) return { label: 'Idle (MCP)', tone: '' };
-  const age = Number(tok.last_used_age_sec);
-  if (age < 3600) return { label: `Active (MCP · ${fmtCompactAge(age)})`, tone: 'ok' };
-  if (age < 86400) return { label: `Recent (MCP · ${fmtCompactAge(age)})`, tone: 'pair' };
-  return { label: `Idle (MCP · ${fmtCompactAge(age)})`, tone: '' };
-}
-
-function renderWorkers(workers) {
-  currentWorkers = Array.isArray(workers) ? workers : [];
-  const catalog = getHarnessCatalog();
-  const workerIdsLower = new Set(currentWorkers.map((w) => String(w.id || '').trim().toLowerCase()));
-  const unified = currentWorkers.map((w) => ({
-    kind: 'worker',
-    id: w.id,
-    subtitle: w.hostname || 'unknown',
-    agent_type: w.agent_type || 'cli',
-    harness: w.harness || 'custom',
-    roles: w.roles || [],
-    fallbacks: w.fallbacks || [],
-    statusBadge: workerStatusBadge(w),
-    seenText: w.online ? `up ${fmtDur(w.uptime_sec)} · seen ${fmtDur(w.last_seen_age_sec)} ago` : `seen ${fmtDur(w.last_seen_age_sec)} ago`,
-    activityHtml: `${w.current_task_id ? `<span class="pill" data-tone="ok">${esc(w.current_task_id)}</span> ` : ''}<span style="font-size:0.78rem">${esc(w.last_action || '—')}</span>`,
-    memText: w.mem_avail_mb != null ? `${esc(w.mem_avail_mb)} MiB` : '—',
-    metaPills: renderWorkerMetaPills(w.meta),
-    raw: w,
-  }));
-
-  for (const tok of currentTokens) {
-    if (tok.admin || tok.human || tok.advisor) continue;
-    const hLower = String(tok.harness || '').trim().toLowerCase();
-    if (TOKEN_SYSTEM_HARNESSES.has(hLower)) continue;
-    const lbl = String(tok.label || tok.prefix || '').trim();
-    if (!lbl || workerIdsLower.has(lbl.toLowerCase())) continue;
-    const hDef = catalog.find((h) => h.id.toLowerCase() === hLower);
-    const atype = hDef ? hDef.type : (hLower.includes('duet') || hLower.includes('cloud') ? 'cloud' : 'cli');
-    const seenTxt = tok.last_used_age_sec != null ? `MCP call ${fmtDur(tok.last_used_age_sec)} ago` : 'Never connected';
-    unified.push({
-      kind: 'mcp',
-      id: lbl,
-      subtitle: `token ${tok.prefix}…`,
-      agent_type: atype,
-      harness: hDef ? hDef.id : (tok.harness || 'custom'),
-      roles: tok.roles || [],
-      fallbacks: [],
-      statusBadge: mcpStatusBadge(tok),
-      seenText: seenTxt,
-      activityHtml: '<span style="font-size:0.78rem;color:var(--muted)">Direct MCP / API agent</span>',
-      memText: '—',
-      metaPills: '',
-      raw: tok,
-    });
-  }
-
-  const summaryEl = document.getElementById('fleet-summary');
-  if (summaryEl) {
-    const liveN = unified.filter((x) => x.kind === 'worker' && x.raw.online).length;
-    const mcpN = unified.filter((x) => x.kind === 'mcp' && x.raw.last_used_age_sec != null && Number(x.raw.last_used_age_sec) < 86400).length;
-    const waitN = unified.filter((x) => x.statusBadge.label === 'Awaiting check-in').length;
-    const offN = unified.filter((x) => x.statusBadge.label === 'Offline').length;
-    summaryEl.innerHTML = `
-      <span class="pill" data-tone="${liveN ? 'ok' : ''}">Live workers: ${liveN}</span>
-      <span class="pill" data-tone="${mcpN ? 'pair' : ''}">Active MCP agents: ${mcpN}</span>
-      ${waitN ? `<span class="pill" data-tone="warn">Awaiting check-in: ${waitN}</span>` : ''}
-      ${offN ? `<span class="pill" data-tone="danger">Offline: ${offN}</span>` : ''}
-    `;
-  }
-
-  const filtered = workerTypeFilter === 'all'
-    ? unified
-    : unified.filter((u) => (u.agent_type || 'cli') === workerTypeFilter);
-  const tbody = document.getElementById('workers-tbody');
-  if (!filtered.length) {
-    tbody.innerHTML = `<tr class="empty-row"><td colspan="7" style="color:var(--muted);text-align:center;padding:1rem">${unified.length ? 'No fleet entries match the selected type filter.' : 'No workers or MCP agents connected yet. Click "+ Add Worker / Connect Agent" to onboard your first machine or agent.'}</td></tr>`;
-    return;
-  }
-  const typeLabels = { cli: 'CLI', gui: 'GUI / IDE', cloud: 'Cloud' };
-  tbody.innerHTML = filtered.map((u) => {
-    const rolesTxt = (u.roles || []).join(', ');
-    const fbTxt = (u.fallbacks || []).length ? ` -> ${(u.fallbacks || []).join(', ')}` : '';
-    let controls = '—';
-    if (isAdmin && u.kind === 'worker') {
-      const w = u.raw;
-      const toggleLabel = w.paused ? 'Resume' : 'Pause';
-      controls = `<div style="display:flex;gap:0.35rem;flex-wrap:wrap">
-           <button type="button" class="btn btn-sm" data-edit-worker="${esc(w.id)}">Lanes</button>
-           <button type="button" class="btn btn-sm btn-primary" data-join-worker="${esc(w.id)}">Join Code</button>
-           <button type="button" class="btn btn-sm" data-toggle-worker="${esc(w.id)}" data-paused="${w.paused ? '1' : '0'}">${toggleLabel}</button>
-           <button type="button" class="btn btn-sm btn-danger" data-delete-worker="${esc(w.id)}">Remove</button>
-         </div>`;
-    } else if (isAdmin && u.kind === 'mcp') {
-      const t = u.raw;
-      controls = `<div style="display:flex;gap:0.35rem;flex-wrap:wrap">
-           <button type="button" class="btn btn-sm" data-edit-token="${esc(t.prefix)}">Permissions</button>
-           <button type="button" class="btn btn-sm btn-danger" data-revoke-prefix="${esc(t.prefix)}">Revoke</button>
-         </div>`;
-    }
-    return `<tr>
-      <th scope="row"><strong>${esc(u.id)}</strong><br><span class="mono" style="font-size:0.72rem;color:var(--muted)">${esc(u.subtitle)}</span>${u.metaPills}</th>
-      <td data-label="Status"><span class="pill" data-tone="${esc(u.statusBadge.tone)}"><span class="dot"></span>${esc(u.statusBadge.label)}</span></td>
-      <td data-label="Type &amp; Harness"><span class="pill">${esc(typeLabels[u.agent_type] || u.agent_type)}</span> <span class="mono">${esc(u.harness)}</span></td>
-      <td data-label="Lanes" class="mono">${esc(rolesTxt + fbTxt)}</td>
-      <td data-label="Seen &amp; Activity"><span class="mono" style="font-size:0.74rem;color:var(--muted)">${esc(u.seenText)}</span><br>${u.activityHtml}</td>
-      <td data-label="RAM" class="mono">${u.memText}</td>
-      <td class="cell-actions">${controls}</td>
-    </tr>`;
-  }).join('');
-}
-
-function renderLanes(lanes) {
-  currentLanes = lanes || [];
-  syncLanesDatalist();
-  syncAllLanePickers();
-  const tbody = document.getElementById('lanes-tbody');
-  if (!tbody) return;
-  if (!currentLanes.length) {
-    tbody.innerHTML = `<tr class="empty-row"><td colspan="7" style="color:var(--muted);text-align:center;padding:0.75rem">No lanes configured yet.</td></tr>`;
-    return;
-  }
-  tbody.innerHTML = currentLanes.map((ln) => {
-    const safeColor = /^#[0-9a-fA-F]{3,8}$/.test(ln.color || '') ? ln.color : '';
-    const swatch = safeColor ? `<span class="lane-swatch" style="background:${safeColor}"></span>` : '';
-    const aliasesHtml = (ln.aliases || []).length
-      ? (ln.aliases || []).map((a) => `<span class="pill">${esc(a)}</span>`).join(' ')
-      : '<span style="color:var(--muted)">—</span>';
-    const actions = isAdmin
-      ? `<div style="display:flex;gap:0.3rem;flex-wrap:wrap">
-           <button type="button" class="btn btn-sm" data-edit-lane="${esc(ln.name)}">Edit</button>
-           <button type="button" class="btn btn-sm btn-danger" data-delete-lane="${esc(ln.name)}">Delete</button>
-         </div>`
-      : '—';
-    const cov = Array.isArray(ln.covering_workers) ? ln.covering_workers : [];
-    const covPills = cov.slice(0, 3).map((c) => {
-      const tip = c.wildcard ? 'Matches all lanes via wildcard (*)' : 'Dedicated lane worker/agent';
-      return `<span class="pill" data-tone="${c.wildcard ? '' : 'ok'}" title="${tip}">${esc(c.id)}${c.wildcard ? ' (*)' : ''}</span>`;
-    }).join(' ');
-    const extraCov = cov.length > 3 ? ` <span class="pill">+${cov.length - 3}</span>` : '';
-    const coverage = ln.uncovered
-      ? `<span class="pill" data-tone="warn" title="Ready cards here, but no online worker lists this lane">${esc(ln.ready_cards)} ready · no worker online</span>`
-      : `<span class="mono">${esc(ln.ready_cards ?? 0)} ready</span>${cov.length ? `<div class="telemetry-pills">${covPills}${extraCov}</div>` : ` <span class="mono" style="color:var(--muted)">(${esc(ln.online_workers ?? 0)} online)</span>`}`;
-    return `<tr>
-      <th scope="row">${swatch}<strong>${esc(ln.name)}</strong>${ln.display_name && ln.display_name !== ln.name ? `<br><span style="font-size:0.72rem;color:var(--muted)">${esc(ln.display_name)}</span>` : ''}</th>
-      <td data-label="Coverage">${coverage}</td>
-      <td data-label="Aliases">${aliasesHtml}</td>
-      <td data-label="Default Tier"><span class="pill" data-tone="${tierToneOf(ln.default_tier)}">${esc(ln.default_tier)}</span></td>
-      <td data-label="Min RAM" class="mono">${esc(ln.min_mem_mb ?? 512)} MiB</td>
-      <td data-label="Description" style="font-size:0.78rem;color:var(--muted)">${esc(ln.description || '—')}</td>
-      <td class="cell-actions">${actions}</td>
-    </tr>`;
-  }).join('');
-}
-
-function renderHarnesses(harnesses) {
-  currentHarnesses = harnesses || [];
-  populateAgentSelect();
-  populateAssignmentSelects();
-  const tbody = document.getElementById('harnesses-tbody');
-  if (!tbody) return;
-  const catalog = getHarnessCatalog();
-  const activeList = catalog.filter((h) => Number(h.online || 0) > 0 || Number(h.waiting || 0) > 0 || !h.builtin);
-  const toggleBtn = document.getElementById('btn-toggle-all-harnesses');
-  if (toggleBtn) {
-    const useFilter = activeList.length > 0 && activeList.length < catalog.length;
-    toggleBtn.hidden = !useFilter;
-    toggleBtn.setAttribute('aria-pressed', String(showAllHarnesses));
-    toggleBtn.textContent = showAllHarnesses
-      ? `Show active only (${activeList.length})`
-      : `Show all ${catalog.length} templates`;
-  }
-  const list = (!showAllHarnesses && activeList.length > 0) ? activeList : catalog;
-  const typeLabels = { cli: 'CLI', gui: 'GUI / IDE', cloud: 'Cloud' };
-  tbody.innerHTML = list.map((h) => {
-    const actions = isAdmin
-      ? `<div style="display:flex;gap:0.3rem;flex-wrap:wrap">
-           <button type="button" class="btn btn-sm" data-edit-harness="${esc(h.id)}">Edit</button>
-           ${h.builtin ? '' : `<button type="button" class="btn btn-sm btn-danger" data-delete-harness="${esc(h.id)}">Delete</button>`}
-         </div>`
-      : '—';
-    return `<tr>
-      <th scope="row" class="mono"><strong>${esc(h.id)}</strong>${h.builtin ? ' <span class="pill" style="font-size:0.64rem">built-in</span>' : ''}</th>
-      <td data-label="Name">${esc(h.name)}</td>
-      <td data-label="Online / Waiting">${h.waiting && !h.online
-        ? `<span class="pill" data-tone="warn" title="Cards are waiting for this agent type but none is online">0 online · ${esc(h.waiting)} waiting</span>`
-        : `<span class="mono">${esc(h.online || 0)} online${h.waiting ? ` · ${esc(h.waiting)} waiting` : ''}</span>`}</td>
-      <td data-label="Type"><span class="pill">${esc(typeLabels[h.type] || h.type)}</span></td>
-      <td data-label="Adapter / Cmd" class="mono">${esc(h.adapter || 'custom')}${h.default_cmd ? `<br><span style="font-size:0.72rem;color:var(--muted)">${esc(h.default_cmd)}</span>` : ''}</td>
-      <td data-label="Description" style="font-size:0.78rem;color:var(--muted)">${esc(h.desc || '—')}</td>
-      <td class="cell-actions">${actions}</td>
-    </tr>`;
-  }).join('');
-}
-
-function populateAgentSelect() {
-  const catalog = getHarnessCatalog();
-  const groups = [
-    ['cli', 'CLI Pull-Workers'],
-    ['gui', 'GUI / IDE Agents'],
-    ['cloud', 'Cloud / Hosted Agents'],
-  ];
-  const buildOptions = (items) => groups.map(([t, lbl]) => {
-    const sub = items.filter((a) => a.type === t);
-    if (!sub.length) return '';
-    return `<optgroup label="${lbl}">${sub.map((a) => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join('')}</optgroup>`;
-  }).join('');
-
-  const sel = document.getElementById('aw-harness');
-  const prev = sel.value;
-  const awList = awTypeFilter === 'all' ? catalog : catalog.filter((a) => a.type === awTypeFilter);
-  sel.innerHTML = buildOptions(awList);
-  if (awList.some((a) => a.id === prev)) sel.value = prev;
-
-  const aeSel = document.getElementById('ae-harness');
-  if (aeSel) {
-    const prevAe = aeSel.value;
-    aeSel.innerHTML = buildOptions(catalog);
-    if (catalog.some((a) => a.id === prevAe)) aeSel.value = prevAe;
-  }
-
-  const jcSel = document.getElementById('jc-harness');
-  if (jcSel) {
-    const prevJc = jcSel.value;
-    jcSel.innerHTML = `<option value="">Auto (let worker report)</option>${buildOptions(catalog)}`;
-    if (catalog.some((a) => a.id === prevJc)) jcSel.value = prevJc;
-  }
-  updateAgentDesc();
-}
-
-function updateAgentDesc() {
-  const id = document.getElementById('aw-harness').value;
-  const catalog = getHarnessCatalog();
-  const item = catalog.find((a) => a.id === id) || catalog[0];
-  document.getElementById('aw-agent-desc').textContent = item ? item.desc : '';
-}
-
-function buildConnectionSnippets(agent, url, token, label, roles, withAvmc = false) {
-  const avmcFlag = withAvmc ? ' --with-avmc' : '';
-  const cmdPrefix = agent.adapter === 'custom' && agent.default_cmd
-    ? `CUSTOM_AGENT_CMD="${String(agent.default_cmd).replaceAll('"', '\\"')}" `
-    : '';
-  const cliSnippet = `${cmdPrefix}bash worker-install.sh --url "${url}" --token "${token}" --worker-id "${label}" --role "${roles}" --harness "${agent.id}"${avmcFlag}`;
-  const stdioSnippet = JSON.stringify({
-    mcpServers: {
-      'agent-board': {
-        command: 'agent-board-mcp',
-        env: { AGENT_BOARD_URL: url, AGENT_BOARD_TOKEN: token },
-      },
-    },
-  }, null, 2);
-  const mcpUrl = `${url.replace(/\/$/, '')}/mcp`;
-  const httpSnippet = agent.id === 'claude-duet'
-    ? `1. Expose your board over HTTPS (see Setup & DNS tab, e.g. Cloudflare Tunnel).\n2. In Claude (Web / Mobile / Duet) -> Settings -> Connectors -> Add Custom Connector:\n   URL: ${mcpUrl}\n3. When the OAuth 2.1 consent page opens, paste your token:\n   ${token}`
-    : `Streamable HTTP MCP URL: ${mcpUrl}\nHeader: Authorization: Bearer ${token}\n\n# Note: Cloud agents require a public HTTPS URL (see Setup & DNS tab).`;
-
-  let primaryLabel = 'Suggested Setup (CLI Pull-Worker):';
-  let primaryOut = cliSnippet;
-  if (agent.type === 'gui') {
-    primaryLabel = `Suggested Setup (${agent.name} — Private Local stdio MCP Bridge):`;
-    primaryOut = stdioSnippet;
-  } else if (agent.type === 'cloud') {
-    primaryLabel = `Suggested Setup (${agent.name} — Streamable HTTP MCP):`;
-    primaryOut = httpSnippet;
-  }
-  return { primaryLabel, primaryOut, cliSnippet, stdioSnippet, httpSnippet };
-}
-
-function renderTokens(tokens) {
-  const tbody = document.getElementById('tokens-tbody');
-  const sorted = [...(tokens || [])].sort((a, b) => {
-    const aUsed = a.last_used_age_sec != null;
-    const bUsed = b.last_used_age_sec != null;
-    if (aUsed !== bUsed) return aUsed ? -1 : 1;
-    if (aUsed && bUsed && a.last_used_age_sec !== b.last_used_age_sec) {
-      return a.last_used_age_sec - b.last_used_age_sec;
-    }
-    return (b.created_at || 0) - (a.created_at || 0);
-  });
-  currentTokens = sorted;
-  tbody.innerHTML = sorted.map((t) => {
-    const lastUsedHtml = t.last_used_age_sec != null
-      ? `${fmtDur(t.last_used_age_sec)} ago`
-      : '<span style="color:var(--muted)">Never</span>';
-    const actions = isAdmin
-      ? `<div style="display:flex;gap:0.3rem;flex-wrap:wrap">
-           <button type="button" class="btn btn-sm" data-edit-token="${esc(t.prefix)}">Edit</button>
-           <button type="button" class="btn btn-sm btn-danger" data-revoke-prefix="${esc(t.prefix)}">Revoke</button>
-         </div>`
-      : '—';
-    return `<tr>
-    <th scope="row" class="mono">${esc(t.prefix)}…</th>
-    <td data-label="Label">${esc(t.label || '—')}</td>
-    <td data-label="Agent Type" class="mono">${esc(t.harness)}</td>
-    <td data-label="Roles" class="mono">${esc((t.roles || []).join(', '))}</td>
-    <td data-label="Rights">${t.advisor ? '<span class="pill" data-tone="pair">advisor</span>' : `${t.human ? '<span class="pill" data-tone="ok">human</span> ' : ''}${t.admin ? '<span class="pill" data-tone="warn">admin</span>' : (t.human ? '' : 'lane')}`}</td>
-    <td data-label="Last Used" class="mono">${lastUsedHtml}</td>
-    <td class="cell-actions">${actions}</td>
-  </tr>`;
-  }).join('') || `<tr class="empty-row"><td colspan="7" style="color:var(--muted)">No tokens issued yet.</td></tr>`;
-  renderWorkers(currentWorkers);
-}
-
-function renderInvites(invites) {
-  const tbody = document.getElementById('invites-tbody');
-  const now = Math.floor(Date.now() / 1000);
-  tbody.innerHTML = (invites || []).map((i) => {
-    const tone = { pending: 'warn', used: 'ok', expired: '', revoked: '' }[i.state] || '';
-    const detail = i.state === 'pending'
-      ? `in ${fmtDur(Math.max(0, i.expires_at - now))}`
-      : (i.state === 'used' ? `<span class="mono">${esc(i.used_by || '')}…</span>` : '—');
-    const action = i.state === 'pending'
-      ? `<button type="button" class="btn btn-sm btn-danger" data-revoke-invite="${esc(i.id)}">Cancel</button>`
-      : '—';
-    return `<tr>
-      <th scope="row">${esc(i.label || '—')}</th>
-      <td data-label="State"><span class="pill" data-tone="${tone}">${esc(i.state)}</span></td>
-      <td data-label="Created By">${esc(i.created_by || '—')}</td>
-      <td data-label="Expires / Used">${detail}</td>
-      <td class="cell-actions">${action}</td>
-    </tr>`;
-  }).join('') || `<tr class="empty-row"><td colspan="5" style="color:var(--muted)">No approver links yet.</td></tr>`;
-}
-
-function openInviteClaim() {
-  document.getElementById('ic-result').hidden = true;
-  document.getElementById('ic-label-field').hidden = false;
-  document.getElementById('ic-submit').hidden = false;
-  document.getElementById('ic-signin').hidden = true;
-  document.getElementById('ic-status').textContent = '';
-  document.getElementById('invite-claim-dialog').showModal();
 }
 
 const TODAY_LABELS = {
@@ -1467,7 +821,7 @@ async function refreshAll(surfaceError = false) {
     const newSwarmBtn = document.getElementById('btn-new-swarm');
     if (newSwarmBtn) newSwarmBtn.hidden = isAdvisor;
     publicUrl = me.public_url || window.location.origin;
-    updateSetupSnippets();
+    workersUI.updateSetupSnippets();
     archiveDays = me.archive_days ?? 7;
     const policyPill = document.getElementById('archive-policy-pill');
     if (policyPill) {
@@ -1502,11 +856,11 @@ async function refreshAll(surfaceError = false) {
     todayError = todayRes.err || '';
     renderToday();
     currentTasks = tRes.tasks || [];
-    renderLanes(lRes.lanes || []);
-    renderHarnesses(hRes.harnesses || []);
-    renderSchedules(sRes.schedules || []);
+    workersUI.renderLanes(lRes.lanes || []);
+    workersUI.renderHarnesses(hRes.harnesses || []);
+    workersUI.renderSchedules(sRes.schedules || []);
     renderBoard();
-    renderWorkers(wRes.workers || []);
+    workersUI.renderWorkers(wRes.workers || []);
     const schBtn = document.getElementById('btn-add-schedule');
     if (schBtn) schBtn.hidden = !isAdmin;
     const jcBtn = document.getElementById('btn-worker-join-code');
@@ -1517,17 +871,17 @@ async function refreshAll(surfaceError = false) {
         api('GET', '/api/workers/pending').catch(() => ({ pending: [] })),
         api('GET', '/api/notifications').catch(() => ({ channels: [] })),
       ]);
-      renderTokens(tokRes.tokens || []);
-      renderPendingWorkers(pendRes.pending || []);
+      tokensUI.renderTokens(tokRes.tokens || []);
+      workersUI.renderPendingWorkers(pendRes.pending || []);
       notifUI.render(notifRes);
     } else {
-      renderPendingWorkers([]);
+      workersUI.renderPendingWorkers([]);
       notifUI.render({ channels: [] });
     }
     document.getElementById('invites-wrap').hidden = !(isAdmin && isHuman);
     if (isAdmin && isHuman) {
       const invRes = await api('GET', '/api/invites');
-      renderInvites(invRes.invites || []);
+      tokensUI.renderInvites(invRes.invites || []);
     }
     return true;
   } catch (err) {
@@ -1594,32 +948,6 @@ document.querySelectorAll('[data-close]').forEach((btn) => {
 
 document.getElementById('btn-refresh').addEventListener('click', refreshAll);
 document.getElementById('filter-role').addEventListener('input', renderBoard);
-document.getElementById('dns-domain').addEventListener('input', () => {
-  setupDomainTouched = true;
-  updateSetupSnippets();
-});
-document.getElementById('btn-copy-setup-url')?.addEventListener('click', async () => {
-  const liveBase = (publicUrl || window.location.origin).replace(/\/+$/, '');
-  try {
-    await navigator.clipboard.writeText(liveBase);
-    showToast('Copied board URL');
-  } catch (_) {
-    showToast('Copy failed');
-  }
-});
-document.getElementById('btn-copy-setup-mcp')?.addEventListener('click', async () => {
-  const liveBase = (publicUrl || window.location.origin).replace(/\/+$/, '');
-  try {
-    await navigator.clipboard.writeText(`${liveBase}/mcp`);
-    showToast('Copied /mcp URL');
-  } catch (_) {
-    showToast('Copy failed');
-  }
-});
-document.getElementById('btn-toggle-all-harnesses')?.addEventListener('click', () => {
-  showAllHarnesses = !showAllHarnesses;
-  renderHarnesses(currentHarnesses);
-});
 
 document.getElementById('auth-form').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -1737,134 +1065,6 @@ document.getElementById('btn-today-more').addEventListener('click', () => {
   renderToday();
 });
 
-document.getElementById('btn-add-advisor').addEventListener('click', () => {
-  document.getElementById('at-result').hidden = true;
-  document.getElementById('at-status').textContent = '';
-  document.getElementById('advisor-token-dialog').showModal();
-});
-
-document.getElementById('advisor-token-form').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const label = document.getElementById('at-label').value.trim();
-  try {
-    const res = await api('POST', '/api/tokens', { label, advisor: true, harness: 'web-ui' });
-    document.getElementById('at-token-out').textContent = res.token;
-    document.getElementById('at-result').hidden = false;
-    document.getElementById('at-status').textContent = 'Advisor token minted.';
-    await refreshAll();
-  } catch (err) {
-    document.getElementById('at-status').textContent = err.message;
-  }
-});
-
-document.getElementById('btn-add-human').addEventListener('click', () => {
-  document.getElementById('ht-result').hidden = true;
-  document.getElementById('ht-link-result').hidden = true;
-  document.getElementById('ht-status').textContent = '';
-  document.getElementById('human-token-dialog').showModal();
-});
-
-function humanDialogFields() {
-  const form = document.getElementById('human-token-form');
-  if (!form.reportValidity()) return null;
-  return {
-    label: document.getElementById('ht-label').value.trim(),
-    roles: document.getElementById('ht-roles').value.trim() || '*',
-    admin: document.getElementById('ht-admin').checked,
-  };
-}
-
-document.getElementById('human-token-form').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const f = humanDialogFields();
-  if (!f) return;
-  try {
-    const res = await api('POST', '/api/invites', { ...f, hours: Number(document.getElementById('ht-hours').value) });
-    document.getElementById('ht-result').hidden = true;
-    document.getElementById('ht-link-out').textContent = res.url;
-    document.getElementById('ht-link-result').hidden = false;
-    document.getElementById('ht-share').hidden = !navigator.share;
-    document.getElementById('ht-status').textContent = 'Approver link created.';
-    await refreshAll();
-  } catch (err) {
-    document.getElementById('ht-status').textContent = err.message;
-  }
-});
-
-document.getElementById('ht-share').addEventListener('click', async () => {
-  const url = document.getElementById('ht-link-out').textContent;
-  try {
-    await navigator.share({ title: 'Agent Board approver link', text: 'Your one-time link to approve work on our board', url });
-  } catch (_) { /* the person closed the share sheet */ }
-});
-
-document.getElementById('ht-show-token').addEventListener('click', async () => {
-  const f = humanDialogFields();
-  if (!f) return;
-  try {
-    const res = await api('POST', '/api/tokens', { ...f, human: true, harness: 'web-ui' });
-    document.getElementById('ht-link-result').hidden = true;
-    document.getElementById('ht-token-out').textContent = res.token;
-    document.getElementById('ht-result').hidden = false;
-    document.getElementById('ht-status').textContent = 'Human approver token minted.';
-    await refreshAll();
-  } catch (err) {
-    document.getElementById('ht-status').textContent = err.message;
-  }
-});
-
-document.getElementById('invites-tbody').addEventListener('click', async (e) => {
-  const btn = e.target.closest('[data-revoke-invite]');
-  if (!btn) return;
-  try {
-    await api('POST', `/api/invites/${encodeURIComponent(btn.dataset.revokeInvite)}/revoke`, {});
-    showToast('Approver link cancelled');
-    await refreshAll();
-  } catch (err) {
-    showToast(err.message);
-  }
-});
-
-document.getElementById('invite-claim-form').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const status = document.getElementById('ic-status');
-  if (!inviteCode) {
-    status.textContent = 'This link was already used on this page.';
-    return;
-  }
-  status.textContent = 'Creating…';
-  try {
-    // No Authorization header: the one-time code is the credential.
-    const res = await fetch('/api/invites/redeem', {
-      method: 'POST',
-      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code: inviteCode, label: document.getElementById('ic-label').value.trim() }),
-      cache: 'no-store',
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-    inviteCode = '';
-    document.getElementById('ic-token-out').textContent = data.token;
-    document.getElementById('ic-result').hidden = false;
-    document.getElementById('ic-label-field').hidden = true;
-    document.getElementById('ic-submit').hidden = true;
-    document.getElementById('ic-signin').hidden = false;
-    status.textContent = '';
-  } catch (err) {
-    status.textContent = err.message;
-  }
-});
-
-document.getElementById('ic-signin').addEventListener('click', () => {
-  // Sign in through the normal login form, so the browser's password manager offers to save it.
-  document.getElementById('token-input').value = document.getElementById('ic-token-out').textContent;
-  document.getElementById('auth-remember').checked = true;
-  document.getElementById('invite-claim-dialog').close();
-  document.getElementById('auth-banner').hidden = false;
-  document.getElementById('auth-form').requestSubmit();
-  showToast('Signed in as an approver');
-});
-
 document.getElementById('new-task-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const fd = new FormData(e.target);
@@ -1940,252 +1140,6 @@ document.getElementById('kanban-grid').addEventListener('click', (e) => {
   if (card) openTaskDetail(card.dataset.taskId);
 });
 
-document.getElementById('pending-workers-tbody').addEventListener('click', async (e) => {
-  try {
-    const quickBtn = e.target.closest('[data-approve-quick]');
-    if (quickBtn) {
-      const rid = quickBtn.dataset.approveQuick;
-      const res = await api('POST', `/api/workers/pending/${encodeURIComponent(rid)}/approve`, {});
-      showToast(`Approved ${res.worker_id || 'worker'} — token delivered automatically on next poll`);
-      await refreshAll();
-      return;
-    }
-    const customBtn = e.target.closest('[data-approve-custom]');
-    if (customBtn) {
-      const p = currentPendingWorkers.find((x) => x.request_id === customBtn.dataset.approveCustom);
-      if (!p) return;
-      document.getElementById('ae-req-id').value = p.request_id;
-      document.getElementById('ae-title').textContent = `Approve Worker: ${p.worker_id}`;
-      document.getElementById('ae-summary').textContent = `Host: ${p.hostname}${p.client_ip ? ` (${p.client_ip})` : ''} · Verify code: ${p.code}`;
-      renderLanePicker('ae-roles', p.requested_roles || ['general']);
-      renderLanePicker('ae-fallbacks', p.requested_fallbacks || []);
-      const aeHarnessEl = document.getElementById('ae-harness');
-      const reqH = (p.harness || 'custom').trim();
-      const matchedOpt = Array.from(aeHarnessEl.options).find((o) => o.value.toLowerCase() === reqH.toLowerCase());
-      if (matchedOpt) {
-        aeHarnessEl.value = matchedOpt.value;
-      } else {
-        const opt = document.createElement('option');
-        opt.value = reqH;
-        opt.textContent = `${reqH} (unregistered)`;
-        aeHarnessEl.appendChild(opt);
-        aeHarnessEl.value = reqH;
-      }
-      document.getElementById('ae-label').value = p.worker_id || '';
-      document.getElementById('ae-status').textContent = '';
-      document.getElementById('approve-enroll-dialog').showModal();
-      return;
-    }
-    const denyBtn = e.target.closest('[data-deny-pending]');
-    if (denyBtn) {
-      const rid = denyBtn.dataset.denyPending;
-      const res = await api('POST', `/api/workers/pending/${encodeURIComponent(rid)}/deny`, {});
-      showToast(`Denied enrollment for ${res.worker_id || rid}`);
-      await refreshAll();
-    }
-  } catch (err) {
-    showToast(err.message);
-  }
-});
-
-function openJoinCodeDialog(worker = null) {
-  document.getElementById('jc-result').hidden = true;
-  document.getElementById('jc-status').textContent = '';
-  document.getElementById('jc-require-approval').checked = false;
-  const replaceRow = document.getElementById('jc-replace-row');
-  const replaceChk = document.getElementById('jc-replace-tokens');
-  if (replaceChk) replaceChk.checked = false;
-  const widInput = document.getElementById('jc-worker-id');
-  const labelInput = document.getElementById('jc-label');
-  const harnessSel = document.getElementById('jc-harness');
-  if (worker) {
-    widInput.value = worker.id;
-    document.getElementById('jc-title').textContent = `Join Code: ${worker.id}`;
-    labelInput.value = worker.id;
-    const hLower = String(worker.harness || '').trim().toLowerCase();
-    const matchedOpt = harnessSel ? Array.from(harnessSel.options).find((o) => o.value.toLowerCase() === hLower) : null;
-    if (harnessSel) harnessSel.value = matchedOpt ? matchedOpt.value : '';
-    renderLanePicker('jc-roles', worker.roles && worker.roles.length ? worker.roles : ['general']);
-    renderLanePicker('jc-fallbacks', worker.fallbacks || []);
-    if (replaceRow) replaceRow.hidden = false;
-  } else {
-    widInput.value = '';
-    document.getElementById('jc-title').textContent = 'One-Time Worker Join Code';
-    labelInput.value = '';
-    if (harnessSel) harnessSel.value = '';
-    renderLanePicker('jc-roles', ['general']);
-    renderLanePicker('jc-fallbacks', []);
-    if (replaceRow) replaceRow.hidden = true;
-  }
-  document.getElementById('join-code-dialog').showModal();
-}
-
-document.getElementById('approve-enroll-form').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const rid = document.getElementById('ae-req-id').value;
-  const roles = getLanePickerValues('ae-roles');
-  if (!roles.length) {
-    document.getElementById('ae-status').textContent = 'Select at least one primary lane.';
-    return;
-  }
-  const fallbacks = getLanePickerValues('ae-fallbacks');
-  const harness = document.getElementById('ae-harness').value.trim();
-  const label = document.getElementById('ae-label').value.trim();
-  try {
-    const res = await api('POST', `/api/workers/pending/${encodeURIComponent(rid)}/approve`, {
-      roles,
-      fallbacks,
-      harness,
-      label,
-    });
-    document.getElementById('approve-enroll-dialog').close();
-    showToast(`Approved ${res.worker_id || 'worker'} (${(res.roles || roles).join(', ')})`);
-    await refreshAll();
-  } catch (err) {
-    document.getElementById('ae-status').textContent = err.message;
-  }
-});
-
-document.getElementById('btn-worker-join-code').addEventListener('click', () => {
-  openJoinCodeDialog(null);
-});
-
-document.getElementById('join-code-form').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const wid = (document.getElementById('jc-worker-id')?.value || '').trim();
-  const label = document.getElementById('jc-label').value.trim();
-  const harness = document.getElementById('jc-harness').value.trim();
-  const roles = getLanePickerValues('jc-roles');
-  if (!roles.length) {
-    document.getElementById('jc-status').textContent = 'Select at least one primary lane.';
-    return;
-  }
-  const fallbacks = getLanePickerValues('jc-fallbacks');
-  const requireApproval = document.getElementById('jc-require-approval').checked;
-  const replaceTokens = Boolean(wid && document.getElementById('jc-replace-tokens')?.checked);
-  try {
-    const endpoint = wid
-      ? `/api/workers/${encodeURIComponent(wid)}/join-code`
-      : '/api/workers/join-codes';
-    const res = await api('POST', endpoint, {
-      label,
-      harness,
-      roles,
-      fallbacks,
-      require_approval: requireApproval,
-      replace_tokens: replaceTokens,
-    });
-    const base = res.board_url || publicUrl || window.location.origin;
-    const targetId = wid || label;
-    const widFlag = targetId ? ` --worker-id ${JSON.stringify(targetId)}` : '';
-    document.getElementById('jc-code-out').textContent = res.code;
-    document.getElementById('jc-cmd-out').textContent =
-      res.command || `agent-worker --enroll --url ${JSON.stringify(base)} --join-code ${JSON.stringify(res.code)}${widFlag}`;
-    document.getElementById('jc-result').hidden = false;
-    document.getElementById('jc-status').textContent = `Single-use code active for ${Math.round((res.expires_in_sec || 900) / 60)} min.`;
-    showToast(wid ? `Generated join code for ${wid}` : 'Generated one-time worker join code');
-  } catch (err) {
-    document.getElementById('jc-status').textContent = err.message;
-  }
-});
-
-function openEditTokenDialog(prefix) {
-  const tok = currentTokens.find((x) => x.prefix === prefix);
-  if (!tok) return;
-  document.getElementById('et-prefix').value = tok.prefix;
-  document.getElementById('et-title').textContent = `Edit Token: ${tok.prefix}…`;
-  document.getElementById('et-label').value = tok.label || '';
-  renderLanePicker('et-roles', tok.roles || []);
-  document.getElementById('et-admin').checked = Boolean(tok.admin);
-  document.getElementById('et-human').checked = Boolean(tok.human);
-  document.getElementById('et-human').disabled = !isHuman;
-  document.getElementById('et-human-row').title = isHuman ? '' : 'Only a human approver can change this';
-  document.getElementById('et-status').textContent = '';
-  document.getElementById('edit-token-dialog').showModal();
-}
-
-async function revokeTokenByPrefix(prefix) {
-  try {
-    await api('DELETE', `/api/tokens/${encodeURIComponent(prefix)}`);
-    showToast('Token revoked');
-    await refreshAll();
-  } catch (err) {
-    showToast(err.message);
-  }
-}
-
-document.getElementById('workers-tbody').addEventListener('click', async (e) => {
-  try {
-    const joinBtn = e.target.closest('[data-join-worker]');
-    if (joinBtn) {
-      const w = currentWorkers.find((x) => x.id === joinBtn.dataset.joinWorker);
-      if (w) openJoinCodeDialog(w);
-      return;
-    }
-    const editTokBtn = e.target.closest('[data-edit-token]');
-    if (editTokBtn) {
-      openEditTokenDialog(editTokBtn.dataset.editToken);
-      return;
-    }
-    const revokeTokBtn = e.target.closest('[data-revoke-prefix]');
-    if (revokeTokBtn) {
-      await revokeTokenByPrefix(revokeTokBtn.dataset.revokePrefix);
-      return;
-    }
-    const toggleBtn = e.target.closest('[data-toggle-worker]');
-    if (toggleBtn) {
-      const wid = toggleBtn.dataset.toggleWorker;
-      const paused = toggleBtn.dataset.paused !== '1';
-      await api('POST', `/api/workers/${encodeURIComponent(wid)}/config`, { paused });
-      showToast(paused ? `Paused ${wid}` : `Resumed ${wid}`);
-      await refreshAll();
-      return;
-    }
-    const editBtn = e.target.closest('[data-edit-worker]');
-    if (editBtn) {
-      const w = currentWorkers.find((x) => x.id === editBtn.dataset.editWorker);
-      if (!w) return;
-      document.getElementById('ew-id').value = w.id;
-      document.getElementById('ew-title').textContent = `Edit Routing: ${w.id}`;
-      renderLanePicker('ew-roles', w.roles || []);
-      renderLanePicker('ew-fallbacks', w.fallbacks || []);
-      document.getElementById('ew-status').textContent = '';
-      document.getElementById('edit-worker-dialog').showModal();
-      return;
-    }
-    const delBtn = e.target.closest('[data-delete-worker]');
-    if (delBtn) {
-      const wid = delBtn.dataset.deleteWorker;
-      await api('DELETE', `/api/workers/${encodeURIComponent(wid)}`);
-      showToast(`Removed worker ${wid}`);
-      await refreshAll();
-    }
-  } catch (err) {
-    showToast(err.message);
-  }
-});
-
-document.getElementById('edit-worker-form').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const wid = document.getElementById('ew-id').value;
-  const roles = getLanePickerValues('ew-roles');
-  if (!roles.length) {
-    document.getElementById('ew-status').textContent = 'Select at least one primary lane.';
-    return;
-  }
-  const fallbacks = getLanePickerValues('ew-fallbacks');
-  const syncTokenRoles = document.getElementById('ew-sync-token') ? document.getElementById('ew-sync-token').checked : true;
-  try {
-    const res = await api('POST', `/api/workers/${encodeURIComponent(wid)}/config`, { roles, fallbacks, sync_token_roles: syncTokenRoles });
-    document.getElementById('edit-worker-dialog').close();
-    const syncedN = (res.synced_tokens || []).length;
-    showToast(syncedN ? `Updated routing for ${wid} & synced ${syncedN} token(s)` : `Updated routing for ${wid}`);
-    await refreshAll();
-  } catch (err) {
-    document.getElementById('ew-status').textContent = err.message;
-  }
-});
-
 document.addEventListener('keydown', (e) => {
   if (e.target.matches('input, textarea, select') || e.metaKey || e.ctrlKey || e.altKey) return;
   const anyOpen = Boolean(document.querySelector('dialog[open]'));
@@ -2208,59 +1162,6 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
-document.getElementById('tokens-tbody').addEventListener('click', async (e) => {
-  const editBtn = e.target.closest('[data-edit-token]');
-  if (editBtn) {
-    openEditTokenDialog(editBtn.dataset.editToken);
-    return;
-  }
-  const btn = e.target.closest('[data-revoke-prefix]');
-  if (!btn) return;
-  await revokeTokenByPrefix(btn.dataset.revokePrefix);
-});
-
-document.getElementById('edit-token-form').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const prefix = document.getElementById('et-prefix').value;
-  const label = document.getElementById('et-label').value.trim();
-  const roles = getLanePickerValues('et-roles');
-  if (!roles.length) {
-    document.getElementById('et-status').textContent = 'Select at least one lane or * All lanes.';
-    return;
-  }
-  const admin = document.getElementById('et-admin').checked;
-  const patch = { label, roles, admin };
-  const tokBefore = currentTokens.find((x) => x.prefix === prefix);
-  const humanNow = document.getElementById('et-human').checked;
-  if (isHuman && tokBefore && Boolean(tokBefore.human) !== humanNow) patch.human = humanNow;
-  try {
-    await api('PATCH', `/api/tokens/${encodeURIComponent(prefix)}`, patch);
-    document.getElementById('edit-token-dialog').close();
-    showToast(`Updated permissions for ${prefix}…`);
-    await refreshAll();
-  } catch (err) {
-    document.getElementById('et-status').textContent = err.message;
-  }
-});
-
-document.getElementById('worker-type-filter').addEventListener('click', (e) => {
-  const btn = e.target.closest('button[data-wtype]');
-  if (!btn) return;
-  workerTypeFilter = btn.dataset.wtype;
-  document.querySelectorAll('#worker-type-filter button').forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
-  renderWorkers(currentWorkers);
-});
-
-document.getElementById('aw-type-filter').addEventListener('click', (e) => {
-  const btn = e.target.closest('button[data-awtype]');
-  if (!btn) return;
-  awTypeFilter = btn.dataset.awtype;
-  document.querySelectorAll('#aw-type-filter button').forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
-  populateAgentSelect();
-});
-
-document.getElementById('aw-harness').addEventListener('change', updateAgentDesc);
-
 document.querySelectorAll('button[data-doc-tab]').forEach((btn) => {
   btn.addEventListener('click', () => {
     const target = btn.dataset.docTab;
@@ -2269,389 +1170,6 @@ document.querySelectorAll('button[data-doc-tab]').forEach((btn) => {
       document.getElementById(`doc-${name}`).hidden = name !== target;
     });
   });
-});
-
-function renderMintedSnippets() {
-  if (!lastMintedWorkerCtx) return;
-  const { agent, token, label, roles } = lastMintedWorkerCtx;
-  const withAvmc = Boolean(document.getElementById('aw-with-avmc')?.checked);
-  const snips = buildConnectionSnippets(agent, publicUrl, token, label, roles, withAvmc);
-  document.getElementById('aw-token-out').textContent = token;
-  document.getElementById('aw-primary-label').textContent = snips.primaryLabel;
-  document.getElementById('aw-primary-out').textContent = snips.primaryOut;
-  document.getElementById('aw-alt-cli').textContent = snips.cliSnippet;
-  document.getElementById('aw-alt-stdio').textContent = snips.stdioSnippet;
-  document.getElementById('aw-alt-http').textContent = snips.httpSnippet;
-}
-
-function downloadBlobText(filename, text, mime = 'application/json') {
-  const blob = new Blob([text], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
-document.getElementById('aw-dl-worker').addEventListener('click', () => {
-  if (!lastMintedWorkerCtx) return;
-  const { agent, token, label, roles } = lastMintedWorkerCtx;
-  const roleList = roles.split(',').map((s) => s.trim()).filter(Boolean);
-  const cfg = {
-    board_url: (publicUrl || window.location.origin).replace(/\/+$/, ''),
-    token,
-    worker_id: label || `worker-${agent.id}`,
-    roles: roleList.length ? [roleList[0]] : ['general'],
-    fallbacks: roleList.slice(1),
-    harness: agent.id || 'custom',
-    repo_dir: '',
-    min_mem_mb: 512,
-    heartbeat_sec: 240,
-  };
-  downloadBlobText('worker.json', JSON.stringify(cfg, null, 2) + '\n');
-  showToast('Downloaded worker.json (chmod 600 ~/.config/agent-board/worker.json)');
-});
-
-document.getElementById('aw-dl-mcp').addEventListener('click', () => {
-  if (!lastMintedWorkerCtx) return;
-  const { token } = lastMintedWorkerCtx;
-  const cfg = {
-    mcpServers: {
-      'agent-board': {
-        command: 'agent-board-mcp',
-        env: {
-          AGENT_BOARD_URL: (publicUrl || window.location.origin).replace(/\/+$/, ''),
-          AGENT_BOARD_TOKEN: token,
-        },
-      },
-    },
-  };
-  downloadBlobText('mcp.json', JSON.stringify(cfg, null, 2) + '\n');
-  showToast('Downloaded mcp.json');
-});
-
-document.getElementById('aw-dl-env').addEventListener('click', () => {
-  if (!lastMintedWorkerCtx) return;
-  const { token } = lastMintedWorkerCtx;
-  const url = (publicUrl || window.location.origin).replace(/\/+$/, '');
-  downloadBlobText('agent-board.env', `AGENT_BOARD_URL=${url}\nAGENT_BOARD_TOKEN=${token}\n`, 'text/plain');
-  showToast('Downloaded agent-board.env');
-});
-
-document.getElementById('aw-with-avmc').addEventListener('change', renderMintedSnippets);
-
-document.getElementById('btn-add-worker').addEventListener('click', () => {
-  lastMintedWorkerCtx = null;
-  document.getElementById('aw-result').hidden = true;
-  document.getElementById('aw-other-methods').open = false;
-  document.getElementById('aw-status').textContent = '';
-  renderLanePicker('aw-roles', ['general']);
-  populateAgentSelect();
-  document.getElementById('add-worker-dialog').showModal();
-});
-
-document.getElementById('add-worker-form').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const label = document.getElementById('aw-label').value.trim();
-  const harness = document.getElementById('aw-harness').value;
-  const rolesList = getLanePickerValues('aw-roles');
-  if (!rolesList.length) {
-    document.getElementById('aw-status').textContent = 'Select at least one lane or * All lanes.';
-    return;
-  }
-  const roles = rolesList.join(', ');
-  const admin = document.getElementById('aw-admin').value === '1';
-  const catalog = getHarnessCatalog();
-  const agent = catalog.find((a) => a.id === harness) || { id: harness, name: harness, type: 'cli' };
-  try {
-    const res = await api('POST', '/api/tokens', { label, harness, roles, admin });
-    lastMintedWorkerCtx = { agent, token: res.token, label, roles };
-    renderMintedSnippets();
-    document.getElementById('aw-result').hidden = false;
-    document.getElementById('aw-status').textContent = 'Scoped token issued.';
-    showToast(`Minted token for ${label}`);
-    await refreshAll();
-  } catch (err) {
-    document.getElementById('aw-status').textContent = err.message;
-  }
-});
-
-// Lanes CRUD
-document.getElementById('btn-add-lane').addEventListener('click', () => {
-  document.getElementById('ln-mode').value = 'create';
-  document.getElementById('ln-title').textContent = 'Add Lane / Role';
-  document.getElementById('ln-name').value = '';
-  document.getElementById('ln-name').disabled = false;
-  document.getElementById('ln-display').value = '';
-  document.getElementById('ln-aliases').value = '';
-  document.getElementById('ln-color').value = '';
-  document.getElementById('ln-tier').value = 'notify';
-  document.getElementById('ln-min-mem').value = '512';
-  document.getElementById('ln-stale-warn').value = '';
-  document.getElementById('ln-desc').value = '';
-  document.getElementById('ln-prompt').value = '';
-  document.getElementById('ln-status').textContent = '';
-  document.getElementById('lane-dialog').showModal();
-});
-
-document.getElementById('lanes-tbody').addEventListener('click', async (e) => {
-  const editBtn = e.target.closest('[data-edit-lane]');
-  if (editBtn) {
-    const ln = currentLanes.find((x) => x.name === editBtn.dataset.editLane);
-    if (!ln) return;
-    document.getElementById('ln-mode').value = 'edit';
-    document.getElementById('ln-title').textContent = `Edit Lane: ${ln.name}`;
-    document.getElementById('ln-name').value = ln.name;
-    document.getElementById('ln-name').disabled = true;
-    document.getElementById('ln-display').value = ln.display_name || '';
-    document.getElementById('ln-aliases').value = (ln.aliases || []).join(', ');
-    document.getElementById('ln-color').value = ln.color || '';
-    document.getElementById('ln-tier').value = ln.default_tier || 'notify';
-    document.getElementById('ln-min-mem').value = String(ln.min_mem_mb ?? 512);
-    document.getElementById('ln-stale-warn').value = ln.stale_warn_hours != null ? String(ln.stale_warn_hours) : '';
-    document.getElementById('ln-desc').value = ln.description || '';
-    document.getElementById('ln-prompt').value = ln.default_prompt || '';
-    document.getElementById('ln-status').textContent = '';
-    document.getElementById('lane-dialog').showModal();
-    return;
-  }
-  const delBtn = e.target.closest('[data-delete-lane]');
-  if (delBtn) {
-    const name = delBtn.dataset.deleteLane;
-    try {
-      await api('DELETE', `/api/lanes/${encodeURIComponent(name)}`);
-      showToast(`Deleted lane ${name}`);
-      await refreshAll();
-    } catch (err) {
-      showToast(err.message);
-    }
-  }
-});
-
-document.getElementById('lane-form').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const mode = document.getElementById('ln-mode').value;
-  const name = document.getElementById('ln-name').value.trim();
-  const staleWarnRaw = document.getElementById('ln-stale-warn').value.trim();
-  const payload = {
-    name,
-    display_name: document.getElementById('ln-display').value.trim(),
-    aliases: document.getElementById('ln-aliases').value.split(',').map((s) => s.trim()).filter(Boolean),
-    color: document.getElementById('ln-color').value.trim(),
-    default_tier: document.getElementById('ln-tier').value,
-    min_mem_mb: Number(document.getElementById('ln-min-mem').value || 512),
-    stale_warn_hours: staleWarnRaw ? Number(staleWarnRaw) : null,
-    description: document.getElementById('ln-desc').value.trim(),
-    default_prompt: document.getElementById('ln-prompt').value,
-  };
-  try {
-    if (mode === 'edit') {
-      await api('PATCH', `/api/lanes/${encodeURIComponent(name)}`, payload);
-      showToast(`Updated lane ${name}`);
-    } else {
-      await api('POST', '/api/lanes', payload);
-      showToast(`Created lane ${name}`);
-    }
-    document.getElementById('lane-dialog').close();
-    await refreshAll();
-  } catch (err) {
-    document.getElementById('ln-status').textContent = err.message;
-  }
-});
-
-// Harnesses CRUD
-document.getElementById('btn-add-harness').addEventListener('click', () => {
-  document.getElementById('hn-mode').value = 'create';
-  document.getElementById('hn-title').textContent = 'Add Harness / Adapter';
-  document.getElementById('hn-id').value = '';
-  document.getElementById('hn-id').disabled = false;
-  document.getElementById('hn-name').value = '';
-  document.getElementById('hn-type').value = 'cli';
-  document.getElementById('hn-adapter').value = 'custom';
-  document.getElementById('hn-cmd').value = '';
-  document.getElementById('hn-desc').value = '';
-  document.getElementById('hn-status').textContent = '';
-  document.getElementById('harness-dialog').showModal();
-});
-
-document.getElementById('harnesses-tbody').addEventListener('click', async (e) => {
-  const editBtn = e.target.closest('[data-edit-harness]');
-  if (editBtn) {
-    const h = getHarnessCatalog().find((x) => x.id === editBtn.dataset.editHarness);
-    if (!h) return;
-    document.getElementById('hn-mode').value = 'edit';
-    document.getElementById('hn-title').textContent = `Edit Harness: ${h.id}`;
-    document.getElementById('hn-id').value = h.id;
-    document.getElementById('hn-id').disabled = true;
-    document.getElementById('hn-name').value = h.name || '';
-    document.getElementById('hn-type').value = h.type || 'cli';
-    document.getElementById('hn-adapter').value = h.adapter || 'custom';
-    document.getElementById('hn-cmd').value = h.default_cmd || '';
-    document.getElementById('hn-desc').value = h.desc || '';
-    document.getElementById('hn-status').textContent = '';
-    document.getElementById('harness-dialog').showModal();
-    return;
-  }
-  const delBtn = e.target.closest('[data-delete-harness]');
-  if (delBtn) {
-    const hid = delBtn.dataset.deleteHarness;
-    try {
-      await api('DELETE', `/api/harnesses/${encodeURIComponent(hid)}`);
-      showToast(`Deleted harness ${hid}`);
-      await refreshAll();
-    } catch (err) {
-      showToast(err.message);
-    }
-  }
-});
-
-document.getElementById('harness-form').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const mode = document.getElementById('hn-mode').value;
-  const id = document.getElementById('hn-id').value.trim();
-  const payload = {
-    id,
-    name: document.getElementById('hn-name').value.trim(),
-    agent_type: document.getElementById('hn-type').value,
-    adapter: document.getElementById('hn-adapter').value.trim() || 'custom',
-    default_cmd: document.getElementById('hn-cmd').value.trim(),
-    description: document.getElementById('hn-desc').value.trim(),
-  };
-  try {
-    if (mode === 'edit') {
-      await api('PATCH', `/api/harnesses/${encodeURIComponent(id)}`, payload);
-      showToast(`Updated harness ${id}`);
-    } else {
-      await api('POST', '/api/harnesses', payload);
-      showToast(`Created harness ${id}`);
-    }
-    document.getElementById('harness-dialog').close();
-    await refreshAll();
-  } catch (err) {
-    document.getElementById('hn-status').textContent = err.message;
-  }
-});
-
-function renderSchedules(schedules) {
-  currentSchedules = Array.isArray(schedules) ? schedules : [];
-  const tbody = document.getElementById('schedules-tbody');
-  if (!tbody) return;
-  if (!currentSchedules.length) {
-    tbody.innerHTML = `<tr class="empty-row"><td colspan="6" style="color:var(--muted);text-align:center;padding:0.75rem">No recurring routines yet. Click "+ Add Routine" to automate daily/weekly work.</td></tr>`;
-    return;
-  }
-  tbody.innerHTML = currentSchedules.map((s) => {
-    const tierBadge = swarmsUI.renderTierBadge(s);
-    const actions = isAdmin
-      ? `<div style="display:flex;gap:0.35rem;flex-wrap:wrap">
-           <button type="button" class="btn btn-sm btn-primary" data-run-schedule="${esc(s.id)}">Run Now</button>
-           <button type="button" class="btn btn-sm" data-edit-schedule="${esc(s.id)}">Edit</button>
-           <button type="button" class="btn btn-sm" data-toggle-schedule="${esc(s.id)}" data-enabled="${s.enabled ? '1' : '0'}">${s.enabled ? 'Pause' : 'Resume'}</button>
-           <button type="button" class="btn btn-sm btn-danger" data-delete-schedule="${esc(s.id)}">Delete</button>
-         </div>`
-      : '—';
-    return `<tr>
-      <th scope="row"><strong>${esc(s.name)}</strong><br><span style="font-size:0.72rem;color:var(--muted)">${esc(s.title_template)}</span></th>
-      <td data-label="Cadence" class="mono">${esc(s.cadence)}</td>
-      <td data-label="Lane &amp; Tier"><span class="pill">${esc(s.role)}</span> <span class="pill" data-tone="${tierToneOf(s.tier)}">${esc(s.tier)}</span>${tierBadge ? ` ${tierBadge}` : ''}</td>
-      <td data-label="Next Run" class="mono">${esc(fmtAbsTime(s.next_run_at))}</td>
-      <td data-label="Status"><span class="pill" data-tone="${s.enabled ? 'ok' : 'warn'}">${s.enabled ? 'active' : 'paused'}</span></td>
-      <td class="cell-actions">${actions}</td>
-    </tr>`;
-  }).join('');
-}
-
-document.getElementById('btn-add-schedule')?.addEventListener('click', () => {
-  document.getElementById('sch-status').textContent = '';
-  document.getElementById('schedule-form').reset();
-  document.getElementById('sch-id').value = '';
-  document.getElementById('sch-title').textContent = 'Add Recurring Routine';
-  document.getElementById('sch-submit').textContent = 'Create Routine';
-  document.getElementById('sc-model-tier').value = 'auto';
-  document.getElementById('sc-thinking').value = 'auto';
-  document.getElementById('sch-skip-open').checked = true;
-  document.getElementById('schedule-dialog').showModal();
-});
-
-document.getElementById('schedule-form')?.addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const schId = document.getElementById('sch-id').value.trim();
-  const payload = {
-    name: document.getElementById('sch-name').value.trim(),
-    cadence: document.getElementById('sch-cadence').value.trim(),
-    role: document.getElementById('sch-role').value.trim() || 'general',
-    tier: document.getElementById('sch-tier').value,
-    model_tier: document.getElementById('sc-model-tier').value || 'auto',
-    thinking_level: document.getElementById('sc-thinking').value || 'auto',
-    title_template: document.getElementById('sch-title-tmpl').value.trim(),
-    body_template: document.getElementById('sch-body-tmpl').value,
-    skip_if_open: document.getElementById('sch-skip-open').checked,
-  };
-  try {
-    if (schId) {
-      await api('PATCH', `/api/schedules/${encodeURIComponent(schId)}`, payload);
-      showToast('Updated recurring routine');
-    } else {
-      await api('POST', '/api/schedules', payload);
-      showToast('Created recurring routine');
-    }
-    document.getElementById('schedule-dialog').close();
-    await refreshAll();
-  } catch (err) {
-    document.getElementById('sch-status').textContent = err.message;
-  }
-});
-
-document.getElementById('schedules-tbody')?.addEventListener('click', async (e) => {
-  try {
-    const editBtn = e.target.closest('[data-edit-schedule]');
-    if (editBtn) {
-      const s = currentSchedules.find((x) => x.id === editBtn.dataset.editSchedule);
-      if (s) {
-        document.getElementById('sch-status').textContent = '';
-        document.getElementById('sch-id').value = s.id;
-        document.getElementById('sch-title').textContent = `Edit Routine: ${s.name}`;
-        document.getElementById('sch-submit').textContent = 'Save Routine';
-        document.getElementById('sch-name').value = s.name || '';
-        document.getElementById('sch-cadence').value = s.cadence || '';
-        document.getElementById('sch-role').value = s.role || 'general';
-        document.getElementById('sch-tier').value = s.tier || 'notify';
-        document.getElementById('sc-model-tier').value = s.model_tier || 'auto';
-        document.getElementById('sc-thinking').value = s.thinking_level || 'auto';
-        document.getElementById('sch-title-tmpl').value = s.title_template || '';
-        document.getElementById('sch-body-tmpl').value = s.body_template || '';
-        document.getElementById('sch-skip-open').checked = Boolean(s.skip_if_open);
-        document.getElementById('schedule-dialog').showModal();
-      }
-      return;
-    }
-    const runBtn = e.target.closest('[data-run-schedule]');
-    if (runBtn) {
-      const res = await api('POST', `/api/schedules/${encodeURIComponent(runBtn.dataset.runSchedule)}/run`, {});
-      showToast(`Spawned ${res.task?.id || 'card'}`);
-      await refreshAll();
-      return;
-    }
-    const togBtn = e.target.closest('[data-toggle-schedule]');
-    if (togBtn) {
-      const enabled = togBtn.dataset.enabled !== '1';
-      await api('PATCH', `/api/schedules/${encodeURIComponent(togBtn.dataset.toggleSchedule)}`, { enabled });
-      showToast(enabled ? 'Routine resumed' : 'Routine paused');
-      await refreshAll();
-      return;
-    }
-    const delBtn = e.target.closest('[data-delete-schedule]');
-    if (delBtn) {
-      await api('DELETE', `/api/schedules/${encodeURIComponent(delBtn.dataset.deleteSchedule)}`);
-      showToast('Routine deleted');
-      await refreshAll();
-    }
-  } catch (err) {
-    showToast(err.message);
-  }
 });
 
 // Stale Card Maintenance modal
@@ -2710,16 +1228,52 @@ const initiativesUI = initInitiatives({ api, esc, showToast, refreshAll, openTas
 const playbooksUI = initPlaybooks({
   api, esc, showToast, refreshAll, openTaskDetail, getIsAdmin: () => isAdmin, getIsAdvisor: () => isAdvisor,
 });
-populateAgentSelect();
+let workersUI;
+const tokensUI = initTokensUI({
+  api, showToast, refreshAll,
+  getIsAdmin: () => isAdmin,
+  getIsHuman: () => isHuman,
+  getPublicUrl: () => publicUrl,
+  getHarnessCatalog,
+  getCurrentWorkers: () => currentWorkers,
+  getCurrentTokens: () => currentTokens,
+  setCurrentTokens: (t) => { currentTokens = t; },
+  renderWorkers: (w) => workersUI.renderWorkers(w),
+  renderLanePicker,
+  getLanePickerValues,
+});
+workersUI = initWorkersUI({
+  api, showToast, refreshAll,
+  getIsAdmin: () => isAdmin,
+  getPublicUrl: () => publicUrl,
+  getHarnessCatalog,
+  getCurrentLanes: () => currentLanes,
+  setCurrentLanes: (l) => { currentLanes = l; },
+  getCurrentWorkers: () => currentWorkers,
+  setCurrentWorkers: (w) => { currentWorkers = w; },
+  getCurrentHarnesses: () => currentHarnesses,
+  setCurrentHarnesses: (h) => { currentHarnesses = h; },
+  getCurrentTokens: () => currentTokens,
+  syncLanesDatalist,
+  syncAllLanePickers,
+  renderLanePicker,
+  getLanePickerValues,
+  populateAssignmentSelects,
+  onHarnessesRendered: () => tokensUI.populateAwAgentSelect(),
+  openEditTokenDialog: (p) => tokensUI.openEditTokenDialog(p),
+  revokeTokenByPrefix: (p) => tokensUI.revokeTokenByPrefix(p),
+  renderSwarmTierBadge: (s) => swarmsUI.renderTierBadge(s),
+});
+tokensUI.populateAwAgentSelect();
+workersUI.populateWorkerHarnessSelects();
 syncAllLanePickers();
-updateSetupSnippets();
+workersUI.updateSetupSnippets();
 {
   const m = location.hash.match(/^#invite=(abi_[A-Za-z0-9_-]+)$/);
   if (m) {
-    inviteCode = m[1];
     // Take the code out of the address bar so it is not bookmarked or shared by accident.
     history.replaceState(null, '', location.pathname + location.search);
-    openInviteClaim();
+    tokensUI.openInviteClaim(m[1]);
   }
 }
 function parseTaskHash(hash) {
