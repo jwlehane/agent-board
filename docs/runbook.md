@@ -40,6 +40,8 @@ The board itself raises a failed or overdue backup (over 2 days) or drill (over 
 | A phone is lost, or a token was pasted somewhere | Revoke it: `sudo agent-board token list`, then `sudo agent-board token revoke abt_xxxxxx` (the prefix from the list), or **Revoke** in **Workers → Issued Scoped Tokens** as an approver with admin rights. Assistants signed in through that token are signed out at once |
 | The owner needs a new approver token | On the server: `sudo agent-board token invite --label owner-new-phone`, then open the link on the new phone within 24 hours. Or an approver with admin rights (the default for these links) uses **Workers → + Invite Approver** |
 | An agent is misbehaving | **Pause** its worker on the Workers tab, or revoke its token. Either way, no agent can approve a gate card or finish one without a person's approval |
+| Someone accidentally pasted a secret into a comment | Click **Redact** on the comment as an admin (or `POST /api/tasks/<id>/comments/<comment_id>/redact`). This replaces the comment text, scrubs matching `events.payload` entries, and logs a redacted `credential_audit_log` entry. Rotate the exposed credential immediately |
+| Installed phone app (PWA) shows stale or cached read-only cards | Sign out to wipe the service-worker cache automatically (it also clears on `401`). The service worker never caches `/api/tokens`, `/api/invites`, `/api/audit`, `/api/notifications`, `/oauth/*`, or `/mcp` |
 
 ## Update
 

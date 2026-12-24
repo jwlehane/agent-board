@@ -200,13 +200,16 @@ Use the Web UI (**Workers → + Add Worker / Connect Agent**) and select the IDE
 
 ## 4. UI, CLI & Roadmap Recommendations (What Belongs Where)
 
-| Capability | Status in `v0.3.1` | Planned / Recommended (`v0.4.0` Candidate) |
+| Capability | Status in `v0.11.0` | Notes / Next (`v1.1.0` Backlog) |
 | :--- | :--- | :--- |
-| **Scoped Token Minting & Per-Surface Catalog** | Available in Web UI (**+ Add Worker / Connect Agent**) & CLI (`token issue`) | Expand `AGENT_CATALOG` with explicit entries for `hermes`, `chatgpt` / `dot`, native `claude mcp add` / `codex mcp add` commands, `agy` CLI/TUI vs `agy-ide` GUI configs, and `.env` bot snippets |
-| **QR Code Delivery to Phone / Tablet** | Terminal `qrencode -t ANSIUTF8` workaround | **In-UI Client-Side SVG QR Code** rendered directly inside the **Add Worker** modal after minting (zero-dependency pure-JS SVG; raw secret never leaves the browser) + `agent-board token issue --qr` Unicode half-block terminal output |
-| **Config File Generation** | One-click client-side `Blob` downloads (`worker.json`, `mcp.json`, `.env`) in **+ Add Worker** | Expand templates for additional harnesses as needed |
-| **Web Admin Token Mint / Rotation** | CLI (`token invite`) + UI (**+ Invite Approver**) for human approver links | Optional key rotation helper |
-| **Zero-Paste Worker & Headless Pairing** | LAN/Tailscale discovery + **Pending Worker Requests** UI approval + HTTPS **Worker Join Codes** (`POST /api/workers/join-codes`) | Optional QR display for join codes |
+| **Scoped Token Minting & Per-Surface Catalog** | Shipped (`+ Add Worker / Connect Agent`, `token issue`) | Includes `grok`, `openclaw`, `t3-code`, `grokbot`, `claude-duet`, IDE stdio MCP, and CLI adapters |
+| **Approver Links (Human-Only Sign-In)** | Shipped (`+ Invite Approver`, `token invite`) | One-time hashed `abi_*` links; scoped multi-human approvers planned for `v1.1.0` (Option A) |
+| **Advisor Read-Only Tokens** | Shipped (`+ Advisor Token`, `--advisor`) | Reads every lane and comments only; enforced at token, REST, and MCP layers |
+| **Zero-Paste Worker & Join-Code Pairing** | Shipped (SQLite-persisted since `v0.10.0`) | Join codes & pending requests survive restarts; plaintext handoff tokens never hit disk |
+| **Rate Limits & Credential Audit Log** | Shipped (`v0.10.0`, `GET /api/audit`) | Sliding-window per-IP `429` limits on auth/enroll/invite/OAuth + redacted audit modal |
+| **Secret-Safe Comment Guardrails & Redaction** | Shipped (`v0.11.0`) | Inline warnings (`~/.config/agent-board/secrets.env` / `AGENT_BOARD_SECRETS_HINT`) + admin **Redact** button |
+| **QR Code Delivery to Phone / Tablet** | Terminal `qrencode -t ANSIUTF8` workaround | Optional in-UI client-side SVG QR code in a future release |
+| **Config File Generation** | Shipped (client-side `Blob` downloads in **+ Add Worker**) | `worker.json`, `mcp.json`, `.env` templates |
 
 ---
 

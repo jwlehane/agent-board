@@ -13,11 +13,11 @@ flowchart LR
     end
 
     subgraph Board["agent-board Server (Python 3 stdlib + SQLite WAL)"]
-        API["REST API (/api/*, admin_routes, notification_routes)"]
+        API["REST API (/api/*, admin_routes, notification_routes, playbook_routes)"]
         MCPB["Streamable HTTP MCP + OAuth 2.1 (/mcp, oauth.py)"]
-        WEB["Zero-Build Web UI (index.html + app.js, swarms.js, notifications.js, app.css)"]
-        AUTH["Scoped Token Registry + Security (tokens.py, security.py)"]
-        DB[("SQLite WAL: tasks, runs, handoffs, workers, swarms, notifications, audit")]
+        WEB["Zero-Build PWA UI (index.html + app/swarms/playbooks/initiatives/deliverables/notifications/pwa/sw.js)"]
+        AUTH["Scoped Token Registry + Security (tokens.py, security.py, initiatives.py)"]
+        DB[("SQLite WAL: tasks, runs, handoffs, workers, swarms, playbooks, deliverables, notifications, audit")]
     end
 
     W1 -->|"Pull + Heartbeat (Bearer abt_*)"| API
@@ -47,12 +47,17 @@ flowchart LR
 13. **Swarms, Model/Thinking Tiers & Security Persistence (Migration 13, `board/swarms.py`, `board/security.py`):** Migration 13 adds `parent_id`, `model_tier`, and `thinking_level` to `tasks` (and `model_tier`/`thinking_level` to `schedules`), plus `worker_join_codes`, `enrollment_requests`, and `credential_audit_log`.
     - `board/swarms.py` spawns up to 16 parallel child cards (`POST /api/swarms`, `POST /api/tasks/<id>/swarm`, MCP `board_swarm`, CLI `agent-board swarm`) with optional fan-in synthesis (`depends_on` all subtasks) and dynamic `auto` tier/effort resolution at claim time.
     - `board/security.py` persists join codes and enrollment requests in SQLite (never storing plaintext `handoff_token` on disk), enforces per-endpoint `SlidingRateLimiter` windows, and logs redacted credential/admin events to `credential_audit_log` (`GET /api/audit`).
+14. **Awaiting-Ship Deliverables & PR Chips (Migration 14, `board/deliverables.py`):** Migration 14 (`deliverables_and_shipping`) tracks done-but-unshipped deliverables, PR link chips, and pinned Next Action status inside Task Detail and `Today`, with `agent-board ship <id>` and REST/MCP parity.
+15. **Swarm Playbooks (Migration 15, `board/playbooks.py`, `board/playbook_builtins.py`, `board/playbook_routes.py`):** Migration 15 (`swarm_playbooks`) stores reusable parameterized DAG templates alongside read-only built-ins. Supports dry-run previews, REST/CLI/MCP launching, and 1-click launching in the Web UI.
+16. **Initiatives, Secret-Safe Comment Redaction & Zero-Build PWA (`board/initiatives.py`, `board/web/sw.js`, `board/web/manifest.webmanifest`):**
+    - `board/initiatives.py` computes lane-masked topological phase rollups from `parent_id` and `task_dependencies`, flags secret-related `needs_input` blockers (pointing to `AGENT_BOARD_SECRETS_HINT` / `~/.config/agent-board/secrets.env`), and powers admin-only `POST /api/tasks/<id>/comments/<comment_id>/redact` scrubbing matching `events.payload` entries and writing a redacted `credential_audit_log` row.
+    - `board/web/sw.js` caches only the static app shell and allowlisted read-only API endpoints (explicitly bypassing `/api/tokens`, `/api/invites`, `/api/audit`, `/api/notifications`, `/oauth/*`, and `/mcp`) and purges caches on sign-out or `401`.
 
 ## Modular Backend & Frontend Layout
 
-- **Store mixins (`board/store.py`):** `BoardStore` composes `CatalogStoreMixin` (`board/catalog_store.py` for lanes and harnesses) and `OAuthStoreMixin` (`board/oauth_store.py` for persistent OAuth 2.1 DCR clients and hashed tokens), delegating DAG workflows (`board/workflows.py`), swarms (`board/swarms.py`), and `Today` ranking (`board/today.py`).
-- **HTTP & MCP routing (`board/server.py`, `board/mcp.py`):** Domain route handlers are split into `board/admin_routes.py` (`/api/audit`, `/api/schedules*`, `/api/lanes*`, `/api/harnesses*`, `/api/tokens*`, `/api/invites*`) and `board/notification_routes.py` (`/api/notifications*`), while OAuth 2.1 + PKCE + DCR lives in `board/oauth.py`.
-- **Zero-build ES module UI (`board/web/`):** `board/web/index.html` loads `board/web/app.css` and native ES modules `board/web/app.js` (board, modals, workers, setup), `board/web/swarms.js` (swarm spawning, model/thinking tier controls, audit log viewer), and `board/web/notifications.js` (multi-channel push notification management) directly from the Python stdlib server with no bundler or Node toolchain.
+- **Store mixins (`board/store.py`):** `BoardStore` composes `CatalogStoreMixin` (`board/catalog_store.py` for lanes and harnesses) and `OAuthStoreMixin` (`board/oauth_store.py` for persistent OAuth 2.1 DCR clients and hashed tokens), delegating DAG workflows (`board/workflows.py`), swarms (`board/swarms.py`), playbooks (`board/playbooks.py`, `board/playbook_builtins.py`), deliverables (`board/deliverables.py`), initiatives/redaction (`board/initiatives.py`), and `Today` ranking (`board/today.py`).
+- **HTTP & MCP routing (`board/server.py`, `board/mcp.py`):** Domain route handlers are split into `board/admin_routes.py` (`/api/audit`, `/api/schedules*`, `/api/lanes*`, `/api/harnesses*`, `/api/tokens*`, `/api/invites*`), `board/notification_routes.py` (`/api/notifications*`), and `board/playbook_routes.py` (`/api/playbooks*`), while OAuth 2.1 + PKCE + DCR lives in `board/oauth.py`.
+- **Zero-build ES module PWA UI (`board/web/`):** `board/web/index.html` loads `app.css`, `playbooks.css`, `manifest.webmanifest`, and native ES modules `app.js`, `swarms.js`, `playbooks.js`, `initiatives.js`, `deliverables.js`, `notifications.js`, and `pwa.js` (registering `sw.js`) directly from the Python stdlib server with no bundler or Node toolchain.
 
 ---
 

@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import collections
 import json
+import os
 import re
 import sqlite3
 import time
 from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 
 MAX_INITIATIVE_NODES = 64
-RECOMMENDED_SECRETS_PATH = "~/.config/jlc/secrets.env"
+RECOMMENDED_SECRETS_PATH = os.environ.get("AGENT_BOARD_SECRETS_HINT", "").strip() or "~/.config/agent-board/secrets.env"
 
 _SECRET_KEYWORD_RE = re.compile(r"\b(passphrase|secret|token|api[\s_-]?key|password)\b", re.IGNORECASE)
 _BRACKET_PREFIX_RE = re.compile(r"^\[[^\]]+\]\s*(.+)$", re.DOTALL)

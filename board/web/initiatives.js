@@ -2,7 +2,7 @@
 
 export const SECRET_KEYWORD_RE = /\b(passphrase|secret|token|api[\s_-]?key|password)\b/i;
 export const SECRET_DRAFT_RE = /\b(ab[tiorw]_[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,})\b|-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(passphrase|password|secret|api[\s_-]?key|token)\s*[:=]\s*\S{4,}/i;
-export const RECOMMENDED_SECRETS_PATH = '~/.config/jlc/secrets.env';
+export const RECOMMENDED_SECRETS_PATH = '~/.config/agent-board/secrets.env';
 
 const PHASE_TONES = {
   done: 'ok',

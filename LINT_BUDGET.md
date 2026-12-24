@@ -8,7 +8,7 @@ This file tracks current size baselines and soft ceilings so `agent-board` stays
 - New modules should stay under **600 lines** (Python) or **350 lines** (shell).
 - Zero third-party runtime dependencies; keep `board/` stdlib-only.
 
-## Current Baseline & Ceilings (2026-12-20)
+## Current Baseline & Ceilings (2026-12-23)
 
 ### Backend (`board/`)
 
@@ -21,7 +21,7 @@ This file tracks current size baselines and soft ceilings so `agent-board` stays
 | `board/mcp.py` | 887 | 900 | OK (split `oauth.py` in v0.10.0) |
 | `board/tokens.py` | 643 | 750 | OK |
 | `board/playbooks.py` | 576 | 600 | OK |
-| `board/initiatives.py` | 573 | 600 | OK |
+| `board/initiatives.py` | 574 | 600 | OK |
 | `board/today.py` | 517 | 600 | OK |
 | `board/catalog_store.py` | 514 | 600 | OK |
 | `board/migrations.py` | 497 | 600 | OK |
@@ -37,7 +37,7 @@ This file tracks current size baselines and soft ceilings so `agent-board` stays
 | `board/oauth.py` | 304 | 450 | OK |
 | `board/importer.py` | 291 | 450 | OK |
 | `board/playbook_routes.py` | 278 | 450 | OK |
-| `board/playbook_builtins.py` | 219 | 350 | OK |
+| `board/playbook_builtins.py` | 216 | 350 | OK |
 | `board/oauth_store.py` | 200 | 350 | OK |
 | `board/public_check.py` | 189 | 350 | OK |
 | `board/demo.py` | 180 | 350 | OK |

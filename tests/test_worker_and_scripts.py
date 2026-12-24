@@ -353,8 +353,9 @@ printf "%s\\n" "$@" > "{args_log}"
             self.assertIn("retrying without --effort", retry_log.read_text(encoding="utf-8"))
 
     def test_repo_hygiene_and_release_metadata(self) -> None:
-        self.assertEqual(__version__, "0.10.1")
+        self.assertEqual(__version__, "0.11.0")
         changelog = (REPO_DIR / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertIn("v0.11.0", changelog)
         self.assertIn("v0.10.1", changelog)
         self.assertIn("v0.10.0", changelog)
         self.assertIn("v0.9.0", changelog)
@@ -384,6 +385,7 @@ printf "%s\\n" "$@" > "{args_log}"
             "".join(["X-", "GB", "-Token"]),
             "".join(["jlc", "-", "google", "book"]),
             "".join(["google", "book"]),
+            "".join(["jlc", "/", "secrets"]),
         ]
         files_to_scan = [
             p

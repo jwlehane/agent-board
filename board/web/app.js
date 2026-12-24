@@ -1316,7 +1316,7 @@ async function openTaskDetail(taskId) {
       <label for="td-comment-input">Add Comment</label>
       ${initiativesUI.renderSecretGuardBanner(d)}
       <div class="comment-compose">
-        <input id="td-comment-input" placeholder="${d.secret_input_warning?.warn ? 'Do not paste secrets here — add to ~/.config/jlc/secrets.env and confirm...' : 'Write a note or guidance for workers...'}">
+        <input id="td-comment-input" placeholder="${d.secret_input_warning?.warn ? `Do not paste secrets here — add to ${esc(d.secret_input_warning.recommended_path || '~/.config/agent-board/secrets.env')} and confirm...` : 'Write a note or guidance for workers...'}">
         <button type="button" class="btn btn-primary" id="td-add-comment">Post</button>
       </div>
     </div>`;

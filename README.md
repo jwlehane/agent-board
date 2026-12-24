@@ -257,6 +257,22 @@ Importing is safe to repeat: each card remembers where it came from (the plan, l
 
 Split a big task into parallel subtasks (`agent-board swarm`, **Spawn Swarm** in the Web UI, or MCP `board_swarm`) with an optional synthesis card that waits for all subtasks to finish. Each card or recurring schedule can also choose a **model tier** (`auto`, `fast`, `standard`, `deep`) and **thinking level** (`auto`, `low`, `medium`, `high`), automatically selecting matching `*_MODEL_{FAST,STANDARD,DEEP}` models and `--effort` flags in supported CLI adapters.
 
+### One-Click Swarm Playbooks (`v0.11.0`)
+
+Turn repeatable multi-agent workflows into parameterized DAG templates (built-ins plus custom templates stored in SQLite). Preview or launch them with one click from **Playbooks** in the Web UI, via `agent-board playbook list|show|launch|create|delete`, or over MCP (`board_playbooks`, `board_playbook_launch`).
+
+### Installable Mobile PWA & Offline Today (`v0.11.0`)
+
+Install `agent-board` onto your phone or desktop home screen via the built-in Web App Manifest (`#today` and `#playbooks` shortcuts) and install button (with iOS Safari Add-to-Home hint). A zero-build service worker (`sw.js`) caches the app shell and strictly allowlisted read-only API routes for offline reading while never caching tokens, invites, audit logs, notifications, OAuth, or `/mcp`—and clears cached data immediately on sign-out or `401`.
+
+### Awaiting-Ship Deliverables & PR Chips (`v0.11.0`)
+
+Completed cards with shipped artifacts or open pull requests can be tracked cleanly with `agent-board ship <id>`, clickable PR link chips, and a pinned **Next Action** banner inside Task Detail and **Today**.
+
+### Multi-Phase Initiatives & Secret-Safe Comment Guardrails (`v0.11.0`)
+
+Cards linked by `parent_id` or `depends_on` display a topological phase progress strip (*Current Phase · Shipped · Waiting on You*) in Task Detail and an **Initiatives** filter on the board (masking unauthorized sibling lanes). When a `needs_input` blocker or draft comment mentions credentials (`passphrase`, `secret`, `token`, `api key`, `password`), the UI warns you to store secrets out of band (`~/.config/agent-board/secrets.env`, overridable via `AGENT_BOARD_SECRETS_HINT`). Admins can also scrub an accidentally pasted secret in one click (**Redact** button / `POST /api/tasks/<id>/comments/<comment_id>/redact`), which redacts matching event payloads and logs to the audit log.
+
 ### Task DAG Dependencies (`v0.9.0`)
 
 Chain work in order by listing upstream cards that must finish first with `agent-board add --depends-on ID1,ID2` (repeatable), `agent-board edit --depends-on`, REST `depends_on`, or MCP `board_create` / `board_update`. Circular dependencies and self-dependencies are rejected with `400`. `claim_next()` skips any card with unmet dependencies (including direct `assigned_worker` pins), attaches `upstream_handoffs` once unlocked, and emits `task.unblocked` when the final blocker completes.
@@ -368,6 +384,8 @@ Pass `--url` and `--token` (or set `AGENT_BOARD_URL` and `AGENT_BOARD_TOKEN`) to
 | `agent-board add TITLE [--role R] [--tier silent\|notify\|pair\|gate] [--priority 0..5]` | Add a new task card (supports `--body`, `--repo`, `--acceptance`, `--agent-type TYPE`, `--worker ID`, `--reviewer-type TYPE` for `pair`, `--depends-on ID[,ID...]`, `--model-tier`, `--thinking`, `--parent`, `--branch`) |
 | `agent-board edit TASK_ID [--title ...] [--role ...] [--tier ...] [--depends-on ...]` | Update an existing card's fields, lane, assignment, dependencies, model/thinking tier, branch, or parent (alias: `task-update`) |
 | `agent-board swarm [--parent ID] --subtask role[:tier]:title [--synthesis-title T]` | Spawn parallel child subtasks under a parent card with an optional fan-in synthesis card (`--subtasks-json` also supported) |
+| `agent-board playbook {list,show,launch,create,delete}` | Browse, preview (`--dry-run`), launch, create, or delete reusable Swarm Playbook DAG templates |
+| `agent-board ship TASK_ID [--note TEXT]` | Mark a completed card's deliverable as shipped/cleared |
 | `agent-board assign TASK_ID [--agent-type TYPE \| --worker ID \| --anyone]` | Leave a `ready`/`blocked` card for an agent type, one worker, or anyone in its lane |
 | `agent-board show TASK_ID` | View task details, comments, run attempts, handoffs, and dead ends |
 | `agent-board next [--role R \| --roles R1,R2] [--harness H] [--worker-id ID] [--reviews]` | Claim the highest-priority waiting card for a worker. `--reviews` also offers `pair` cards another agent built, to review |
@@ -434,6 +452,7 @@ Pass `--url` and `--token` (or set `AGENT_BOARD_URL` and `AGENT_BOARD_TOKEN`) to
 | `AGY_SKIP_PERMISSIONS` / `CLAUDE_SKIP_PERMISSIONS` / `GROK_SKIP_PERMISSIONS` | `0` | Set to `1` in sandboxed workers to bypass interactive permission prompts |
 | `AGY_MODEL` / `AGY_EFFORT` / `AGY_ALLOW_EFFORT` / `GROK_MODEL` / `GROK_EFFORT` | *(unset)* | Optional model and effort flags (`auto`, `low`, `medium`, `high`) for `agy.sh` and `grok.sh`. In `agy.sh`, `CARD_THINKING_LEVEL` only appends `--effort` when a model is set or `AGY_ALLOW_EFFORT=1`, and rejected `--effort` flags retry once without `--effort` |
 | `AGENT_BOARD_DISCOVERY_PORTS` | *(unset)* | Comma-separated HTTP ports probed by `discover` / `enroll` (e.g. `8731,8732`) |
+| `AGENT_BOARD_SECRETS_HINT` | `~/.config/agent-board/secrets.env` | Out-of-band path shown by secret-safe comment guardrail warnings |
 | `*_MODEL_FAST` / `*_MODEL_STANDARD` / `*_MODEL_DEEP` | *(unset)* | Tier-mapped models for `AGY`, `CLAUDE`, `CODEX`, `AIDER`, `OPENCODE`, and `GROK` adapters |
 | `WORKER_USE_WORKTREE` / `WORKER_WORKTREE_ROOT` | `0` / `<repo>.worktrees` | Isolate each claimed card in a per-card git worktree (also `--worktree` or `worker.json` `"worktree"`) |
 | `AIDER_MODEL` / `MUSE_CMD` / `CUSTOM_AGENT_CMD` | *(unset)* | Adapter-specific model or command overrides |

@@ -170,7 +170,7 @@ class TestInitiativesAndSecretGuardrails(unittest.TestCase):
                 "block_reason": f"Please provide the {kw} to continue.",
             })
             self.assertTrue(res["warn"], f"Expected warn=True for keyword {kw!r}")
-            self.assertEqual(res["recommended_path"], "~/.config/jlc/secrets.env")
+            self.assertEqual(res["recommended_path"], "~/.config/agent-board/secrets.env")
 
         self.assertFalse(detect_secret_input_risk({
             "status": "blocked",
@@ -320,7 +320,7 @@ class TestInitiativesAndSecretGuardrails(unittest.TestCase):
         self.assertIn("renderInitiativeStrip", app_js)
         self.assertIn("renderSecretGuardBanner", app_js)
         self.assertIn("renderCommentRedactButton", app_js)
-        self.assertIn("~/.config/jlc/secrets.env", init_js)
+        self.assertIn("~/.config/agent-board/secrets.env", init_js)
         self.assertIn("data-redact-comment", init_js)
         self.assertIn("/redact", init_js)
 
@@ -354,7 +354,7 @@ assert.equal(detectSecretInputWarning({{ status: 'ready' }}, {{ warn: true, keyw
 
 assert.equal(looksLikeSecretDraft('passphrase=supersecret'), true);
 assert.equal(looksLikeSecretDraft('sk-1234567890abcdef1234'), true);
-assert.equal(looksLikeSecretDraft('Added credentials to ~/.config/jlc/secrets.env'), false);
+assert.equal(looksLikeSecretDraft('Added credentials to ~/.config/agent-board/secrets.env'), false);
 
 assert.equal(isTaskInInitiative({{ id: 't_1', parent_id: 't_0' }}), true);
 assert.equal(isTaskInInitiative({{ id: 't_1', subtasks_summary: {{ total: 2 }} }}), true);

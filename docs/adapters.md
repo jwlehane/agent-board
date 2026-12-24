@@ -42,7 +42,7 @@ The built-in CLI adapters (`agy.sh`, `claude.sh`, `codex.sh`, `aider.sh`, `openc
    - `OPENCODE_MODEL_FAST`, `OPENCODE_MODEL_STANDARD`, `OPENCODE_MODEL_DEEP`
    - `GROK_MODEL_FAST`, `GROK_MODEL_STANDARD`, `GROK_MODEL_DEEP`
 
-`adapters/agy.sh` and `adapters/grok.sh` also map `EFFECTIVE_THINKING_LEVEL` / `CARD_THINKING_LEVEL` (`low`, `medium`, `high`) to `--effort` (or `$GROK_EFFORT_FLAG`) when `*_EFFORT` is `auto` or unset, and enforce a bounded execution timeout (`AGY_TIMEOUT_SEC` / `GROK_TIMEOUT_SEC`, default `1500`s).
+`adapters/agy.sh` and `adapters/grok.sh` also map `EFFECTIVE_THINKING_LEVEL` / `CARD_THINKING_LEVEL` (`low`, `medium`, `high`) to `--effort` (or `$GROK_EFFORT_FLAG`) when `*_EFFORT` is `auto` or unset, and enforce a bounded execution timeout (`AGY_TIMEOUT_SEC` / `GROK_TIMEOUT_SEC`, default `1500`s). In `adapters/agy.sh`, `CARD_THINKING_LEVEL` only appends `--effort` when an explicit model is configured or `AGY_ALLOW_EFFORT=1`; if the CLI rejects `--effort` (older/unsupported model builds), `agy.sh` automatically retries once without `--effort`.
 
 ## Per-Card Git Worktree Isolation (`--worktree`)
 
