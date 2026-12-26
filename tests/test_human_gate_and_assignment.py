@@ -354,13 +354,13 @@ class TestAgentTypeAssignment(unittest.TestCase):
         self.assertEqual(lanes["general"]["online_workers"], 1)
 
     def test_agent_type_with_open_cards_cannot_be_deleted(self) -> None:
-        self.store.create_harness("gemini-cli", "Gemini CLI")
-        card = self.store.create_task("For gemini", assigned_harness="gemini-cli")["id"]
+        self.store.create_harness("example-cli", "Example CLI")
+        card = self.store.create_task("For example", assigned_harness="example-cli")["id"]
         with self.assertRaises(BoardError) as ctx:
-            self.store.delete_harness("gemini-cli")
+            self.store.delete_harness("example-cli")
         self.assertEqual(ctx.exception.status_code, 409)
         self.store.assign_task(card, "owner")
-        self.assertTrue(self.store.delete_harness("gemini-cli")["ok"])
+        self.assertTrue(self.store.delete_harness("example-cli")["ok"])
 
     def test_strict_lanes_reject_undefined_lanes(self) -> None:
         loose = self.store.create_task("typo lane", role="bakend")
@@ -407,7 +407,7 @@ class TestAssignmentOverHttpAndMcp(_ServerCase):
         self.assertTrue(denied["isError"])
         ok = self.mcp_call(self.agent_admin, "board_define_lane", {"name": "marketing", "description": "Outreach"})
         self.assertFalse(ok["isError"], ok)
-        ok_type = self.mcp_call(self.agent_admin, "board_define_agent_type", {"id": "gemini-cli", "name": "Gemini CLI"})
+        ok_type = self.mcp_call(self.agent_admin, "board_define_agent_type", {"id": "example-cli", "name": "Example CLI"})
         self.assertFalse(ok_type["isError"], ok_type)
         self.assertIsNotNone(self.store.get_lane("marketing"))
 
@@ -449,16 +449,16 @@ class TestCliDefinitionsAndLocalApproval(unittest.TestCase):
     def test_define_lane_and_type_then_assign(self) -> None:
         r = self.cli("lane", "add", "marketing", "--description", "Outreach", "--aliases", "mkt")
         self.assertEqual(r.returncode, 0, r.stderr)
-        r = self.cli("agent-type", "add", "gemini-cli", "--name", "Gemini CLI")
+        r = self.cli("agent-type", "add", "example-cli", "--name", "Example CLI")
         self.assertEqual(r.returncode, 0, r.stderr)
-        r = self.cli("--json", "add", "Newsletter draft", "--role", "mkt", "--agent-type", "gemini-cli")
+        r = self.cli("--json", "add", "Newsletter draft", "--role", "mkt", "--agent-type", "example-cli")
         self.assertEqual(r.returncode, 0, r.stderr)
         card = json.loads(r.stdout)
-        self.assertEqual((card["role"], card["assigned_harness"]), ("marketing", "gemini-cli"))
+        self.assertEqual((card["role"], card["assigned_harness"]), ("marketing", "example-cli"))
         r = self.cli("lane", "list")
         self.assertIn("marketing", r.stdout)
         r = self.cli("agent-type", "list")
-        self.assertIn("gemini-cli", r.stdout)
+        self.assertIn("example-cli", r.stdout)
         r = self.cli("--json", "assign", card["id"], "--anyone")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIsNone(json.loads(r.stdout)["assigned_harness"])

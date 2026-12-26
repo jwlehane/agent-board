@@ -37,6 +37,8 @@ from urllib.request import Request, urlopen
 from board import __version__
 from board import backup as backup_mod
 from board import demo as demo_mod
+from board.doctor import run_doctor
+from board.onboarding import clear_demo_or_setup
 from board import public_check
 from board.discovery import (
     DEFAULT_DISCOVERY_PORT,
@@ -187,6 +189,18 @@ def _print_demo(out: Dict[str, Any], as_json: bool) -> None:
     print(f"Loaded the {out.get('business', 'business')} demo: {out.get('seeded_tasks', 0)} cards, "
           f"{out.get('seeded_workers', 0)} agents.")
     print("Open the board on your phone: Today lists what needs you. Walkthrough: docs/demo-walkthrough.md")
+
+
+def _print_demo_clear(out: Dict[str, Any], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(out, indent=2))
+        return
+    if out.get("scope") == "setup":
+        print(f"Archived {out.get('archived_tasks', 0)} completed setup-wizard card(s).")
+        return
+    lanes = out.get("removed_lanes") or []
+    lane_note = f", {len(lanes)} empty demo lane(s)" if lanes else ""
+    print(f"Cleared demo data: {out.get('removed_tasks', 0)} card(s), {out.get('removed_workers', 0)} demo worker(s){lane_note}.")
 
 
 def _print_import(out: Dict[str, Any], as_json: bool) -> None:
@@ -922,9 +936,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     imp_sp.add_argument("--dry-run", action="store_true", help="Show what would be created; write nothing")
     imp_sp.add_argument("--no-create-lanes", action="store_false", dest="create_lanes", help="Fail if a lane is not defined")
     imp_sp.add_argument("--lane-level", type=int, default=None, help="Heading level that marks a lane (default: 2, or 1 if no ## headings)")
-    sp_demo = sub.add_parser("demo", help="Load a demo board")
-    sp_demo.add_argument("which", choices=["business"],
-                         help="business: a made-up landscaping company, mid-week, for a phone walkthrough")
+    sp_demo = sub.add_parser("demo", help="Load or clear a demo board")
+    sp_demo.add_argument("which", choices=["business", "clear"],
+                         help="business: seed the landscaping walkthrough; clear: remove demo or completed setup items")
+    sp_demo.add_argument("--scope", choices=["demo", "setup"], default="demo",
+                         help="With 'clear': demo (default) removes demo cards/workers; setup archives completed setup cards")
     sp_today = sub.add_parser("today", help="Show the few things that need a person now, ranked (at most 5)")
     sp_today.add_argument("--visible", type=int, default=5, help="How many items to show (default 5)")
     sp_today.add_argument("--workspace", default="", help="Filter by workspace")
@@ -1295,98 +1311,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 0
 
         if args.cmd == "doctor":
-            db_p = Path(args.db) if args.db else default_db_path()
-            tok_p = default_tokens_path()
-            tok_mode = oct(stat.S_IMODE(tok_p.stat().st_mode)) if tok_p.is_file() else None
-            safe_url = _redact_url(args.url) if args.url else ""
-            probe_url = (safe_url or _local_listen_url()).rstrip("/")
-            health_ok = False
-            health_detail = ""
-            try:
-                raw_probe = (args.url or _local_listen_url()).rstrip("/")
-                with urlopen(Request(raw_probe + "/health", method="GET"), timeout=3) as resp:
-                    health_detail = resp.read().decode("utf-8", errors="replace").strip()
-                    health_ok = resp.status == 200
-            except Exception as exc:
-                health_detail = str(exc)
-
-            found_bins = [
-                b for b in ("claude", "agy", "agy-headless", "codex", "aider", "opencode", "muse", "cloudflared", "tailscale")
-                if shutil.which(b)
-            ]
-            upd = check_for_update(__version__, force=bool(args.refresh))
-            arch_days = default_archive_days()
-            checks: List[Dict[str, Any]] = []
-            checks_error = ""
-            if db_p.is_file():
-                try:
-                    conn_d = sqlite3.connect(f"file:{db_p}?mode=ro", uri=True, timeout=5.0)
-                    try:
-                        conn_d.row_factory = sqlite3.Row
-                        has_tbl = conn_d.execute(
-                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='health_checks'"
-                        ).fetchone()
-                        if has_tbl:
-                            checks = [dict(r) for r in conn_d.execute("SELECT * FROM health_checks ORDER BY name")]
-                    finally:
-                        conn_d.close()
-                except sqlite3.Error as exc:
-                    checks_error = str(exc)
-            report = {
-                "version": __version__,
-                "python": platform.python_version(),
-                "platform": platform.platform(),
-                "board_url": safe_url or "(local sqlite mode)",
-                "token_configured": bool(args.token),
-                "db_path": str(db_p),
-                "db_exists": db_p.is_file(),
-                "tokens_path": str(tok_p),
-                "tokens_exists": tok_p.is_file(),
-                "tokens_mode": tok_mode,
-                "tokens_count": len(list_tokens(tok_p)) if tok_p.is_file() else 0,
-                "archive_days": arch_days,
-                "health_url": probe_url + "/health",
-                "health_ok": health_ok,
-                "health_detail": health_detail[:200],
-                "detected_binaries": found_bins,
-                "worker_config_loaded": bool(cfg),
-                "update": upd,
-                "checks": checks,
-                "checks_error": checks_error,
-            }
-            if args.as_json:
-                print(json.dumps(report, indent=2))
-            else:
-                print(f"agent-board doctor (v{report['version']})")
-                print(f"  Python / OS:   {report['python']} / {report['platform']}")
-                print(f"  Board URL:     {report['board_url']} (token={'set (redacted)' if report['token_configured'] else 'not set'})")
-                print(f"  Health Check:  {'OK' if health_ok else 'UNREACHABLE'} ({report['health_url']})")
-                if not health_ok:
-                    print(f"                 {report['health_detail']}")
-                print(f"  SQLite DB:     {report['db_path']} ({'exists' if report['db_exists'] else 'not created yet'})")
-                print(f"  Tokens File:   {report['tokens_path']} ({report['tokens_count']} issued, mode={tok_mode or 'n/a'})")
-                print(f"  Auto-Archive:  {f'{arch_days}d' if arch_days > 0 else 'disabled (0)'} (AGENT_BOARD_ARCHIVE_DAYS)")
-                print(f"  Detected CLIs: {', '.join(found_bins) if found_bins else '(none on PATH)'}")
-                if checks_error:
-                    print(f"  Board checks:  could not read them ({checks_error})")
-                elif not checks:
-                    print("  Board checks:  none recorded (agent-board backup / drill, or the desk profile's timers)")
-                for c in checks:
-                    age = max(0, int(time.time()) - int(c.get("checked_at") or 0))
-                    overdue = bool(c.get("max_age_sec")) and age > int(c["max_age_sec"])
-                    state = "FAILED" if not c.get("ok") else ("OVERDUE" if overdue else "OK")
-                    label_c = str(c.get("label") or c["name"]) + ":"
-                    print(f"  {label_c:<16}{state} ({age // 3600}h ago) {str(c.get('detail') or '')[:100]}")
-                if upd.get("disabled"):
-                    print("  Updates:       disabled (AGENT_BOARD_NO_UPDATE_CHECK)")
-                elif upd.get("update_available"):
-                    how = DESK_UPDATE_STEPS if _is_desk_install() else "agent-board update"
-                    print(f"  Updates:       v{upd['latest']} available -> {upd.get('url', '')} (run: {how})")
-                elif upd.get("checked"):
-                    print(f"  Updates:       up to date (latest v{upd.get('latest')})")
-                else:
-                    print("  Updates:       check skipped (offline or unavailable)")
-            return 0
+            return run_doctor(
+                args, cfg,
+                redact_url_fn=_redact_url,
+                local_listen_url_fn=_local_listen_url,
+                is_desk_install_fn=_is_desk_install,
+                desk_update_steps=DESK_UPDATE_STEPS,
+            )
 
         if args.url:
             client = HTTPClient(args.url, args.token)
@@ -1536,7 +1467,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             elif args.cmd == "today":
                 _print_today(client._req("GET", "/api/today", query={"visible": str(args.visible), **({"workspace": args.workspace} if args.workspace else {})}), args.as_json)
             elif args.cmd == "demo":
-                _print_demo(client._req("POST", "/api/demo/business", {}), args.as_json)
+                if args.which == "clear":
+                    _print_demo_clear(client._req("POST", "/api/demo/clear", {"scope": args.scope}), args.as_json)
+                else:
+                    _print_demo(client._req("POST", "/api/demo/business", {}), args.as_json)
             elif args.cmd == "import":
                 payload_imp: Dict[str, Any] = {
                     "markdown": _read_plan_file(args.file),
@@ -1776,7 +1710,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             elif args.cmd == "today":
                 _print_today(store.today(visible=max(1, min(args.visible, 50)), workspace=args.workspace), args.as_json)
             elif args.cmd == "demo":
-                _print_demo(demo_mod.seed_business_demo(store), args.as_json)
+                if args.which == "clear":
+                    _print_demo_clear(clear_demo_or_setup(store, scope=args.scope), args.as_json)
+                else:
+                    _print_demo(demo_mod.seed_business_demo(store), args.as_json)
             elif args.cmd == "import":
                 try:
                     parsed_plan = parse_sprint_plan(

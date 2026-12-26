@@ -73,8 +73,8 @@ if [[ ! -f "$TOKENS_FILE" ]]; then
   # link's hash is stored, so an agent that can read the config dir still cannot
   # approve its own work, and a link left in scrollback stops working once used.
   if [[ -t 0 && -t 1 ]]; then
-    read -r -p "Create your approver link now? [y/N] " MINT_HUMAN || MINT_HUMAN=""
-    if [[ "$MINT_HUMAN" =~ ^[Yy] ]]; then
+    read -r -p "Create your approver link now? [Y/n] " MINT_HUMAN || MINT_HUMAN=""
+    if [[ ! "$MINT_HUMAN" =~ ^[Nn] ]]; then
       if INVITE_CODE="$(PYTHONPATH="$REPO_DIR" "$PYTHON_BIN" -m board.tokens invite --label owner --path "$TOKENS_FILE")"; then
         echo ""
         echo "  Open this link in your browser once the board is running (works once, expires in 24 hours):"

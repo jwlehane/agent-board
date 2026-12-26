@@ -62,6 +62,7 @@ from board.federation_routes import handle_federation_route
 from board.importer import parse_sprint_plan
 from board.notification_routes import handle_notification_route
 from board.notifications import NotificationManager
+from board.onboarding_routes import handle_onboarding_route
 from board.playbook_routes import handle_playbook_route
 from board.playbooks import PlaybookManager
 from board.schedules import ScheduleManager
@@ -99,6 +100,12 @@ STATIC_WEB_ASSETS: Dict[str, tuple[str, str]] = {
     "/deliverables.js": ("deliverables.js", "application/javascript; charset=utf-8"),
     "/playbooks.js": ("playbooks.js", "application/javascript; charset=utf-8"),
     "/federation.js": ("federation.js", "application/javascript; charset=utf-8"),
+    "/onboarding.css": ("onboarding.css", "text/css; charset=utf-8"),
+    "/onboarding.js": ("onboarding.js", "application/javascript; charset=utf-8"),
+    "/cards.css": ("cards.css", "text/css; charset=utf-8"),
+    "/card-ui.js": ("card-ui.js", "application/javascript; charset=utf-8"),
+    "/recap-docs.js": ("recap-docs.js", "application/javascript; charset=utf-8"),
+    "/byok.js": ("byok.js", "application/javascript; charset=utf-8"),
     "/pwa.js": ("pwa.js", "application/javascript; charset=utf-8"),
     "/sw.js": ("sw.js", "application/javascript; charset=utf-8"),
     "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json; charset=utf-8"),
@@ -549,6 +556,12 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     handle_federation_route(self, "GET", path, qs, ident)
                 return
 
+            if path.startswith("/api/onboarding"):
+                ident = self._require_auth(allow_local_ui=True)
+                if ident:
+                    handle_onboarding_route(self, "GET", path, qs, ident)
+                return
+
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})
         except BoardError as exc:
             self._send_json(exc.status_code, {"error": str(exc)})
@@ -760,6 +773,10 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 return
             if path.startswith("/api/federation") and handle_federation_route(self, "POST", path, {}, ident):
                 return
+            if path in ("/api/onboarding/apply", "/api/demo/clear"):
+                author_hdr = str(ident.get("label") or ident.get("harness") or "admin")
+                if handle_onboarding_route(self, "POST", path, {}, ident, author=author_hdr):
+                    return
             if handle_admin_route(self, "POST", path, {}, ident):
                 return
             body = self._read_json()

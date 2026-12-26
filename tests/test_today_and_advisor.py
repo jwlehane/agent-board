@@ -510,7 +510,7 @@ class TestAdvisorTokens(_ServerCase):
         st, res = self.req("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, token=self.advisor)
         self.assertEqual(st, 200)
         names = {t["name"] for t in res["result"]["tools"]}
-        self.assertEqual(names, {"board_list", "board_show", "board_today", "board_workers", "board_lanes", "board_comment"})
+        self.assertEqual(names, {"board_list", "board_show", "board_today", "board_standup", "board_workers", "board_lanes", "board_comment"})
 
         before = self._snapshot()
         refused = {

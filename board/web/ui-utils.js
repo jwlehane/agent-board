@@ -247,13 +247,20 @@ export function buildConnectionSnippets(agent, url, token, label, roles, withAvm
   const mcpUrl = `${url.replace(/\/$/, '')}/mcp`;
   const httpSnippet = agent.id === 'claude-duet'
     ? `1. Expose your board over HTTPS (see Setup & DNS tab, e.g. Cloudflare Tunnel).\n2. In Claude (Web / Mobile / Duet) -> Settings -> Connectors -> Add Custom Connector:\n   URL: ${mcpUrl}\n3. When the OAuth 2.1 consent page opens, paste your token:\n   ${token}`
-    : `Streamable HTTP MCP URL: ${mcpUrl}\nHeader: Authorization: Bearer ${token}\n\n# Note: Cloud agents require a public HTTPS URL (see Setup & DNS tab).`;
+    : (agent.id === 'instinct'
+      ? `1. Expose your board over HTTPS (see Setup & DNS tab).\n2. Check Instinct -> Connected Apps / Integrations for a custom MCP URL field:\n   URL: ${mcpUrl}\n   Header: Authorization: Bearer ${token}\n3. If your tier does not expose a manual URL field, prompt Instinct directly with the URL and this scoped non-human Bearer key (never give it an Owner Approver key).`
+      : `Streamable HTTP MCP URL: ${mcpUrl}\nHeader: Authorization: Bearer ${token}\n\n# Note: Cloud agents require a public HTTPS URL (see Setup & DNS tab).`);
 
   let primaryLabel = 'Suggested Setup (CLI Pull-Worker):';
   let primaryOut = cliSnippet;
   if (agent.type === 'gui') {
-    primaryLabel = `Suggested Setup (${agent.name} — Private Local stdio MCP Bridge):`;
-    primaryOut = stdioSnippet;
+    if (agent.id === 'agy-ide') {
+      primaryLabel = 'Suggested Setup (Antigravity IDE / --hub / agentview — Local stdio MCP):';
+      primaryOut = `${stdioSnippet}\n\n# Launch Antigravity after saving the MCP config above (CLI v1.6.1+ / v1.6.2+):\n# Browser workspace (http://localhost:4400; remote: ssh -L 4400:localhost:4400 <host> or --remote-control):\nagy --hub\n\n# Persistent split-terminal cockpit (backed by agy server; survives SSH drops):\nagy agentview --needs-you\n# Monitor cloud Remote Agents:\nagy agentview --remote-agent`;
+    } else {
+      primaryLabel = `Suggested Setup (${agent.name} — Private Local stdio MCP Bridge):`;
+      primaryOut = stdioSnippet;
+    }
   } else if (agent.type === 'cloud') {
     primaryLabel = `Suggested Setup (${agent.name} — Streamable HTTP MCP):`;
     primaryOut = httpSnippet;

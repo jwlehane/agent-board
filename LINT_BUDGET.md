@@ -14,20 +14,24 @@ This file tracks current size baselines and soft ceilings so `agent-board` stays
 
 | File | Current Lines | Soft Ceiling | Status |
 |---|---|---|---|
-| `board/cli.py` | 1,885 | 1,950 | Watch |
+| `board/cli.py` | 1,822 | 1,900 | OK (extracted `board/doctor.py`) |
 | `board/store.py` | 1,637 | 1,800 | OK (split `reviews`, `workers`, `maintenance`, `catalog`, `oauth` mixins) |
-| `board/server.py` | 1,479 | 1,550 | OK (declarative `STATIC_WEB_ASSETS` + route modules) |
+| `board/server.py` | 1,496 | 1,550 | OK (declarative `STATIC_WEB_ASSETS` + route modules) |
 | `board/discovery.py` | 1,038 | 1,100 | OK |
-| `board/mcp.py` | 947 | 960 | Watch |
+| `board/mcp.py` | 956 | 960 | Watch (extracted `board/mcp_extra.py`) |
 | `board/tokens.py` | 695 | 750 | OK |
 | `board/playbooks.py` | 576 | 600 | OK |
 | `board/initiatives.py` | 574 | 600 | OK |
-| `board/catalog_store.py` | 549 | 600 | OK (includes `BUILTIN_HARNESSES`) |
+| `board/catalog_store.py` | 552 | 600 | OK (includes `BUILTIN_HARNESSES`) |
 | `board/today.py` | 529 | 600 | OK |
 | `board/backup.py` | 487 | 600 | OK |
 | `board/federation.py` | 476 | 600 | OK |
 | `board/swarms.py` | 476 | 600 | OK |
-| `board/migrations.py` | 472 | 500 | OK (hard test ceiling `< 500`) |
+| `board/migrations.py` | 482 | 500 | OK (hard test ceiling `< 500`) |
+| `board/onboarding.py` | 452 | 600 | OK (wizard plan builder & demo cleanup) |
+| `board/onboarding_catalog.py` | 377 | 600 | OK (style, account-reveal & BYOK presets) |
+| `board/doctor.py` | 194 | 600 | OK (CLI version probe & redacted diagnostics) |
+| `board/mcp_extra.py` | 79 | 600 | OK (`board_standup` & `board_unblock` parity tools) |
 | `board/workflows.py` | 466 | 600 | OK |
 | `board/schedules.py` | 450 | 600 | OK |
 | `board/admin_routes.py` | 447 | 600 | OK |
@@ -51,26 +55,33 @@ This file tracks current size baselines and soft ceilings so `agent-board` stays
 | `board/updater.py` | 174 | 350 | OK |
 | `board/mcp_stdio.py` | 120 | 300 | OK |
 | `board/webhooks.py` | 119 | 250 | OK |
+| `board/onboarding_routes.py` | 55 | 250 | OK |
 | `board/__init__.py` | 3 | 50 | OK |
 
 ### Frontend (`board/web/`)
 
 | File | Current Lines | Soft Ceiling | Status |
 |---|---|---|---|
-| `board/web/index.html` | 1,425 | 1,500 | OK |
-| `board/web/app.js` | 1,400 | 1,600 | OK (split `ui-utils`, `workers-ui`, `tokens-ui`, `federation` modules) |
+| `board/web/index.html` | 1,410 | 1,500 | OK |
+| `board/web/app.js` | 1,463 | 1,600 | OK (split `ui-utils`, `card-ui`, `recap-docs`, `workers-ui`, `tokens-ui`, `federation`, `onboarding`, `byok`) |
 | `board/web/app.css` | 576 | 600 | OK |
-| `board/web/workers-ui.js` | 529 | 600 | OK |
-| `board/web/tokens-ui.js` | 442 | 600 | OK |
-| `board/web/playbooks.js` | 343 | 600 | OK |
+| `board/web/workers-ui.js` | 553 | 600 | OK |
+| `board/web/onboarding.js` | 499 | 600 | OK |
+| `board/web/tokens-ui.js` | 461 | 600 | OK |
+| `board/web/playbooks.js` | 592 | 600 | Watch (two-view editor, edit/duplicate, reorder & dep picker) |
 | `board/web/federation.js` | 337 | 600 | OK |
 | `board/web/notifications.js` | 333 | 600 | OK |
 | `board/web/initiatives.js` | 309 | 600 | OK |
+| `board/web/byok.js` | 279 | 600 | OK |
+| `board/web/onboarding.css` | 305 | 350 | OK |
+| `board/web/card-ui.js` | 327 | 600 | OK (Owner/Engineer view, human cards, smart dropdowns & Antigravity helper) |
+| `board/web/recap-docs.js` | 263 | 600 | OK (modern Recap dialog & 5-tab Docs + AI Chief-of-Staff guide) |
+| `board/web/cards.css` | 280 | 350 | OK |
 | `board/web/swarms.js` | 262 | 600 | OK |
-| `board/web/ui-utils.js` | 262 | 600 | OK |
-| `board/web/sw.js` | 199 | 350 | OK |
+| `board/web/ui-utils.js` | 269 | 600 | OK |
+| `board/web/sw.js` | 205 | 350 | OK |
 | `board/web/pwa.js` | 148 | 350 | OK |
-| `board/web/playbooks.css` | 146 | 350 | OK |
+| `board/web/playbooks.css` | 247 | 350 | OK |
 | `board/web/deliverables.js` | 127 | 600 | OK |
 | `board/web/manifest.webmanifest` | 49 | 150 | OK |
 | `board/web/icon.svg` | 17 | 100 | OK |
@@ -92,7 +103,7 @@ This file tracks current size baselines and soft ceilings so `agent-board` stays
 
 | File | Current Lines | Soft Ceiling | Status |
 |---|---|---|---|
-| `adapters/agy.sh` | 83 | 120 | OK |
+| `adapters/agy.sh` | 117 | 120 | OK |
 | `adapters/grok.sh` | 63 | 120 | OK |
 | `adapters/claude.sh` | 26 | 120 | OK |
 | `adapters/aider.sh` | 22 | 120 | OK |

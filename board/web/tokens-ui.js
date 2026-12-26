@@ -73,11 +73,11 @@ export function initTokensUI({
         ? ` <span class="pill" data-tone="warn" title="Restricted to approving these lanes">approves: ${esc(t.approver_roles.join(', '))}</span>`
         : '';
       return `<tr>
-      <th scope="row" class="mono">${esc(t.prefix)}…</th>
-      <td data-label="Label">${esc(t.label || '—')}</td>
-      <td data-label="Agent Type" class="mono">${esc(t.harness)}</td>
-      <td data-label="Roles" class="mono">${esc((t.roles || []).join(', '))}</td>
-      <td data-label="Rights">${t.advisor ? '<span class="pill" data-tone="pair">advisor</span>' : `${t.human ? '<span class="pill" data-tone="ok">human</span> ' : ''}${t.admin ? '<span class="pill" data-tone="warn">admin</span>' : (t.human ? '' : 'lane')}${appScope}`}</td>
+      <th scope="row" class="mono eng-col">${esc(t.prefix)}…</th>
+      <td data-label="Name">${esc(t.label || '—')}</td>
+      <td data-label="Type" class="mono">${esc(t.harness)}</td>
+      <td data-label="Departments" class="mono">${esc((t.roles || []).join(', '))}</td>
+      <td data-label="Access">${t.advisor ? '<span class="pill" data-tone="pair">advisor</span>' : `${t.human ? '<span class="pill" data-tone="ok">human</span> ' : ''}${t.admin ? '<span class="pill" data-tone="warn">admin</span>' : (t.human ? '' : 'helper')}${appScope}`}</td>
       <td data-label="Last Used" class="mono">${lastUsedHtml}</td>
       <td class="cell-actions">${actions}</td>
     </tr>`;
@@ -194,13 +194,38 @@ export function initTokensUI({
     }
   });
 
-  $('btn-add-human').addEventListener('click', () => {
+  function openAddWorkerDialog({ harness = '', roles = ['general'], label = '', admin = false } = {}) {
+    lastMintedWorkerCtx = null;
+    awTypeFilter = 'all';
+    document.querySelectorAll('#aw-type-filter button').forEach((b) => {
+      b.setAttribute('aria-pressed', String(b.dataset.awtype === 'all'));
+    });
+    $('aw-result').hidden = true;
+    $('aw-other-methods').open = false;
+    $('aw-status').textContent = '';
+    if ($('aw-label') && label) $('aw-label').value = label;
+    if ($('aw-admin')) $('aw-admin').value = admin ? '1' : '0';
+    renderLanePicker('aw-roles', Array.isArray(roles) && roles.length ? roles : ['general']);
+    populateAwAgentSelect();
+    if (harness && $('aw-harness')) {
+      $('aw-harness').value = harness;
+      updateAgentDesc();
+    }
+    $('add-worker-dialog').showModal();
+  }
+
+  function openInviteDialog({ label = 'owner', roles = '*', admin = true } = {}) {
     $('ht-result').hidden = true;
     $('ht-link-result').hidden = true;
     $('ht-status').textContent = '';
+    if ($('ht-label') && label) $('ht-label').value = label;
+    if ($('ht-roles') && roles) $('ht-roles').value = roles;
+    if ($('ht-admin')) $('ht-admin').checked = Boolean(admin);
     renderLanePicker('inv-approver-roles', []);
     $('human-token-dialog').showModal();
-  });
+  }
+
+  $('btn-add-human').addEventListener('click', () => openInviteDialog());
 
   $('human-token-form').addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -395,15 +420,7 @@ export function initTokensUI({
 
   $('aw-with-avmc').addEventListener('change', renderMintedSnippets);
 
-  $('btn-add-worker').addEventListener('click', () => {
-    lastMintedWorkerCtx = null;
-    $('aw-result').hidden = true;
-    $('aw-other-methods').open = false;
-    $('aw-status').textContent = '';
-    renderLanePicker('aw-roles', ['general']);
-    populateAwAgentSelect();
-    $('add-worker-dialog').showModal();
-  });
+  $('btn-add-worker').addEventListener('click', () => openAddWorkerDialog());
 
   $('add-worker-form').addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -436,6 +453,8 @@ export function initTokensUI({
     renderInvites,
     openInviteClaim,
     openEditTokenDialog,
+    openAddWorkerDialog,
+    openInviteDialog,
     revokeTokenByPrefix,
     populateAwAgentSelect,
   };

@@ -20,19 +20,22 @@
   <title>Agent Board — Multi-Agent Kanban &amp; Worker Monitor</title>
   <link rel="stylesheet" href="/app.css">
   <link rel="stylesheet" href="/playbooks.css">
+  <link rel="stylesheet" href="/onboarding.css">
+  <link rel="stylesheet" href="/cards.css">
 </head>
 <body>
   <div class="shell">
     <header class="topbar">
       <div class="brand">
         <h1>Agent Board</h1>
-        <p id="subtitle">Vendor-Agnostic Multi-Agent Kanban, Worker Monitor &amp; MCP Bridge</p>
+        <p id="subtitle">Your Shared Desk for AI Helpers — You Stay in Charge</p>
       </div>
       <a id="update-pill" class="pill" data-tone="warn" hidden target="_blank" rel="noopener" style="text-decoration:none" title="Run 'agent-board update' on your server to upgrade"></a>
       <nav class="tabs" role="tablist" aria-label="Main views">
         <button type="button" class="tab-btn" role="tab" data-tab="board" aria-selected="true">Board</button>
         <button type="button" class="tab-btn" role="tab" data-tab="workers" aria-selected="false">Workers<span id="pending-tab-badge" class="pill" data-tone="warn" hidden style="margin-inline-start:0.35rem;padding:0.02rem 0.4rem;font-size:0.66rem"></span></button>
         <button type="button" class="tab-btn" role="tab" data-tab="setup" aria-selected="false">Setup &amp; DNS</button>
+        <button type="button" class="chip" id="btn-view-mode" title="Switch between Business Owner and Engineer view">Owner View</button>
         <button type="button" class="btn" id="btn-install-pwa" hidden title="Install Agent Board as an app">Install App</button>
         <button type="button" class="btn" id="btn-help" title="Documentation &amp; shortcuts (?)">? Docs</button>
         <button type="button" class="btn" id="btn-signout" hidden title="Clear stored token from this browser">Sign out</button>
@@ -45,10 +48,13 @@
     </section>
 
     <section class="auth-banner" id="auth-banner" hidden>
+      <div class="auth-card-head">
+        <strong>Sign in to Agent Board</strong>
+        <p class="auth-card-sub">Paste your access token (<code>abt_...</code>), or open the one-time sign-in link from your installer or board owner.</p>
+      </div>
       <form id="auth-form" style="display:flex;flex-wrap:wrap;align-items:center;gap:0.65rem;inline-size:100%">
-        <strong>Authentication required:</strong>
         <input type="text" name="username" value="agent-board" autocomplete="username" hidden>
-        <input type="password" id="token-input" name="password" autocomplete="current-password" placeholder="Paste admin or lane token (abt_...)" style="flex:1 1 240px;padding:0.42rem 0.65rem;border-radius:8px;border:1px solid var(--border);background:var(--surface);color:var(--text);font-family:var(--font-mono)">
+        <input type="password" id="token-input" name="password" autocomplete="current-password" placeholder="Paste access token (abt_...)" style="flex:1 1 240px;padding:0.5rem 0.7rem;border-radius:8px;border:1px solid var(--border);background:var(--surface);color:var(--text);font-family:var(--font-mono)">
         <label style="display:inline-flex;align-items:center;gap:0.35rem;font-size:0.8rem;cursor:pointer;white-space:nowrap">
           <input type="checkbox" id="auth-remember"> Remember on this browser
         </label>
@@ -58,6 +64,7 @@
 
     <!-- TAB 1: KANBAN BOARD -->
     <section id="panel-board" class="shell" style="gap:0.85rem">
+      <div class="demo-banner" id="demo-mode-banner" hidden></div>
       <section class="today" id="today-panel" aria-labelledby="today-title">
         <div class="today-head">
           <h2 id="today-title">Today</h2>
@@ -70,29 +77,31 @@
         </div>
         <ol class="today-list" id="today-list"></ol>
       </section>
-      <div class="toolbar">
+      <div class="toolbar" id="board-toolbar">
         <button type="button" class="btn btn-primary" id="btn-new-task">+ New Task</button>
-        <button type="button" class="btn" id="btn-playbooks" title="Launch a reusable Swarm Playbook DAG template">&#9654; Playbooks</button>
-        <button type="button" class="btn" id="btn-new-swarm">+ Swarm</button>
-        <button type="button" class="btn" id="btn-standup">Standup</button>
+        <button type="button" class="btn eng-only" id="btn-playbooks" title="Launch a reusable Swarm Playbook DAG template">&#9654; Playbooks</button>
+        <button type="button" class="btn eng-only" id="btn-new-swarm">+ Swarm</button>
+        <button type="button" class="btn" id="btn-standup">Recap</button>
         <button type="button" class="chip" id="btn-toggle-archived" aria-pressed="false">Show Archived</button>
-        <button type="button" class="chip" id="btn-toggle-initiatives" aria-pressed="false" title="Show only multi-phase initiatives (parent/subtasks or dependency chains)">Initiatives</button>
-        <input type="search" id="filter-role" list="lanes-datalist" placeholder="Filter by role (e.g. backend, review)">
+        <button type="button" class="chip eng-only" id="btn-toggle-initiatives" aria-pressed="false" title="Show only multi-phase initiatives (parent/subtasks or dependency chains)">Initiatives</button>
+        <select id="filter-role" aria-label="Filter by department"><option value="">All departments</option></select>
         <select id="filter-workspace" aria-label="Filter by workspace"><option value="">All workspaces</option></select>
-        <span class="pill" id="board-summary">Loading...</span>
-        <span class="pill" id="archive-policy-pill" title="Configured via AGENT_BOARD_ARCHIVE_DAYS">Auto-archive: 7d</span>
+        <span class="pill" id="board-summary"></span>
+        <span class="pill eng-only" id="archive-policy-pill" title="Configured via AGENT_BOARD_ARCHIVE_DAYS">Auto-archive: 7d</span>
         <button type="button" class="pill" id="btn-stale-sweep" data-tone="warn" hidden style="cursor:pointer" title="Inspect and sweep stale cards"></button>
-        <span class="desc" style="margin-inline-start:auto">Click any card to view handoffs, comments, or approve gate-tier tasks.</span>
+        <span class="desc eng-only" style="margin-inline-start:auto">Click any card to view handoffs, comments, or approve gate-tier tasks.</span>
       </div>
       <div class="welcome-box" id="welcome-box" hidden>
         <div>
           <strong>Welcome to Agent Board</strong>
-          <p style="margin:0.2rem 0 0;font-size:0.82rem;color:var(--muted)">Your board is empty. Load the business demo to see a small company's week (approvals, a question, work in progress), load developer sample tasks, or create your first real task.</p>
+          <p style="margin:0.2rem 0 0;font-size:0.82rem;color:var(--muted)">Tell us which AI accounts you already have—we'll build real setup cards on your board so you learn by connecting your own team. Or preview a sample company first.</p>
         </div>
         <div class="toolbar">
-          <button type="button" class="btn btn-primary" id="btn-seed-business">Load Business Demo</button>
-          <button type="button" class="btn" id="btn-seed-demo">Load Sample Board</button>
-          <button type="button" class="btn" id="btn-welcome-worker">Add a Worker</button>
+          <button type="button" class="btn btn-primary" id="btn-open-wizard">Set Up My Board (2 min)</button>
+          <button type="button" class="btn" id="btn-seed-business">Preview Business Demo</button>
+          <button type="button" class="btn" id="btn-seed-demo">Sample Dev Board</button>
+          <button type="button" class="btn" id="btn-welcome-worker">Connect One Tool</button>
+          <button type="button" class="btn" id="btn-welcome-new-task">+ Single Task</button>
         </div>
       </div>
       <section id="initiatives-overview" class="init-overview" hidden aria-label="Active initiatives"></section>
@@ -130,39 +139,39 @@
       <div class="card">
         <div class="card-head">
           <div>
-            <h2>Connected Fleet &amp; Agents</h2>
-            <p class="desc">Live status, routing lanes, and actions across CLI pull-workers, local GUI/IDE tools, and connected MCP agents.</p>
+            <h2>Your AI Team &amp; Helpers</h2>
+            <p class="desc">See who is online, which departments they cover, and connect new phone, desktop, or background assistants.</p>
           </div>
           <div class="toolbar">
-            <div class="chip-group" id="worker-type-filter" role="group" aria-label="Filter workers by type">
+            <div class="chip-group" id="worker-type-filter" role="group" aria-label="Filter helpers by type">
               <button type="button" class="chip" data-wtype="all" aria-pressed="true">All</button>
-              <button type="button" class="chip" data-wtype="cli" aria-pressed="false">CLI</button>
-              <button type="button" class="chip" data-wtype="gui" aria-pressed="false">GUI / IDE</button>
-              <button type="button" class="chip" data-wtype="cloud" aria-pressed="false">Cloud</button>
+              <button type="button" class="chip" data-wtype="cli" aria-pressed="false">Background</button>
+              <button type="button" class="chip" data-wtype="gui" aria-pressed="false">Desktop</button>
+              <button type="button" class="chip" data-wtype="cloud" aria-pressed="false">Phone &amp; Web</button>
             </div>
-            <button type="button" class="btn" id="btn-worker-join-code" hidden>+ Worker Join Code</button>
-            <button type="button" class="btn btn-primary" id="btn-add-worker">+ Add Worker / Connect Agent</button>
+            <button type="button" class="btn" id="btn-worker-join-code" hidden>+ Join Code</button>
+            <button type="button" class="btn btn-primary" id="btn-add-worker">+ Connect AI Helper</button>
           </div>
         </div>
         <div class="fleet-summary" id="fleet-summary"></div>
         <details class="tip-box">
-          <summary>How CLI vs. GUI/IDE vs. Cloud agents connect</summary>
+          <summary>How phone, desktop, and background helpers connect</summary>
           <ul style="padding-inline-start:1.2rem;display:grid;gap:0.3rem">
-            <li><strong>CLI Workers</strong> (Claude Code CLI, Antigravity CLI, Codex CLI, Aider, OpenCode, Muse): Run <code>worker-install.sh --auto-enroll</code> (or <code>agent-worker --enroll</code>) on any LAN/Tailscale machine, or mint a one-time <strong>Worker Join Code</strong> for HTTPS boards—zero pasted <code>abt_*</code> tokens and zero open inbound ports.</li>
-            <li><strong>GUI / IDE Agents</strong> (Claude Code GUI / Desktop, Cursor, Windsurf, Cline, Copilot IDE): Connect privately via the local <code>agent-board-mcp</code> stdio bridge (no public URL needed) or Streamable HTTP.</li>
-            <li><strong>Cloud / Hosted Agents</strong> (Claude Duet / Web / Mobile, Devin, OpenAI Codex Web): Connect over HTTPS to <code>/mcp</code> using OAuth 2.1 + PKCE or a scoped bearer token (see <strong>Setup &amp; DNS</strong>).</li>
+            <li><strong>Phone &amp; Web Assistants</strong> (Claude Duet, ChatGPT / Codex Web, Dot, Grok Bot): Connect over HTTPS to <code>/mcp</code> so you can manage work right from your phone.</li>
+            <li><strong>Background Helpers</strong> (Antigravity <code>agy-headless</code>, Claude Code, Codex, Grok, Gemini CLI, Muse, BYOK): Run on a small computer or VM and pull tasks safely with zero open router ports.</li>
+            <li><strong>Desktop Editors</strong> (Cursor, Antigravity IDE, Claude Desktop, Windsurf, Cline, T3 Code): Connect privately over local <code>agent-board-mcp</code>.</li>
           </ul>
         </details>
-        <div tabindex="0" role="region" aria-label="Connected fleet and agents" class="table-wrap">
+        <div tabindex="0" role="region" aria-label="Your AI team and helpers" class="table-wrap">
           <table class="responsive-table">
             <thead>
               <tr>
-                <th>Worker / Agent</th>
+                <th>Helper</th>
                 <th>Status</th>
-                <th>Type &amp; Harness</th>
-                <th>Lanes</th>
-                <th>Seen &amp; Activity</th>
-                <th>RAM</th>
+                <th>Type</th>
+                <th>Departments</th>
+                <th>Activity</th>
+                <th class="eng-col">RAM</th>
                 <th>Actions</th>
               </tr>
             </thead>
@@ -174,25 +183,25 @@
       <div class="card" id="worker-types-card">
         <div class="card-head">
           <div>
-            <h2>Lanes &amp; Agent Types</h2>
-            <p class="desc">Manage specialist lanes (with automatic alias mapping) and agent types/adapters used across workers, cards, and onboarding.</p>
+            <h2>Departments &amp; Helper Templates</h2>
+            <p class="desc">Organize work into clear departments (lanes) and see which helpers are covering each one.</p>
           </div>
           <div class="toolbar">
-            <button type="button" class="btn btn-primary" id="btn-add-lane">+ Add Lane</button>
-            <button type="button" class="btn" id="btn-add-harness">+ Add Agent Type</button>
+            <button type="button" class="btn btn-primary" id="btn-add-lane">+ Add Department</button>
+            <button type="button" class="btn" id="btn-add-harness">+ Add Helper Type</button>
           </div>
         </div>
         <div>
-          <h3 style="margin:0 0 0.45rem;font-size:0.84rem;color:var(--muted);text-transform:uppercase;letter-spacing:0.04em">Lanes</h3>
-          <div tabindex="0" role="region" aria-label="Configured lanes" class="table-wrap">
+          <h3 style="margin:0 0 0.45rem;font-size:0.84rem;color:var(--muted);text-transform:uppercase;letter-spacing:0.04em">Departments</h3>
+          <div tabindex="0" role="region" aria-label="Configured departments" class="table-wrap">
             <table class="responsive-table">
               <thead>
                 <tr>
-                  <th>Lane</th>
+                  <th>Department</th>
                   <th>Coverage</th>
-                  <th>Aliases</th>
-                  <th>Default Tier</th>
-                  <th>Min RAM</th>
+                  <th class="eng-col">Aliases</th>
+                  <th>Default Approval</th>
+                  <th class="eng-col">Min RAM</th>
                   <th>Description</th>
                   <th>Actions</th>
                 </tr>
@@ -201,35 +210,38 @@
             </table>
           </div>
         </div>
-        <div>
-          <div class="card-head" style="margin:0.35rem 0 0.45rem">
-            <h3 style="margin:0;font-size:0.84rem;color:var(--muted);text-transform:uppercase;letter-spacing:0.04em">Agent Types</h3>
-            <button type="button" class="chip" id="btn-toggle-all-harnesses" aria-pressed="false">Show all templates</button>
+        <details class="eng-details" id="worker-templates-details">
+          <summary>Helper Templates &amp; Custom Adapters</summary>
+          <div class="eng-details-body">
+            <div class="card-head" style="margin:0">
+              <span class="desc">Built-in and custom templates used when connecting new helpers.</span>
+              <button type="button" class="chip" id="btn-toggle-all-harnesses" aria-pressed="false">Show all templates</button>
+            </div>
+            <div tabindex="0" role="region" aria-label="Helper templates" class="table-wrap">
+              <table class="responsive-table">
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>Name</th>
+                    <th>Online / Waiting</th>
+                    <th>Type</th>
+                    <th class="eng-col">Adapter / Cmd</th>
+                    <th>Description</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="harnesses-tbody"></tbody>
+              </table>
+            </div>
           </div>
-          <div tabindex="0" role="region" aria-label="Agent types" class="table-wrap">
-            <table class="responsive-table">
-              <thead>
-                <tr>
-                  <th>ID</th>
-                  <th>Name</th>
-                  <th>Online / Waiting</th>
-                  <th>Type</th>
-                  <th>Adapter / Cmd</th>
-                  <th>Description</th>
-                  <th>Actions</th>
-                </tr>
-              </thead>
-              <tbody id="harnesses-tbody"></tbody>
-            </table>
-          </div>
-        </div>
+        </details>
       </div>
 
       <div class="card" id="schedules-card">
         <div class="card-head">
           <div>
             <h2>Recurring Routines</h2>
-            <p class="desc">Proactively spawn tasks on a UTC cadence with anti-pileup (<code>skip_if_open</code>) so recurring ops and dev checks never silently drop.</p>
+            <p class="desc">Automatically create daily or weekly tasks—like Monday inbox checks or Friday recaps—without piling up duplicates.</p>
           </div>
           <div class="toolbar">
             <button type="button" class="btn btn-primary" id="btn-add-schedule" hidden>+ Add Routine</button>
@@ -240,8 +252,8 @@
             <thead>
               <tr>
                 <th>Routine</th>
-                <th>Cadence (UTC)</th>
-                <th>Lane &amp; Tier</th>
+                <th>Schedule (UTC)</th>
+                <th>Department &amp; Approval</th>
                 <th>Next Run</th>
                 <th>Status</th>
                 <th>Actions</th>
@@ -255,8 +267,8 @@
       <div class="card" id="notifications-card" hidden>
         <div class="card-head">
           <div>
-            <h2>Push Notifications &amp; Webhooks <span id="notif-env-pill" class="pill" data-tone="ok" hidden>env webhook active</span></h2>
-            <p class="desc">Send proactive action nudges to Telegram, Slack, Discord, ntfy, or custom HMAC-signed webhooks when cards need approval, review, unblock, or stale triage.</p>
+            <h2>Phone Alerts &amp; Webhooks <span id="notif-env-pill" class="pill" data-tone="ok" hidden>env webhook active</span></h2>
+            <p class="desc">Get pinged on Telegram, Slack, Discord, ntfy, or a webhook whenever something needs your approval, review, or answer.</p>
           </div>
           <div class="toolbar">
             <button type="button" class="btn" id="btn-check-stale-alerts">Check Stale Alerts</button>
@@ -279,11 +291,11 @@
         </div>
       </div>
 
-      <div class="card" id="federation-card" hidden>
+      <div class="card eng-only" id="federation-card" hidden>
         <div class="card-head">
           <div>
-            <h2>Connected Boards (Federation)</h2>
-            <p class="desc">Aggregate Today queues across spoke boards and optionally dispatch tasks with bidirectional links.</p>
+            <h2>Connected Boards</h2>
+            <p class="desc">Roll up Today across multiple company or client boards and optionally dispatch linked tasks between them.</p>
           </div>
           <div class="toolbar">
             <button type="button" class="btn btn-primary" id="btn-add-federation-board">+ Add Board</button>
@@ -301,21 +313,25 @@
 
       <div class="card" id="tokens-card">
         <div class="card-head">
-          <h2>Issued Scoped Tokens</h2>
-          <span class="mono" style="font-size:0.75rem;color:var(--muted)">Only SHA-256 hashes are stored on disk</span>
-          <button type="button" class="btn" id="btn-audit-log" hidden>Audit Log</button>
-          <button type="button" class="btn btn-sm" id="btn-add-human" hidden title="Send a person a one-time link to their own approver token">+ Invite Approver</button>
-          <button type="button" class="btn btn-sm" id="btn-add-advisor" hidden title="Mint a read-only token for an outside advisor">+ Advisor Token</button>
+          <div>
+            <h2>People &amp; Access Keys</h2>
+            <p class="desc">Manage human approvers, read-only advisors, and scoped helper keys. Only secure hashes are stored on disk.</p>
+          </div>
+          <div class="toolbar">
+            <button type="button" class="btn" id="btn-audit-log" hidden>Audit Log</button>
+            <button type="button" class="btn btn-sm" id="btn-add-human" hidden title="Send a person a one-time link to their own approver token">+ Invite Approver</button>
+            <button type="button" class="btn btn-sm" id="btn-add-advisor" hidden title="Mint a read-only token for an outside advisor">+ Advisor Key</button>
+          </div>
         </div>
-        <div tabindex="0" role="region" aria-label="Issued scoped tokens" class="table-wrap">
+        <div tabindex="0" role="region" aria-label="People and access keys" class="table-wrap">
           <table class="responsive-table">
             <thead>
               <tr>
-                <th>Prefix</th>
-                <th>Label</th>
-                <th>Agent Type</th>
-                <th>Roles</th>
-                <th>Rights</th>
+                <th class="eng-col">Prefix</th>
+                <th>Name</th>
+                <th>Type</th>
+                <th>Departments</th>
+                <th>Access</th>
                 <th>Last Used</th>
                 <th>Action</th>
               </tr>
@@ -341,24 +357,26 @@
     <section id="panel-setup" class="shell" style="gap:0.85rem" hidden>
       <div class="card" id="setup-status-card">
         <div class="card-head">
-          <h2>Live Board Connection Status</h2>
+          <h2>Connection Status &amp; Quick Setup</h2>
           <span class="pill" id="setup-https-pill" data-tone="warn">Checking…</span>
         </div>
+        <p class="setup-callout" id="setup-status-note">Checking how your board can be reached by phone and cloud assistants…</p>
         <div class="setup-status-grid">
           <span class="pill" id="setup-url-pill">URL: —</span>
           <span class="pill" id="setup-mcp-pill">MCP: —</span>
           <button type="button" class="btn btn-sm" id="btn-copy-setup-url">Copy Board URL</button>
           <button type="button" class="btn btn-sm" id="btn-copy-setup-mcp">Copy /mcp URL</button>
+          <button type="button" class="btn btn-sm btn-primary" id="btn-setup-open-wizard">Launch Setup Wizard</button>
         </div>
       </div>
 
       <div class="card">
         <div class="card-head">
-          <h2>1. Choose Hosting Mode &amp; Domain</h2>
+          <h2>1. Connect Phone &amp; Cloud Assistants (HTTPS Setup)</h2>
           <span class="pill" data-tone="ok">Private by default</span>
         </div>
         <p style="margin:0;font-size:0.84rem;color:var(--muted)">
-          Keep the board 100% private on Tailscale or LAN, or expose HTTPS for cloud/web/mobile MCP agents (Claude web/mobile, hosted agents) using a Cloudflare Tunnel or reverse proxy.
+          Only needed for hosted assistants like <strong>Claude Duet / Mobile</strong>, <strong>ChatGPT Web</strong>, <strong>Dot</strong>, and <strong>Grok Bot</strong>. Local computers and background workers already connect privately without opening router ports.
         </p>
         <div class="field" style="max-inline-size:420px">
           <label for="dns-domain">Your Target Subdomain (optional, for HTTPS/MCP)</label>
@@ -366,7 +384,7 @@
         </div>
         <div class="grid-2">
           <div>
-            <h3 style="margin:0 0 0.4rem;font-size:0.86rem">Cloudflare Tunnel (Zero Open Router Ports)</h3>
+            <h3 style="margin:0 0 0.4rem;font-size:0.86rem">Cloudflare Tunnel (Recommended — Zero Open Ports)</h3>
             <div class="code-wrap">
               <button type="button" class="btn copy-btn" data-copy="cmd-cf-tunnel">Copy</button>
               <pre class="codebox" id="cmd-cf-tunnel"></pre>
@@ -380,49 +398,53 @@
             </div>
           </div>
         </div>
+        <details class="eng-details">
+          <summary>Open Your Domain / DNS Provider (Cloudflare, GoDaddy, Namecheap, Route 53, Squarespace, DigitalOcean)</summary>
+          <div class="dns-grid" style="margin-block-start:0.5rem">
+            <a class="dns-link" href="https://dash.cloudflare.com/" target="_blank" rel="noopener">
+              <strong>Cloudflare DNS &amp; Zero Trust</strong>
+              <span>Recommended for Cloudflare Tunnels (automatic CNAME routing)</span>
+            </a>
+            <a class="dns-link" href="https://dcc.godaddy.com/domains" target="_blank" rel="noopener">
+              <strong>GoDaddy Domain Control Center</strong>
+              <span>Add an A or CNAME record pointing to your board host</span>
+            </a>
+            <a class="dns-link" href="https://ap.www.namecheap.com/domains/list/" target="_blank" rel="noopener">
+              <strong>Namecheap Advanced DNS</strong>
+              <span>Manage subdomain A/CNAME records</span>
+            </a>
+            <a class="dns-link" href="https://console.aws.amazon.com/route53/v2/hostedzones" target="_blank" rel="noopener">
+              <strong>AWS Route 53 Hosted Zones</strong>
+              <span>Create alias or CNAME records for VPS / Cloud Run</span>
+            </a>
+            <a class="dns-link" href="https://account.squarespace.com/domains" target="_blank" rel="noopener">
+              <strong>Squarespace Domains</strong>
+              <span>DNS settings for migrated Google Domains &amp; Squarespace</span>
+            </a>
+            <a class="dns-link" href="https://cloud.digitalocean.com/networking/domains" target="_blank" rel="noopener">
+              <strong>DigitalOcean Networking / DNS</strong>
+              <span>Point a subdomain at a Droplet or App Platform</span>
+            </a>
+          </div>
+        </details>
       </div>
 
       <div class="card">
         <div class="card-head">
-          <h2>2. Quick Links to Popular DNS Dashboards</h2>
+          <h2>2. AI Connector Details (<code>/mcp</code>)</h2>
         </div>
-        <div class="dns-grid">
-          <a class="dns-link" href="https://dash.cloudflare.com/" target="_blank" rel="noopener">
-            <strong>Cloudflare DNS &amp; Zero Trust</strong>
-            <span>Recommended for Cloudflare Tunnels (automatic CNAME routing)</span>
-          </a>
-          <a class="dns-link" href="https://dcc.godaddy.com/domains" target="_blank" rel="noopener">
-            <strong>GoDaddy Domain Control Center</strong>
-            <span>Add an A or CNAME record pointing to your board host</span>
-          </a>
-          <a class="dns-link" href="https://ap.www.namecheap.com/domains/list/" target="_blank" rel="noopener">
-            <strong>Namecheap Advanced DNS</strong>
-            <span>Manage subdomain A/CNAME records</span>
-          </a>
-          <a class="dns-link" href="https://console.aws.amazon.com/route53/v2/hostedzones" target="_blank" rel="noopener">
-            <strong>AWS Route 53 Hosted Zones</strong>
-            <span>Create alias or CNAME records for VPS / Cloud Run</span>
-          </a>
-          <a class="dns-link" href="https://account.squarespace.com/domains" target="_blank" rel="noopener">
-            <strong>Squarespace Domains</strong>
-            <span>DNS settings for migrated Google Domains &amp; Squarespace</span>
-          </a>
-          <a class="dns-link" href="https://cloud.digitalocean.com/networking/domains" target="_blank" rel="noopener">
-            <strong>DigitalOcean Networking / DNS</strong>
-            <span>Point a subdomain at a Droplet or App Platform</span>
-          </a>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-head">
-          <h2>3. Connect Streamable HTTP MCP Agents</h2>
-        </div>
+        <ul class="docs-list" style="font-size:0.83rem;color:var(--muted)">
+          <li><strong>Claude Web / Mobile / Duet:</strong> Settings → Connectors → Add Custom Connector → paste your HTTPS <code>/mcp</code> URL (OAuth 2.1 automatic).</li>
+          <li><strong>ChatGPT / Dot / Grok Bot:</strong> Add a custom MCP connector using your HTTPS <code>/mcp</code> URL with OAuth or a scoped Bearer key.</li>
+          <li><strong>Local Editors (Cursor, Antigravity IDE, T3 Code):</strong> Use <strong>Workers → + Connect AI Helper</strong> for the private local snippet.</li>
+        </ul>
         <div class="code-wrap">
           <button type="button" class="btn copy-btn" data-copy="cmd-mcp-snippet">Copy</button>
           <pre class="codebox" id="cmd-mcp-snippet"></pre>
         </div>
       </div>
+
+      <div class="card" id="byok-card"></div>
     </section>
 
     <footer class="brand-foot">
@@ -440,85 +462,98 @@
       </div>
       <div class="modal-body">
         <div class="field">
-          <label for="nt-title">Title</label>
-          <input id="nt-title" name="title" required placeholder="e.g. Add retry logic to webhook client">
+          <label for="nt-title">What needs to be done?</label>
+          <input id="nt-title" name="title" required placeholder="e.g. Compare mulch suppliers for April">
         </div>
         <div class="grid-2">
           <div class="field">
-            <label for="nt-role">Target Role / Lane</label>
-            <input id="nt-role" name="role" list="lanes-datalist" value="general" required>
+            <label for="nt-role">Department / Lane</label>
+            <select id="nt-role" name="role" required><option value="general">General</option></select>
+            <input id="nt-role-custom" hidden placeholder="New department name (e.g. support)" style="margin-top:0.35rem">
           </div>
           <div class="field">
-            <label for="nt-tier">Tier</label>
+            <label for="nt-tier">Approval</label>
             <select id="nt-tier" name="tier">
-              <option value="notify">notify (standard autonomous)</option>
-              <option value="silent">silent (low-noise autonomous)</option>
-              <option value="pair">pair (a builder agent and a different reviewer agent must agree)</option>
-              <option value="gate">gate (requires a human approval)</option>
+              <option value="notify">Auto — helper finishes &amp; notifies me</option>
+              <option value="gate">Needs my approval — pause for my tap</option>
+              <option value="pair">Double-check — two helpers must agree</option>
+              <option value="silent">Quiet — finish silently</option>
             </select>
           </div>
           <div class="field" id="nt-reviewer-field" style="display:none">
-            <label for="nt-reviewer-type">Reviewer</label>
+            <label for="nt-reviewer-type">Who should double-check?</label>
             <select id="nt-reviewer-type" name="reviewer_type"></select>
           </div>
           <div class="field">
-            <label for="nt-priority">Priority (0–5)</label>
-            <input id="nt-priority" name="priority" type="number" min="0" max="5" value="2">
-          </div>
-          <div class="field">
-            <label for="nt-repo">Repository Hint (optional)</label>
-            <input id="nt-repo" name="repo" placeholder="e.g. org/repo">
-          </div>
-          <div class="field">
-            <label for="nt-workspace">Workspace / Project (optional)</label>
-            <input id="nt-workspace" name="workspace" placeholder="e.g. client-a, platform">
-          </div>
-          <div class="field">
-            <label for="nt-agent-type">Agent Type</label>
-            <select id="nt-agent-type" name="assigned_harness"></select>
-          </div>
-          <div class="field">
-            <label for="nt-worker">Specific Worker (optional)</label>
-            <select id="nt-worker" name="assigned_worker"></select>
-          </div>
-          <div class="field">
-            <label for="nt-model-tier">Model Tier</label>
-            <select id="nt-model-tier" name="model_tier">
-              <option value="auto">auto (by priority &amp; tier)</option>
-              <option value="fast">fast</option>
-              <option value="standard">standard</option>
-              <option value="deep">deep</option>
-            </select>
-          </div>
-          <div class="field">
-            <label for="nt-thinking">Thinking Level</label>
-            <select id="nt-thinking" name="thinking_level">
-              <option value="auto">auto (by priority &amp; tier)</option>
-              <option value="low">low</option>
-              <option value="medium">medium</option>
-              <option value="high">high</option>
+            <label for="nt-priority">Urgency</label>
+            <select id="nt-priority" name="priority">
+              <option value="5">Urgent (5)</option>
+              <option value="4">High (4)</option>
+              <option value="3">Medium-High (3)</option>
+              <option value="2" selected>Normal (2)</option>
+              <option value="1">Low (1)</option>
+              <option value="0">Backlog (0)</option>
             </select>
           </div>
         </div>
-        <p class="desc" style="margin:0">Leave the agent type on <em>Any agent</em> to let any worker in the lane pick it up. Pick a type to let the first available agent of that type grab it, or a worker to pin it.</p>
         <div class="field">
-          <label for="nt-body">Instructions / Context (Markdown)</label>
-          <textarea id="nt-body" name="body" rows="7" placeholder="## Summary&#10;What needs to happen and why.&#10;&#10;## Details / Constraints&#10;Key files, constraints, or links.&#10;&#10;## Decision / Action Needed&#10;Specific review or approval needed (if any)."></textarea>
+          <label for="nt-body">Instructions / Details (Markdown supported)</label>
+          <textarea id="nt-body" name="body" rows="6" placeholder="## Summary&#10;What needs to happen and why.&#10;&#10;## Details / Constraints&#10;Key files, constraints, or links.&#10;&#10;## Decision / Action Needed&#10;Specific review or approval needed (if any)."></textarea>
         </div>
-        <div class="field">
-          <label for="nt-acceptance">Acceptance Criteria (optional)</label>
-          <input id="nt-acceptance" name="acceptance" placeholder="e.g. All unit tests pass and PR opened">
-        </div>
-        <div class="grid-2">
-          <div class="field">
-            <label for="nt-depends-on">Depends on task IDs (optional, comma-separated)</label>
-            <input id="nt-depends-on" name="depends_on" placeholder="e.g. t_abc1234567, t_def8901234">
+        <details class="eng-details" id="nt-eng-details">
+          <summary>Engineering &amp; Routing Options</summary>
+          <div class="eng-details-body">
+            <div class="grid-2">
+              <div class="field">
+                <label for="nt-agent-type">Preferred Helper Type</label>
+                <select id="nt-agent-type" name="assigned_harness"></select>
+              </div>
+              <div class="field">
+                <label for="nt-worker">Specific Worker (optional)</label>
+                <select id="nt-worker" name="assigned_worker"></select>
+              </div>
+              <div class="field">
+                <label for="nt-model-tier">Model Tier</label>
+                <select id="nt-model-tier" name="model_tier">
+                  <option value="auto">auto (by priority &amp; tier)</option>
+                  <option value="fast">fast</option>
+                  <option value="standard">standard</option>
+                  <option value="deep">deep</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="nt-thinking">Thinking Level</label>
+                <select id="nt-thinking" name="thinking_level">
+                  <option value="auto">auto (by priority &amp; tier)</option>
+                  <option value="low">low</option>
+                  <option value="medium">medium</option>
+                  <option value="high">high</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="nt-repo">Repository Hint (optional)</label>
+                <input id="nt-repo" name="repo" placeholder="e.g. org/repo">
+              </div>
+              <div class="field">
+                <label for="nt-workspace">Workspace / Project (optional)</label>
+                <input id="nt-workspace" name="workspace" placeholder="e.g. client-a, platform">
+              </div>
+              <div class="field">
+                <label for="nt-depends-on">Depends on task IDs (comma-separated)</label>
+                <input id="nt-depends-on" name="depends_on" placeholder="e.g. t_abc1234567, t_def8901234">
+              </div>
+              <div class="field">
+                <label for="nt-parent-id">Parent Task ID (optional)</label>
+                <input id="nt-parent-id" name="parent_id" placeholder="e.g. t_abc1234567">
+              </div>
+            </div>
+            <div class="field">
+              <label for="nt-acceptance">Acceptance Criteria (optional)</label>
+              <input id="nt-acceptance" name="acceptance" placeholder="e.g. All unit tests pass and PR opened">
+            </div>
+            <p class="desc" style="margin:0">Leave the helper on <em>Any available helper</em> to let any matching worker pick it up.</p>
           </div>
-          <div class="field">
-            <label for="nt-parent-id">Parent Task ID (optional)</label>
-            <input id="nt-parent-id" name="parent_id" placeholder="e.g. t_abc1234567">
-          </div>
-        </div>
+        </details>
       </div>
       <div class="modal-foot">
         <span id="nt-status" class="mono" style="font-size:0.76rem;color:var(--muted)"></span>
@@ -868,69 +903,30 @@
     </form>
   </dialog>
 
-  <!-- STANDUP DIGEST MODAL -->
+  <!-- STANDUP / RECAP MODAL -->
   <dialog id="standup-dialog" class="modal" aria-labelledby="st-title">
     <div class="modal-inner">
       <div class="modal-head">
-        <h3 id="st-title">Daily Standup Digest (Last 24h)</h3>
+        <h3 id="st-title">Recap (Last 24h)</h3>
         <button type="button" class="btn btn-sm" data-close="standup-dialog">Close</button>
       </div>
-      <div class="modal-body" id="standup-body" style="font-size:0.84rem">Loading...</div>
+      <div class="modal-body" id="standup-body" style="font-size:0.84rem">Loading…</div>
       <div class="modal-foot">
-        <span class="mono" style="font-size:0.74rem;color:var(--muted)">Also available via <code>GET /api/standup</code> or <code>agent-board standup</code></span>
+        <span class="mono" style="font-size:0.74rem;color:var(--muted)">CLI: <code>agent-board standup</code> &bull; API: <code>GET /api/standup</code></span>
       </div>
     </div>
   </dialog>
 
-  <!-- TABBED DOCUMENTATION & SHORTCUTS MODAL -->
+  <!-- TABBED DOCUMENTATION & AI GUIDE MODAL -->
   <dialog id="help-dialog" class="modal" aria-labelledby="help-title">
     <div class="modal-inner">
       <div class="modal-head">
-        <h3 id="help-title">Agent Board — Documentation</h3>
+        <h3 id="help-title">Agent Board — Guide &amp; Docs</h3>
         <button type="button" class="btn btn-sm" data-close="help-dialog">Close</button>
       </div>
-      <div class="modal-body" style="font-size:0.84rem">
-        <div class="docs-tabs" role="tablist" aria-label="Documentation sections">
-          <button type="button" class="chip" data-doc-tab="workflow" aria-pressed="true">Workflow</button>
-          <button type="button" class="chip" data-doc-tab="agents" aria-pressed="false">CLI vs GUI vs Cloud</button>
-          <button type="button" class="chip" data-doc-tab="security" aria-pressed="false">Tokens &amp; Security</button>
-          <button type="button" class="chip" data-doc-tab="shortcuts" aria-pressed="false">Shortcuts</button>
-        </div>
-        <div id="doc-workflow">
-          <p style="margin:0 0 0.5rem">Tasks move through five deterministic states: <code>ready</code> → <code>running</code> → <code>review</code> / <code>blocked</code> / <code>done</code>.</p>
-          <ul style="margin:0;padding-inline-start:1.2rem;display:grid;gap:0.35rem">
-            <li><strong>Atomic Claiming:</strong> Workers claim tasks via <code>POST /api/tasks/next</code> under a SQLite write lock so parallel machines never collide.</li>
-            <li><strong>Lease Heartbeats &amp; Dead-Man's Switch:</strong> Running tasks hold a 15-minute renewable lease. If a laptop sleeps or a worker crashes, expired leases automatically transition to <code>blocked (transient)</code>.</li>
-            <li><strong>Gate Tier (<code>tier=gate</code>):</strong> High-impact tasks cannot be claimed or completed by anyone, admins included, until a person with a human approver token approves them from the Board UI or CLI.</li>
-            <li><strong>Pair Tier (<code>tier=pair</code>):</strong> Two agents must agree. The builder hands the card off; a different agent (a different worker with its own token, and optionally a set agent type) reviews it and either approves, which finishes the card, or asks for changes, which sends it back to the builder. After three rounds of changes it goes to a person.</li>
-          </ul>
-        </div>
-        <div id="doc-agents" hidden>
-          <ul style="margin:0;padding-inline-start:1.2rem;display:grid;gap:0.45rem">
-            <li><strong>CLI Pull-Workers (Autonomous):</strong> Claude Code CLI, Antigravity CLI (<code>agy</code>), Codex CLI, Aider, OpenCode, Muse, or custom scripts. Install with <code>worker-install.sh</code>—no open inbound ports needed.</li>
-            <li><strong>GUI / IDE Agents (Local Desktop):</strong> Claude Desktop / Claude Code (GUI), Cursor, Windsurf, Cline / Roo Code, Copilot IDE, Antigravity IDE. Use the local <code>agent-board-mcp</code> stdio bridge to stay 100% private on localhost/Tailscale, or point directly at <code>/mcp</code>.</li>
-            <li><strong>Cloud / Hosted Agents:</strong> Claude Duet / Web / Mobile, Devin, OpenAI Codex Web / ChatGPT, Copilot Coding Agent. Require a public HTTPS URL (Cloudflare Tunnel or Tailscale Funnel) pointed at <code>/mcp</code> with OAuth 2.1 + PKCE or a scoped bearer token.</li>
-          </ul>
-        </div>
-        <div id="doc-security" hidden>
-          <ul style="margin:0;padding-inline-start:1.2rem;display:grid;gap:0.4rem">
-            <li><strong>SHA-256 Token Registry:</strong> Raw <code>abt_*</code> secrets are shown once at mint time; only hashes and display prefixes are stored in <code>tokens.json</code> (<code>0600</code>).</li>
-            <li><strong>Per-Lane Isolation:</strong> Lane tokens can only list, claim, comment, handoff, or complete tasks matching their authorized roles.</li>
-            <li><strong>Proxy-Safe Local Admin:</strong> Direct loopback requests (<code>127.0.0.1</code>) auto-authenticate only when no reverse-proxy headers (<code>X-Forwarded-For</code>, <code>CF-Connecting-IP</code>) are present.</li>
-          </ul>
-        </div>
-        <div id="doc-shortcuts" hidden>
-          <ul style="margin:0;padding-inline-start:1.2rem;display:grid;gap:0.4rem">
-            <li><strong><code>n</code></strong> — Create a new task</li>
-            <li><strong><code>1</code> / <code>2</code> / <code>3</code></strong> — Switch between Board, Workers, and Setup &amp; DNS tabs</li>
-            <li><strong><code>r</code></strong> — Refresh board and worker telemetry</li>
-            <li><strong><code>?</code></strong> — Toggle this documentation modal</li>
-            <li><strong><code>Esc</code></strong> — Close any open dialog</li>
-          </ul>
-        </div>
-      </div>
+      <div class="modal-body" id="help-body" style="font-size:0.84rem"></div>
       <div class="modal-foot">
-        <span class="mono" style="font-size:0.74rem;color:var(--muted)">Zero external dependencies • SQLite WAL • Streamable HTTP &amp; stdio MCP</span>
+        <span style="font-size:0.75rem;color:var(--muted)">Self-hosted &bull; Zero external dependencies &bull; Private by default</span>
       </div>
     </div>
   </dialog>
@@ -1327,44 +1323,26 @@
   <dialog id="playbook-dialog" class="modal" aria-labelledby="pb-title">
     <div class="modal-inner">
       <div class="modal-head">
-        <h3 id="pb-title">Swarm Playbooks</h3>
-        <div style="display:flex;gap:0.4rem;align-items:center">
-          <button type="button" class="btn btn-sm" id="pb-toggle-builder" hidden>+ New Playbook</button>
+        <h3 id="pb-title">Playbooks</h3>
+        <div style="display:flex;gap:0.4rem;align-items:center;flex-wrap:wrap">
+          <button type="button" class="btn btn-sm" id="pb-back-btn" hidden>&larr; Back to Playbooks</button>
+          <button type="button" class="btn btn-sm btn-primary" id="pb-toggle-builder" hidden>+ New Playbook</button>
           <button type="button" class="btn btn-sm" data-close="playbook-dialog">Close</button>
         </div>
       </div>
       <div class="modal-body">
-        <p class="desc" style="margin:0">Pick a reusable DAG template to spawn linked tasks in one click. Upstream handoffs flow automatically into downstream steps.</p>
-        <div id="pb-grid" class="pb-grid"></div>
-        <div id="pb-builder" class="pb-builder" hidden>
-          <form id="pb-builder-form" style="display:grid;gap:0.55rem">
-            <strong style="font-size:0.84rem">Create Custom Playbook</strong>
-            <div class="grid-2">
-              <div class="field"><label for="pb-b-id">Slug ID</label><input id="pb-b-id" required placeholder="e.g. release-check"></div>
-              <div class="field"><label for="pb-b-name">Display Name</label><input id="pb-b-name" required placeholder="e.g. Release Check"></div>
-              <div class="field"><label for="pb-b-cat">Category</label><select id="pb-b-cat"><option value="engineering">engineering</option><option value="operations">operations</option><option value="research">research</option><option value="general">general</option></select></div>
-              <div class="field"><label for="pb-b-param">Main Parameter</label><input id="pb-b-param" value="subject" placeholder="e.g. subject"></div>
-            </div>
-            <div class="field"><label for="pb-b-title-tmpl">Parent Title Template</label><input id="pb-b-title-tmpl" placeholder="e.g. Release: {{subject}}"></div>
-            <div class="field"><label for="pb-b-desc">Description</label><input id="pb-b-desc" placeholder="What this DAG workflow does"></div>
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem">
-              <strong style="font-size:0.8rem">Steps (key, title, depends_on, tier, model)</strong>
-              <button type="button" class="btn btn-sm" id="pb-b-add-step">+ Add Step</button>
-            </div>
-            <div id="pb-b-steps" style="display:grid;gap:0.4rem"></div>
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem;flex-wrap:wrap">
-              <span id="pb-b-status" class="mono" style="font-size:0.74rem;color:var(--danger)"></span>
-              <button type="submit" class="btn btn-sm btn-primary">Save Playbook</button>
+        <div id="pb-browse-view" style="display:grid;gap:0.75rem">
+          <p class="desc" style="margin:0">Pick a reusable workflow to create linked tasks in one click. Earlier findings flow straight into later steps.</p>
+          <div id="pb-grid" class="pb-grid"></div>
+          <form id="pb-launch-form" style="display:grid;gap:0.7rem">
+            <div id="pb-detail" class="pb-detail" hidden></div>
+            <div class="modal-foot" style="padding:0;border:0">
+              <span id="pb-status" class="mono" style="font-size:0.76rem;color:var(--danger)"></span>
+              <button type="submit" class="btn btn-primary" id="pb-launch-submit">Launch Playbook</button>
             </div>
           </form>
         </div>
-        <form id="pb-launch-form" style="display:grid;gap:0.7rem">
-          <div id="pb-detail" class="pb-detail" hidden></div>
-          <div class="modal-foot" style="padding:0;border:0">
-            <span id="pb-status" class="mono" style="font-size:0.76rem;color:var(--danger)"></span>
-            <button type="submit" class="btn btn-primary" id="pb-launch-submit">Launch Playbook</button>
-          </div>
-        </form>
+        <div id="pb-builder" class="pb-builder" hidden></div>
       </div>
     </div>
   </dialog>
@@ -1409,6 +1387,8 @@
     </form>
   </dialog>
 
+  <dialog id="onboarding-dialog" class="wizard-dialog" aria-labelledby="ob-title"></dialog>
+
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
   <script type="module">
@@ -1419,6 +1399,11 @@
     import '/initiatives.js';
     import '/deliverables.js';
     import '/playbooks.js';
+    import '/ui-utils.js';
+    import '/card-ui.js';
+    import '/recap-docs.js';
+    import '/byok.js';
+    import '/onboarding.js';
     import '/pwa.js';
   </script>
 </body>

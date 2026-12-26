@@ -342,6 +342,15 @@ def _m15_swarm_playbooks(conn: sqlite3.Connection, _schema_path: Path = DEFAULT_
 def _m16_workspaces_and_federation(conn: sqlite3.Connection, _schema_path: Path = DEFAULT_SCHEMA_PATH) -> None:
     from board.federation import apply_migration_v16; apply_migration_v16(conn)
 
+def _m17_seed_v120_harnesses(conn: sqlite3.Connection, _schema_path: Path = DEFAULT_SCHEMA_PATH) -> None:
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='harnesses'").fetchone():
+        now = int(time.time())
+        conn.executemany(
+            "INSERT OR IGNORE INTO harnesses(id, name, agent_type, adapter, default_cmd, description, default_env_json, builtin, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, '{}', 1, ?, ?)",
+            [(*h, now, now) for h in BUILTIN_HARNESSES],
+        )
+
 
 MIGRATIONS: List[Tuple[int, str, Callable[..., None]]] = [
     (1, "baseline_schema", _m1_baseline),
@@ -360,6 +369,7 @@ MIGRATIONS: List[Tuple[int, str, Callable[..., None]]] = [
     (14, "deliverables_and_shipping", _m14_deliverables_and_shipping),
     (15, "swarm_playbooks", _m15_swarm_playbooks),
     (16, "workspaces_and_federation", _m16_workspaces_and_federation),
+    (17, "seed_v120_onboarding_harnesses", _m17_seed_v120_harnesses),
 ]
 
 

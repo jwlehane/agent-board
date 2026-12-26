@@ -5,7 +5,7 @@
 [![Python 3.10+ Stdlib](https://img.shields.io/badge/Python-3.10%2B%20Stdlib-3776AB.svg)](https://www.python.org/)
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-10b981.svg)](#what-is-agent-board)
 
-**One shared to-do board for all your AI coding assistants—built with plain Python 3 and SQLite.**
+**One shared desk for all your AI helpers—built with plain Python 3 and SQLite so you stay in charge.**
 
 [Changelog](CHANGELOG.md) • [Architecture](docs/architecture.md) • [Writing Harness Adapters](docs/adapters.md) • [Tokens & Onboarding](docs/tokens-and-onboarding.md) • [Security Policy](SECURITY.md) • [Contributing](CONTRIBUTING.md)
 
@@ -13,13 +13,13 @@
 
 ## What Is Agent Board?
 
-When you use more than one AI tool—like Claude Code on your laptop, Cursor on your desktop, and Claude on your phone—they usually cannot see what the others are doing. Two agents might edit the same file at once, or a background job might crash without telling anyone.
+Whether you run a small business or build software, using more than one AI tool—like Claude on your phone, ChatGPT, Google Gemini / Antigravity, Grok, or coding tools on your laptop—usually means scattered chats that cannot see each other.
 
-**Agent Board** fixes this by giving all of your AI assistants one shared Kanban board.
+**Agent Board** puts all of them on one simple, private board where **you** stay the boss:
 
-- **Works with any AI tool:** Mix and match Claude, Antigravity, Codex, Grok, Cursor, T3 Code, Aider, OpenCode, OpenClaw, GrokBot, Hermes, or custom shell scripts on the same project.
+- **For Business Owners:** Start from the AI accounts you already use—free or paid (**Google AI Pro** with Antigravity `agy-headless`, `agy --hub`, & `agy agentview`, **Claude Pro/Duet**, **ChatGPT Plus**, **Meta Muse**'s generous weekly free tier or paid tiers, **Dot**, **Instinct**, and **DeepSeek**). Your morning screen shows at most 5 items that need your say-so, and nothing important goes out the door until you tap **Approve** on your phone.
 
-- **Zero extra packages:** Everything runs on the standard Python 3 library, SQLite, vanilla HTML/CSS/JS, and bash. There is no Node build step, Docker container, or external database to maintain.
+- **For Builders & Developers:** Zero-dependency Python 3 + SQLite WAL + vanilla JS control plane with parallel Swarms, Playbooks, `--worktree` git isolation, recurring routines, local stdio MCP, OAuth 2.1 HTTPS MCP, and BYOK/OpenRouter cost-tiered workers (`opencode` / `aider`).
 
 - **Private by default:** Run it on `localhost` or your private Tailscale network with zero open router ports. Add HTTPS only if you want cloud or mobile apps to reach it.
 
@@ -93,7 +93,7 @@ cd ~/projects/agent-board
 bash install.sh
 ```
 
-Open `http://127.0.0.1:8731` in your browser. On an empty board, click **Load Business Demo** to see a made-up landscaping company mid-week (approvals, a question, work in progress; [walkthrough](docs/demo-walkthrough.md)), or **Load Sample Board** for developer tasks and mock workers.
+Open `http://127.0.0.1:8731` in your browser. On an empty board, click **Set Up My Board (2 min)** to pick the AI accounts you already have (for example, Google AI Pro unlocks Antigravity background workers, Claude Pro unlocks Claude Duet, plus ChatGPT, Grok, DeepSeek, Dot, and Muse)—the wizard builds real, dependency-chained setup cards right on your board. Or click **Preview Business Demo** to explore a made-up landscaping company mid-week ([walkthrough](docs/demo-walkthrough.md)), then clear it anytime with one click.
 
 ### Option B: macOS or Quick Local Test (No Background Service)
 
@@ -186,6 +186,10 @@ Follow these steps to add a machine, editor, or mobile app. For detailed instruc
 3. **Connect a desktop IDE or cloud app:**
 
    Copy the ready-made JSON config or `/mcp` URL shown inside **Workers → + Add Worker / Connect Agent** in the Web UI. To add a brand-new CLI harness, see [Writing Harness Adapters](docs/adapters.md).
+
+4. **Bring Your Own Key (BYOK / OpenRouter — Technical):**
+
+   Open **Setup & DNS → 4. BYOK & OpenRouter Path** for an interactive configurator covering **OpenRouter**, **DeepSeek**, **Gemini API**, **Anthropic API**, **OpenAI API**, **xAI**, **Ollama (local)**, and custom OpenAI-compatible gateways via `opencode` or `aider` with `FAST` / `STANDARD` / `DEEP` tier mapping and `0600` secret templates (`~/.config/agent-board/secrets.env`).
 
 ---
 
@@ -430,7 +434,8 @@ Pass `--url` and `--token` (or set `AGENT_BOARD_URL` and `AGENT_BOARD_TOKEN`) to
 | `agent-board sweep [--stale-days 10] [--apply]` | Preview or expire untouched `ready` cards older than N days |
 | `agent-board archive [TASK_ID \| --older-than N --apply]` | Archive a card or clean up `done` cards older than N days (dry-run by default) |
 | `agent-board unarchive TASK_ID [--to done\|ready]` | Restore an `archived` card to `done` or reopen it to `ready` |
-| `agent-board doctor [--refresh]` | Run health, file-permission, CLI, and update checks (`--refresh` bypasses the 24h update-check cache) |
+| `agent-board demo clear [--scope demo\|setup]` | Safely clear demo cards/workers (`demo`) or archive completed setup-wizard cards (`setup`) |
+| `agent-board doctor [--refresh]` | Run health, file-permission, CLI (including `agy` version for `--hub`/`agentview`), and update checks (`--refresh` bypasses the 24h update-check cache) |
 | `agent-board notify {list,add,test,delete,check-stale}` | Manage multi-channel push notifications (Telegram, Slack, Discord, ntfy, HMAC webhooks) and stale-alert checks (admin) |
 | `agent-board discover [--ports 8731,8732]` | Probe localhost, LAN, and Tailscale peers for running `agent-board` servers |
 | `agent-board enroll [--join-code CODE] [--worker-id ID] [--roles R]` | Discover or connect to a board and enroll for a scoped worker token |
@@ -478,6 +483,7 @@ Pass `--url` and `--token` (or set `AGENT_BOARD_URL` and `AGENT_BOARD_TOKEN`) to
 | `AGENT_BOARD_LOG_DIR` | `~/.local/state/agent-board/logs` | Folder for worker run logs (respects `XDG_STATE_HOME`) |
 | `MIN_MEM_MB` / `HEARTBEAT_SEC` | `512` / `240` | Minimum free RAM (MiB) before claiming work, and heartbeat interval (seconds) |
 | `AGY_SKIP_PERMISSIONS` / `CLAUDE_SKIP_PERMISSIONS` / `GROK_SKIP_PERMISSIONS` | `0` | Set to `1` in sandboxed workers to bypass interactive permission prompts |
+| `AGY_SERVER_MODE` | `auto` | Optional Antigravity CLI server mode for `adapters/agy.sh`: `isolated` (`--no-server`), `shared` (`--server`), or `auto` (unset; no flag). Rejected flags retry cleanly without the flag |
 | `AGY_MODEL` / `AGY_EFFORT` / `AGY_ALLOW_EFFORT` / `GROK_MODEL` / `GROK_EFFORT` | *(unset)* | Optional model and effort flags (`auto`, `low`, `medium`, `high`) for `agy.sh` and `grok.sh`. In `agy.sh`, `CARD_THINKING_LEVEL` only appends `--effort` when a model is set or `AGY_ALLOW_EFFORT=1`, and rejected `--effort` flags retry once without `--effort` |
 | `AGENT_BOARD_DISCOVERY_PORTS` | *(unset)* | Comma-separated HTTP ports probed by `discover` / `enroll` (e.g. `8731,8732`) |
 | `AGENT_BOARD_SECRETS_HINT` | `~/.config/agent-board/secrets.env` | Out-of-band path shown by secret-safe comment guardrail warnings |

@@ -352,9 +352,78 @@ printf "%s\\n" "$@" > "{args_log}"
             self.assertNotIn("--effort", argv_retry)
             self.assertIn("retrying without --effort", retry_log.read_text(encoding="utf-8"))
 
+    def test_agy_adapter_server_mode_and_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            args_log = root / "agy_args.txt"
+            calls_log = root / "calls.txt"
+            stub = fake_bin / "agy-headless"
+            stub.write_text(
+                f'#!/usr/bin/env bash\n'
+                f'echo "$*" >> "{calls_log}"\n'
+                f'printf "%s\\n" "$@" > "{args_log}"\n'
+                f'if [[ "${{STUB_REJECT_SERVER:-0}}" == "1" ]]; then\n'
+                f'  for a in "$@"; do\n'
+                f'    if [[ "$a" == "--no-server" || "$a" == "--server" ]]; then\n'
+                f'      echo "error: unknown flag: $a" >&2\n'
+                f'      exit 2\n'
+                f'    fi\n'
+                f'  done\n'
+                f'fi\n',
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            prompt_file = root / "prompt.txt"
+            prompt_file.write_text("hello", encoding="utf-8")
+            run_log = root / "run.log"
+            base_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("AGY_EFFORT", "AGY_MODEL", "AGY_ALLOW_EFFORT", "AGY_SERVER_MODE", "STUB_REJECT_SERVER")
+            }
+            base_env.update(
+                PATH=f"{fake_bin}:/usr/bin:/bin",
+                PROMPT_FILE=str(prompt_file),
+                CARD_ID="t_srv",
+                RUN_LOG=str(run_log),
+            )
+
+            # isolated -> --no-server
+            r_iso = subprocess.run(
+                ["bash", str(REPO_DIR / "adapters/agy.sh")],
+                env=dict(base_env, AGY_SERVER_MODE="isolated"),
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(r_iso.returncode, 0, r_iso.stderr)
+            self.assertIn("--no-server", args_log.read_text(encoding="utf-8").splitlines())
+
+            # shared -> --server
+            r_shr = subprocess.run(
+                ["bash", str(REPO_DIR / "adapters/agy.sh")],
+                env=dict(base_env, AGY_SERVER_MODE="shared"),
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(r_shr.returncode, 0, r_shr.stderr)
+            self.assertIn("--server", args_log.read_text(encoding="utf-8").splitlines())
+
+            # rejected --no-server retries cleanly without flag
+            calls_log.write_text("", encoding="utf-8")
+            r_fb = subprocess.run(
+                ["bash", str(REPO_DIR / "adapters/agy.sh")],
+                env=dict(base_env, AGY_SERVER_MODE="isolated", STUB_REJECT_SERVER="1"),
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(r_fb.returncode, 0, r_fb.stderr)
+            self.assertNotIn("--no-server", args_log.read_text(encoding="utf-8").splitlines())
+            self.assertEqual(len(calls_log.read_text(encoding="utf-8").splitlines()), 2)
+            self.assertIn("retrying without --no-server", run_log.read_text(encoding="utf-8"))
+
     def test_repo_hygiene_and_release_metadata(self) -> None:
-        self.assertEqual(__version__, "1.1.0")
+        self.assertEqual(__version__, "1.2.0")
         changelog = (REPO_DIR / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertIn("v1.2.0", changelog)
         self.assertIn("v1.1.0", changelog)
         self.assertIn("v1.0.0", changelog)
         self.assertIn("v0.11.0", changelog)

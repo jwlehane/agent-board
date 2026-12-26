@@ -124,23 +124,124 @@ body {
 
 .pb-builder {
   display: grid;
-  gap: 0.65rem;
-  border: 1px dashed var(--border);
-  border-radius: 10px;
-  padding: 0.8rem;
-  background: var(--surface-2);
+  gap: 0.75rem;
+  min-inline-size: 0;
 }
 
-.pb-builder-row {
+.pb-editor {
   display: grid;
-  grid-template-columns: minmax(90px, 0.8fr) minmax(140px, 1.4fr) minmax(80px, 0.7fr) auto auto auto;
-  gap: 0.4rem;
+  gap: 0.8rem;
+  min-inline-size: 0;
+}
+
+.pb-editor-sec {
+  display: grid;
+  gap: 0.55rem;
+  padding: 0.8rem 0.9rem;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+  min-inline-size: 0;
+}
+
+.pb-sec-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem;
+}
+
+.pb-param-row {
+  display: grid;
+  grid-template-columns: minmax(140px, 1fr) minmax(140px, 1fr) auto auto;
+  gap: 0.45rem;
   align-items: center;
   min-inline-size: 0;
 }
 
+.pb-inline-chk {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.82rem;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.pb-var-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.76rem;
+  color: var(--muted);
+}
+
+.pb-var-chip {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  border-radius: 999px;
+  padding: 0.14rem 0.5rem;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  cursor: pointer;
+}
+
+.pb-var-chip:hover {
+  border-color: var(--accent);
+}
+
+.pb-step-card {
+  display: grid;
+  gap: 0.55rem;
+  padding: 0.75rem 0.85rem;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  min-inline-size: 0;
+}
+
+.pb-step-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+}
+
+.pb-dep-checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.pb-dep-chk {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  font-size: 0.78rem;
+  padding: 0.22rem 0.55rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-2);
+  cursor: pointer;
+}
+
+.pb-tech-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 0.55rem;
+  margin-block-start: 0.45rem;
+}
+
 @media (max-width: 680px) {
-  .pb-builder-row {
+  .pb-param-row {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+  .pb-inline-chk {
+    white-space: normal;
   }
 }

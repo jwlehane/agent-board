@@ -3,6 +3,7 @@
 # Expected env: PROMPT_FILE, CARD_ID, CARD_PRIORITY, CARD_TIER, RUN_LOG,
 #               AGY_SKIP_PERMISSIONS (0|1), AGY_MODEL / AGY_MODEL_{FAST,STANDARD,DEEP} (optional),
 #               AGY_EFFORT (optional: auto|low|medium|high|...), AGY_ALLOW_EFFORT (0|1),
+#               AGY_SERVER_MODE (optional: auto|isolated|shared),
 #               CARD_THINKING_LEVEL, EFFECTIVE_THINKING_LEVEL
 set -euo pipefail
 
@@ -25,6 +26,19 @@ if [[ "${AGY_SKIP_PERMISSIONS:-0}" == "1" ]]; then
   BASE_FLAGS+=(--dangerously-skip-permissions)
 fi
 
+SERVER_FLAG=""
+SERVER_MODE="${AGY_SERVER_MODE:-auto}"
+SERVER_WARN=""
+case "$SERVER_MODE" in
+  ""|auto) ;;
+  isolated) SERVER_FLAG="--no-server" ;;
+  shared) SERVER_FLAG="--server" ;;
+  *)
+    SERVER_WARN="unknown AGY_SERVER_MODE '${SERVER_MODE}'; treating as auto"
+    SERVER_MODE="auto"
+    ;;
+esac
+
 EFFORT_VAL=""
 if [[ "${AGY_EFFORT:-}" == "auto" ]]; then
   if [[ -n "${EFFECTIVE_THINKING_LEVEL:-}" ]]; then
@@ -42,10 +56,16 @@ elif [[ -n "$MODEL" || "${AGY_ALLOW_EFFORT:-0}" == "1" ]]; then
   esac
 fi
 
-EXTRA_FLAGS=("${BASE_FLAGS[@]}")
-if [[ -n "$EFFORT_VAL" ]]; then
-  EXTRA_FLAGS+=(--effort "$EFFORT_VAL")
-fi
+build_flags() {
+  local use_srv="$1" use_eff="$2"
+  RUN_FLAGS=("${BASE_FLAGS[@]}")
+  if [[ "$use_srv" == "1" && -n "$SERVER_FLAG" ]]; then
+    RUN_FLAGS+=("$SERVER_FLAG")
+  fi
+  if [[ "$use_eff" == "1" && -n "$EFFORT_VAL" ]]; then
+    RUN_FLAGS+=(--effort "$EFFORT_VAL")
+  fi
+}
 
 AGY_TIMEOUT_SEC="${AGY_TIMEOUT_SEC:-1500}"
 TMP_OUT="$(mktemp)"
@@ -63,18 +83,32 @@ run_agy() {
 }
 
 {
-  echo "[$(date -Iseconds)] agy-adapter start card=${CARD_ID:-unknown} bin=${AGY_BIN} timeout=${AGY_TIMEOUT_SEC}s flags=${EXTRA_FLAGS[*]:-none}"
+  [[ -n "$SERVER_WARN" ]] && echo "[$(date -Iseconds)] agy-adapter WARN: ${SERVER_WARN}"
+  use_srv=1; [[ -z "$SERVER_FLAG" ]] && use_srv=0
+  use_eff=1; [[ -z "$EFFORT_VAL" ]] && use_eff=0
+  build_flags "$use_srv" "$use_eff"
+  echo "[$(date -Iseconds)] agy-adapter start card=${CARD_ID:-unknown} bin=${AGY_BIN} timeout=${AGY_TIMEOUT_SEC}s server_mode=${SERVER_MODE} flags=${RUN_FLAGS[*]:-none}"
   set +e
-  run_agy "${EXTRA_FLAGS[@]}"
+  run_agy "${RUN_FLAGS[@]}"
   rc=$?
   set -e
-  if [[ "$rc" -ne 0 && -n "$EFFORT_VAL" ]] && grep -qiE -- '--effort.*(not supported|unsupported|unknown)|effort is not supported|unknown (flag|option).*--effort' "$TMP_OUT"; then
-    echo "[$(date -Iseconds)] agy-adapter WARN: --effort '${EFFORT_VAL}' rejected (exit=${rc}); retrying without --effort"
+  for _attempt in 1 2; do
+    [[ "$rc" -eq 0 ]] && break
+    if [[ "$use_srv" == "1" ]] && grep -qiE -- '--(no-)?server.*(not supported|unsupported|unknown|incompatible|cannot be used)|unknown (flag|option).*--(no-)?server' "$TMP_OUT"; then
+      echo "[$(date -Iseconds)] agy-adapter WARN: ${SERVER_FLAG} rejected (exit=${rc}); retrying without ${SERVER_FLAG}"
+      use_srv=0
+    elif [[ "$use_eff" == "1" ]] && grep -qiE -- '--effort.*(not supported|unsupported|unknown)|effort is not supported|unknown (flag|option).*--effort' "$TMP_OUT"; then
+      echo "[$(date -Iseconds)] agy-adapter WARN: --effort '${EFFORT_VAL}' rejected (exit=${rc}); retrying without --effort"
+      use_eff=0
+    else
+      break
+    fi
+    build_flags "$use_srv" "$use_eff"
     set +e
-    run_agy "${BASE_FLAGS[@]}"
+    run_agy "${RUN_FLAGS[@]}"
     rc=$?
     set -e
-  fi
+  done
   if [[ "$rc" -eq 124 ]]; then
     echo "[$(date -Iseconds)] agy-adapter TIMEOUT after ${AGY_TIMEOUT_SEC}s (exit=124)"
   fi

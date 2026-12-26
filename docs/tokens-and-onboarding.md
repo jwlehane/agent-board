@@ -200,9 +200,12 @@ Use the Web UI (**Workers → + Add Worker / Connect Agent**) and select the IDE
 
 ## 4. UI, CLI & Roadmap Recommendations (What Belongs Where)
 
-| Capability | Status in `v1.1.0` | Notes / Next |
+| Capability | Status in `v1.2.0` | Notes / Next |
 | :--- | :--- | :--- |
-| **Scoped Token Minting & Per-Surface Catalog** | Shipped (`+ Add Worker / Connect Agent`, `token issue`) | Includes `grok`, `openclaw`, `t3-code`, `grokbot`, `claude-duet`, IDE stdio MCP, and CLI adapters |
+| **Account-First Guided Setup Wizard** | Shipped (`v1.2.0`, `POST /api/onboarding/apply`) | Guided Free/Paid/API account picker + Technical exact-tool mode → actionable dependency-chained setup cards |
+| **BYOK & OpenRouter Config UI** | Shipped (`v1.2.0`, **Setup & DNS → 4. BYOK**) | Presets for OpenRouter, DeepSeek, Gemini API, Anthropic, OpenAI, xAI, Ollama, and custom gateways via `opencode`/`aider` (`0600` `secrets.env`); native zero-CLI runner planned for `v1.3.0` |
+| **Scoped Token Minting & Per-Surface Catalog** | Shipped (`+ Add Worker / Connect Agent`, `token issue`) | Includes `dot`, `gemini-cli`, `grok`, `openclaw`, `t3-code`, `grokbot`, `claude-duet`, IDE stdio MCP, and CLI adapters |
+| **Safe Demo Cleanup & Setup Tidy** | Shipped (`v1.2.0`, `POST /api/demo/clear`) | One-click **Clear Demo** (preserves real tasks/workers) and **Archive Setup Cards** |
 | **Approver Links & Scoped Multi-Human Approvers (Option A)** | Shipped (`v1.1.0`: `+ Invite Approver`, `--approver-roles`) | One-time hashed `abi_*` links plus per-lane `--approver-roles` on human tokens, invites, and updates |
 | **Advisor Read-Only Tokens** | Shipped (`+ Advisor Token`, `--advisor`) | Reads every lane and comments only; enforced at token, REST, and MCP layers |
 | **Zero-Paste Worker & Join-Code Pairing** | Shipped (SQLite-persisted since `v0.10.0`) | Join codes & pending requests survive restarts; plaintext handoff tokens never hit disk |

@@ -2,6 +2,34 @@
 
 All notable changes to `agent-board` are documented in this file.
 
+## v1.2.0 — 2026-12-24
+
+**Account-first onboarding, actionable setup cards, BYOK/OpenRouter configurator & owner UX polish:** replaces throwaway-only onboarding with a 3-step guided setup wizard that reveals recommended helpers from the AI accounts a user already owns (with a 1-click technical exact-tool mode), adds `dot` and `gemini-cli` built-in presets (Migration 17), adds one-click demo cleanup and setup-card archiving, and ships an interactive technical BYOK / OpenRouter configurator in **Setup & DNS**.
+
+### Added
+- **Account-First Guided Setup Wizard (`board/onboarding.py`, `board/onboarding_routes.py`, `board/web/onboarding.js`, `board/web/onboarding.css`):**
+  - 3-step modal wizard (**Style & Lanes → Your AI Accounts → Lead & Scopes**) supporting both **Guided Mode** (maps Google, Anthropic, OpenAI, xAI, DeepSeek, Dot/Muse/Hermes/OpenClaw, OpenRouter, and Ollama free/paid/API accounts to plain-English recommendations, e.g. Google AI Pro/Ultra → `agy-headless`) and **Technical Mode** (direct harness catalog picker).
+  - Generates real, dependency-chained setup cards (`created_by='setup-wizard'`) with 1-click pre-filled modal actions (`setup:invite`, `setup:https`, `setup:connect:<harness>`, `setup:byok`, `setup:notifications`) and a final milestone card unlocked once earlier steps finish.
+- **Technical BYOK & OpenRouter Explainer & Config UI (`board/web/byok.js`):**
+  - Interactive configurator inside **Setup & DNS** for `OpenRouter`, `DeepSeek API`, `Google Gemini API`, `Anthropic API`, `OpenAI API`, `xAI Grok API`, `Ollama (Local)`, and custom OpenAI-compatible gateways via `opencode` and `aider`, generating `0600` `~/.config/agent-board/secrets.env` templates, `*_MODEL_{FAST,STANDARD,DEEP}` mappings, `worker-install.sh` commands, smoke tests, and downloadable files.
+- **Built-in `dot`, `gemini-cli`, and `instinct` Presets + `agy --hub` & Meta Muse Tiers (`board/catalog_store.py`, `board/onboarding_catalog.py`, Migration 17):**
+  - Migration 17 (`seed_v120_onboarding_harnesses`) adds `dot` (cloud MCP assistant), `gemini-cli` (Google Gemini terminal CLI), and `instinct` (personal iMessage/RCS assistant via Connected Apps where enabled or direct prompt with a scoped Bearer token) idempotently to upgraded databases.
+  - Highlights `agy --hub` (Antigravity CLI v1.6.2+ browser workspace on `localhost:4400` for headless Linux/WSL) and `agy agentview` + `agy server` (v1.6.1+ persistent split-terminal cockpit with `--needs-you` and `--remote-agent`) alongside `agy-headless` for Google AI Pro/Ultra, and splits **Meta Muse** into `muse_free` (strong weekly free tier) and `muse_paid` (Power/Max or Muse Code CLI).
+- **Antigravity `--hub` / `agentview` Helpers & Adapter Guard (`board/web/card-ui.js`, `board/web/ui-utils.js`, `adapters/agy.sh`, `board/doctor.py`):**
+  - **Connect Agent** snippets for `agy-ide` keep `stdioSnippet` pure JSON and include ready-to-copy `agy --hub` (`ssh -L 4400:localhost:4400 <host>` / `--remote-control`) and `agy agentview --needs-you` / `--remote-agent` launch commands.
+  - Task Detail Engineer View adds 1-click copy buttons for `agy --hub`, `agy agentview --needs-you`, and SSH port-forwarding whenever a card has a `repo` or `branch_name`.
+  - `adapters/agy.sh` adds optional `AGY_SERVER_MODE=auto|isolated|shared` (`--no-server` / `--server`) with automatic unsupported-flag retry fallback.
+  - Extracted `board/doctor.py` out of `board/cli.py` and added `agy` version probing (`>= 1.6.1` for `agentview`, `>= 1.6.2` for `--hub`) plus `gemini` and `grok` binary detection.
+- **MCP & CLI Parity (`board/mcp_extra.py`, `board/cli.py`):**
+  - Added MCP `board_standup` (read-only/advisor-safe daily/weekly recap) and `board_unblock` (lane-scoped requeue to `ready`, blocked for advisor tokens).
+  - Added `agent-board demo clear [--scope demo|setup]` for both HTTP and local SQLite modes.
+- **Safe Demo Clear & Setup Card Archive (`POST /api/demo/clear`):**
+  - One-click **Clear Demo & Run Setup Wizard** / **Clear Demo Only** banner removes only `business-demo`/`demo-seed` tasks and mock demo workers while preserving real user work; **Archive Setup Cards** tidies completed `setup-wizard` cards.
+
+### Changed
+- **`install.sh` Approver Prompt Default:** Changed interactive prompt from `[y/N]` to `[Y/n]` so personal installs guide owners into creating their human approver link immediately.
+- **Plain-English Owner UX (`board/web/index.html`, `board/web/app.js`, `board/web/tokens-ui.js`, `board/web/sw.js`):** Updated header subtitle and empty-board welcome flow, exported pre-filled `openAddWorkerDialog` / `openInviteDialog` helpers, added clearer human-gate guidance on non-human approve attempts, and bumped PWA shell cache (`CACHE_VERSION = 10`, precaching `/onboarding.css`, `/onboarding.js`, `/byok.js`, `/card-ui.js`, `/cards.css`, `/recap-docs.js`).
+
 ## v1.1.0 — 2026-12-24
 
 **Team governance & multi-board scale:** shipped **Option A (Scoped Human Approvers + Workspaces)** and **Option B (Hub-and-Spoke Multi-Board Federation)** backed by Migration 16 (`workspaces_and_federation`), zero-build `/federation.js`, CLI/MCP parity, and strict service-worker bypass rules.

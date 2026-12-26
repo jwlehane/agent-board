@@ -43,12 +43,13 @@ from board.oauth import (  # noqa: F401
 )
 from board.store import BoardError, BoardStore
 from board.tokens import authorized_for_role, authorized_to_read, is_advisor, reads_all_lanes
+from board.mcp_extra import ADVISOR_EXTRA_TOOLS, MCP_EXTRA_TOOLS, execute_extra_mcp_tool
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
 
 
 # Tools an advisor token may call: reads, plus commenting. Everything else is refused.
-ADVISOR_TOOLS = frozenset({"board_list", "board_show", "board_today", "board_workers", "board_lanes", "board_comment"})
+ADVISOR_TOOLS = frozenset({"board_list", "board_show", "board_today", "board_workers", "board_lanes", "board_comment"}) | ADVISOR_EXTRA_TOOLS
 
 MCP_TOOLS: List[Dict[str, Any]] = [
     {
@@ -487,6 +488,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
         },
     },
 ]
+MCP_TOOLS.extend(MCP_EXTRA_TOOLS)
 
 
 def _mcp_int(val: Any, default: int, name: str) -> int:
@@ -887,6 +889,13 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
             priority=_mcp_int(args.get("priority"), 2, "priority"), workspace=str(args.get("workspace") or ""),
             local_task_id=str(args.get("local_task_id") or ""), local_board_id="local", local_board_url=board_url, actor=author,
         )
+
+    extra = execute_extra_mcp_tool(
+        name, args, identity, store,
+        author=author, is_admin=is_admin, allowed_roles=allowed_roles, mcp_int_fn=_mcp_int,
+    )
+    if extra is not None:
+        return extra
 
     raise BoardError(f"Unknown MCP tool: {name}", 404)
 

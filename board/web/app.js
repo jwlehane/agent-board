@@ -12,6 +12,16 @@ import {
 } from '/ui-utils.js';
 import { initWorkersUI } from '/workers-ui.js';
 import { initTokensUI } from '/tokens-ui.js';
+import { initByok } from '/byok.js';
+import { initOnboarding } from '/onboarding.js';
+import { initRecapAndDocs } from '/recap-docs.js';
+import {
+  getViewMode, setViewMode, applyViewMode, laneDisplayName, formatStatus,
+  formatTier, formatPriority, stripSetupDirective, extractCardPreview,
+  formatCardTiming, partitionLanes, buildLaneSelectHtml,
+  buildSmartHarnessSelectHtml, renderDependencyChips,
+  renderAntigravityInspectHelper, bindAntigravityInspectHelper,
+} from '/card-ui.js';
 const COLUMNS = [
   ['ready', 'Ready'],
   ['running', 'Running'],
@@ -24,10 +34,15 @@ const AGENT_CATALOG = [
   // CLI Pull-Workers
   { id: 'claude', name: 'Claude Code (CLI)', type: 'cli', desc: 'Anthropic terminal agent. Runs autonomously via worker-install.sh + adapters/claude.sh.' },
   { id: 'agy', name: 'Google Antigravity CLI (agy)', type: 'cli', desc: 'Antigravity terminal CLI (uses agy-headless automatically if installed). Pulls tasks via adapters/agy.sh.' },
+  { id: 'agy-headless', name: 'Google Antigravity Headless (agy-headless)', type: 'cli', desc: 'Memory-isolated autonomous Antigravity pull-worker. Pairs with agy --hub (browser diffs) and agy agentview (terminal cockpit).' },
   { id: 'codex', name: 'OpenAI Codex (CLI)', type: 'cli', desc: 'OpenAI terminal coding agent. Pulls tasks via adapters/codex.sh or connects via codex mcp add.' },
   { id: 'aider', name: 'Aider (CLI)', type: 'cli', desc: 'Open-source git-native terminal pair programmer. Pulls tasks via adapters/aider.sh.' },
   { id: 'opencode', name: 'OpenCode (CLI)', type: 'cli', desc: 'Open-source BYO-key terminal coding agent. Pulls tasks via adapters/opencode.sh.' },
-  { id: 'muse', name: 'Muse (CLI / Autonomous)', type: 'cli', desc: 'Persistent CLI/bot worker. Pulls tasks via adapters/muse.sh or direct CLI.' },
+  { id: 'muse', name: 'Meta Muse (CLI / Autonomous)', type: 'cli', desc: 'Meta Muse (strong Free tier + Paid/CLI tiers). Connects as a background worker via adapters/muse.sh or direct CLI.' },
+  { id: 'grok', name: 'Grok Build (CLI)', type: 'cli', desc: 'xAI terminal coding agent. Pulls tasks via adapters/grok.sh with model/effort tier routing.' },
+  { id: 'openclaw', name: 'OpenClaw (CLI / Autonomous)', type: 'cli', desc: 'Multi-model autonomous workflow runtime connecting via adapters/custom.sh or MCP.' },
+  { id: 'hermes', name: 'Hermes Agent (CLI)', type: 'cli', desc: 'Autonomous terminal coding and research agent running via custom adapter or CLI.' },
+  { id: 'gemini-cli', name: 'Google Gemini CLI (gemini)', type: 'cli', desc: 'Google Gemini terminal CLI (free tier or Google AI Pro/Ultra). Pulls tasks via adapters/custom.sh.' },
   { id: 'custom', name: 'Custom CLI / Script', type: 'cli', desc: 'Any executable CLI agent or shell script via CUSTOM_AGENT_CMD in adapters/custom.sh.' },
   // GUI / IDE Agents
   { id: 'claude-gui', name: 'Claude Code (GUI) / Claude Desktop', type: 'gui', desc: 'Desktop app supporting local stdio MCP (100% private via agent-board-mcp) or Streamable HTTP.' },
@@ -35,12 +50,16 @@ const AGENT_CATALOG = [
   { id: 'windsurf', name: 'Windsurf (IDE)', type: 'gui', desc: 'Collaborative AI IDE. Connects via local stdio MCP bridge or Streamable HTTP.' },
   { id: 'cline', name: 'Cline / Roo Code (VS Code / JetBrains)', type: 'gui', desc: 'Open-source editor agent extension. Connects via local stdio MCP or Streamable HTTP.' },
   { id: 'copilot-ide', name: 'GitHub Copilot (IDE)', type: 'gui', desc: 'VS Code / JetBrains agent mode via .vscode/mcp.json (local stdio or Streamable HTTP).' },
-  { id: 'agy-ide', name: 'Antigravity IDE / App', type: 'gui', desc: 'Antigravity desktop/IDE surface via local stdio MCP or Streamable HTTP.' },
+  { id: 'agy-ide', name: 'Antigravity IDE / App / --hub / agentview', type: 'gui', desc: 'Antigravity desktop App, browser Web UI (agy --hub on localhost:4400), or persistent split-terminal cockpit (agy agentview / agy server) via local stdio MCP or Streamable HTTP.' },
+  { id: 't3-code', name: 'T3 Code (GUI / Orchestrator)', type: 'gui', desc: 'Open-source multi-CLI control plane connecting via local stdio MCP or Streamable HTTP.' },
   // Cloud / Hosted Agents
   { id: 'claude-duet', name: 'Claude Duet / Web / Mobile (claude.ai)', type: 'cloud', desc: 'Cloud-hosted Claude surface. Requires HTTPS /mcp endpoint (Cloudflare Tunnel / Funnel) using OAuth 2.1.' },
   { id: 'devin', name: 'Devin (Cognition Cloud)', type: 'cloud', desc: 'Cloud autonomous software engineer. Connects over HTTPS to /mcp with a scoped Bearer token.' },
   { id: 'codex-web', name: 'OpenAI Codex Web / ChatGPT', type: 'cloud', desc: 'Hosted OpenAI agent surface. Connects over HTTPS to /mcp with OAuth 2.1 or Bearer auth.' },
   { id: 'copilot-cloud', name: 'GitHub Copilot Coding Agent (Cloud)', type: 'cloud', desc: 'Cloud GitHub agent. Connects over HTTPS to /mcp with a scoped Bearer token.' },
+  { id: 'grokbot', name: 'Grok Bot (Cloud VM)', type: 'cloud', desc: 'Persistent cloud agent VM connecting over HTTPS to /mcp with a scoped Bearer token.' },
+  { id: 'dot', name: 'Dot (Personal AI Assistant)', type: 'cloud', desc: 'Personal AI assistant connecting over HTTPS /mcp via OAuth 2.1 or a scoped Bearer token.' },
+  { id: 'instinct', name: 'Instinct (Personal AI — iMessage / RCS)', type: 'cloud', desc: 'Personal AI assistant. Connects over HTTPS /mcp via Connected Apps (where enabled) or direct prompt with a scoped Bearer token.' },
 ];
 
 let authToken = sessionStorage.getItem('agent_board_token') || localStorage.getItem('agent_board_token') || '';
@@ -109,23 +128,34 @@ function getHarnessCatalog() {
 
 function syncLanesDatalist() {
   const dl = document.getElementById('lanes-datalist');
-  if (!dl) return;
-  const seen = new Set();
-  const opts = [];
-  for (const ln of currentLanes) {
-    if (!seen.has(ln.name)) {
-      seen.add(ln.name);
-      const lbl = ln.display_name && ln.display_name !== ln.name ? `${ln.display_name}` : ln.description || '';
-      opts.push(`<option value="${esc(ln.name)}"${lbl ? ` label="${esc(lbl)}"` : ''}></option>`);
+  if (dl) {
+    const { active } = partitionLanes(currentLanes, currentTasks, currentWorkers);
+    dl.innerHTML = active.map((ln) => {
+      const lbl = laneDisplayName(ln.name, currentLanes);
+      return `<option value="${esc(ln.name)}" label="${esc(lbl)}"></option>`;
+    }).join('');
+  }
+  const filterSel = document.getElementById('filter-role');
+  if (filterSel && filterSel.tagName === 'SELECT') {
+    const prev = filterSel.value || '';
+    filterSel.innerHTML = buildLaneSelectHtml(currentLanes, currentTasks, currentWorkers, prev, {
+      includeAllOption: true,
+      allLabel: 'All departments',
+      showUnused: false,
+    });
+    filterSel.value = prev;
+  }
+  const ntRole = document.getElementById('nt-role');
+  if (ntRole && ntRole.tagName === 'SELECT') {
+    const prevRole = ntRole.value || 'general';
+    ntRole.innerHTML = buildLaneSelectHtml(currentLanes, currentTasks, currentWorkers, prevRole, {
+      allowCustom: true,
+      showUnused: true,
+    });
+    if (prevRole && prevRole !== '__custom__' && [...ntRole.options].some((o) => o.value === prevRole)) {
+      ntRole.value = prevRole;
     }
   }
-  for (const t of currentTasks) {
-    if (t.role && !seen.has(t.role)) {
-      seen.add(t.role);
-      opts.push(`<option value="${esc(t.role)}"></option>`);
-    }
-  }
-  dl.innerHTML = opts.join('');
 }
 
 function getLanePickerValues(inputId) {
@@ -269,13 +299,7 @@ function syncReviewerField() {
 }
 
 function agentTypeOptions(selected) {
-  const opts = [`<option value="">Any agent (unassigned)</option>`];
-  for (const h of getHarnessCatalog()) {
-    const sel = h.id === selected ? ' selected' : '';
-    const avail = h.online ? ` · ${h.online} online` : '';
-    opts.push(`<option value="${esc(h.id)}"${sel}>${esc(h.id)} — ${esc(h.name)}${esc(avail)}</option>`);
-  }
-  return opts.join('');
+  return buildSmartHarnessSelectHtml(getHarnessCatalog(), currentWorkers, currentTasks, selected, getViewMode());
 }
 
 function workerOptions(harness, selected) {
@@ -312,6 +336,12 @@ async function approveWithToken(taskId, token) {
   return { ok: res.ok, status: res.status, error: data.error || `HTTP ${res.status}` };
 }
 
+function setAuthUiState(signedOut) {
+  document.body.dataset.auth = signedOut ? 'out' : 'in';
+  const banner = document.getElementById('auth-banner');
+  if (banner) banner.hidden = !signedOut;
+}
+
 async function api(method, path, body = null) {
   const headers = { Accept: 'application/json' };
   if (authToken) headers.Authorization = `Bearer ${authToken}`;
@@ -321,11 +351,11 @@ async function api(method, path, body = null) {
   const data = await res.json().catch(() => ({}));
   if (res.status === 401) {
     if (typeof pwaUI !== 'undefined' && pwaUI) pwaUI.clearOfflineCache();
-    document.getElementById('auth-banner').hidden = false;
+    setAuthUiState(true);
     throw new Error('Unauthorized');
   }
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-  document.getElementById('auth-banner').hidden = true;
+  setAuthUiState(false);
   return data;
 }
 
@@ -365,66 +395,51 @@ function renderBoard() {
     const colLimit = status === 'done' ? doneLimit : (status === 'archived' ? archiveLimit : items.length);
     const visibleItems = items.slice(0, colLimit);
     const cards = visibleItems.map((t) => {
-      const tierTone = tierToneOf(t.tier);
+      const mode = getViewMode();
+      const tierFmt = formatTier(t.tier, mode);
+      const prioFmt = formatPriority(t.priority, mode);
+      const laneLabel = laneDisplayName(t.role, currentLanes);
       const laneColor = laneColors[t.role] || '';
       const safeColor = /^#[0-9a-fA-F]{3,8}$/.test(laneColor) ? laneColor : '';
       const swatch = safeColor ? `<span class="lane-swatch" style="background:${safeColor}"></span>` : '';
 
-      let previewTxt = '';
-      if (t.status === 'review' && t.latest_handoff_conclusion) {
-        previewTxt = t.latest_handoff_conclusion;
-      } else if (t.status === 'blocked' && (t.block_reason || t.block_kind)) {
-        previewTxt = `${t.block_kind || 'blocked'}: ${t.block_reason || ''}`;
-      }
+      const previewTxt = extractCardPreview(t);
       const previewHtml = previewTxt ? `<p class="task-preview" title="${esc(previewTxt)}">${esc(previewTxt)}</p>` : '';
-
-      let timingTxt = `opened ${fmtCompactAge(t.age_sec)} ago`;
-      if (t.status === 'ready') {
-        const idleStr = Number(t.idle_sec || 0) >= 86400 ? `${t.days_idle ?? 0}d` : fmtCompactAge(t.idle_sec);
-        timingTxt = `opened ${fmtCompactAge(t.age_sec)} ago · idle ${idleStr}`;
-      } else if (t.status === 'review') {
-        timingTxt = `in review ${fmtCompactAge(t.in_status_sec)}`;
-      } else if (t.status === 'blocked') {
-        timingTxt = `blocked ${fmtCompactAge(t.in_status_sec)}`;
-      } else if (t.status === 'running') {
-        timingTxt = `running ${fmtCompactAge(t.in_status_sec)}`;
-      } else if (t.status === 'done') {
-        timingTxt = `done ${fmtCompactAge(t.in_status_sec)} ago`;
-      } else if (t.status === 'archived') {
-        timingTxt = `archived ${fmtCompactAge(t.in_status_sec)} ago`;
-      }
+      const timingTxt = formatCardTiming(t, mode);
 
       const lastActTitle = `Last activity: ${fmtAbsTime(t.last_activity_at)}`;
       const stalePill = (t.stale_level === 'warn' || t.stale_level === 'danger')
         ? `<span class="pill" data-tone="${esc(t.stale_level)}" title="${esc(lastActTitle)}">${
-          t.status === 'running' ? 'hb stale' : `idle ${esc(t.days_idle ?? 0)}d`
+          t.status === 'running' ? (mode === 'owner' ? 'Check-in overdue' : 'hb stale') : `idle ${esc(t.days_idle ?? 0)}d`
         }</span>`
         : '';
       const cCnt = Number(t.comment_count || 0);
       const hCnt = Number(t.handoff_count || 0);
       const countsHtml = (cCnt || hCnt)
-        ? `<span class="task-foot-counts">${cCnt ? `<span title="${cCnt} comment(s)">💬 ${cCnt}</span>` : ''}${hCnt ? `<span title="${hCnt} handoff(s)">⇄ ${hCnt}</span>` : ''}</span>`
+        ? `<span class="task-foot-counts">${cCnt ? `<span title="${cCnt} comment(s)">💬 ${cCnt}</span>` : ''}${hCnt && mode === 'engineer' ? `<span title="${hCnt} handoff(s)">⇄ ${hCnt}</span>` : ''}</span>`
+        : '';
+      const depCount = Array.isArray(t.unmet_dependencies) ? t.unmet_dependencies.length : 0;
+      const depPill = (t.status === 'ready' && depCount)
+        ? `<span class="pill" data-tone="warn" title="Waiting on ${depCount} earlier task(s)">${mode === 'owner' ? `After ${depCount} step${depCount === 1 ? '' : 's'}` : `waiting on ${depCount} dep${depCount === 1 ? '' : 's'}`}</span>`
         : '';
 
       return `<button type="button" class="task-card" data-task-id="${esc(t.id)}">
         <p class="task-title">${esc(t.title)}</p>
+        ${previewHtml}
         <div class="task-meta">
-          <span class="pill">${swatch}${esc(t.role)}</span>
-          <span class="pill" data-tone="${tierTone}">${esc(t.tier)}</span>
-          <span>p${esc(t.priority)}</span>
-          ${assignmentChip(t, currentHarnesses)}
-          ${pairChip(t)}
-          ${swarmsUI.renderTierBadge(t)}
+          <span class="pill">${swatch}${esc(laneLabel)}</span>
+          ${tierFmt.showOnCard ? `<span class="pill" data-tone="${esc(tierFmt.tone)}">${esc(tierFmt.label)}</span>` : ''}
+          ${prioFmt.showOnCard ? `<span class="pill"${prioFmt.tone ? ` data-tone="${esc(prioFmt.tone)}"` : ''}>${esc(prioFmt.label)}</span>` : ''}
+          ${mode === 'engineer' ? assignmentChip(t, currentHarnesses) : ''}
+          ${mode === 'engineer' ? pairChip(t) : ''}
+          ${mode === 'engineer' ? swarmsUI.renderTierBadge(t) : ''}
           ${deliverablesUI.renderDoneCardBadge(t)}
           ${(t.subtasks_summary && Number(t.subtasks_summary.total || 0) > 0)
-            ? `<span class="pill" data-tone="${t.subtasks_summary.done === t.subtasks_summary.total ? 'ok' : ''}" title="Subtasks: ${esc(t.subtasks_summary.done)} done, ${esc(t.subtasks_summary.running || 0)} running, ${esc(t.subtasks_summary.blocked || 0)} blocked">${esc(t.subtasks_summary.done)}/${esc(t.subtasks_summary.total)} subtasks</span>`
+            ? `<span class="pill" data-tone="${t.subtasks_summary.done === t.subtasks_summary.total ? 'ok' : ''}">${esc(t.subtasks_summary.done)}/${esc(t.subtasks_summary.total)} steps</span>`
             : ''}
-          ${(t.status === 'ready' && Array.isArray(t.unmet_dependencies) && t.unmet_dependencies.length)
-            ? `<span class="pill" data-tone="warn" title="Waiting on upstream task(s): ${esc(t.unmet_dependencies.map((u) => u.id).join(', '))}">waiting on ${t.unmet_dependencies.length} dep${t.unmet_dependencies.length === 1 ? '' : 's'}</span>`
-            : ''}
-          ${t.harness ? `<span>@${esc(t.harness)}</span>` : ''}
+          ${depPill}
+          ${mode === 'engineer' && t.harness ? `<span>@${esc(t.harness)}</span>` : ''}
         </div>
-        ${previewHtml}
         <div class="task-foot" title="${esc(lastActTitle)}">
           <span>${esc(timingTxt)}</span>
           ${stalePill}
@@ -446,7 +461,13 @@ function renderBoard() {
     </section>`;
   }).join('');
   document.getElementById('board-summary').textContent = `${filtered.length} task(s)`;
-  document.getElementById('welcome-box').hidden = !(currentTasks.length === 0 && isAdmin);
+  const showCleanEmpty = currentTasks.length === 0 && isAdmin && !showArchived && !currentWorkspace;
+  document.getElementById('welcome-box').hidden = !showCleanEmpty;
+  ['today-panel', 'board-toolbar', 'mobile-col-bar', 'kanban-grid'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.hidden = showCleanEmpty;
+  });
+  onboardingUI.syncBanners(currentTasks);
 
   const staleBtn = document.getElementById('btn-stale-sweep');
   if (staleBtn) {
@@ -508,6 +529,7 @@ function renderWorkspaceFilter(workspaces) {
   if (prev && !hasPrev) opts.push(`<option value="${esc(prev)}" selected>${esc(prev)}</option>`);
   sel.innerHTML = opts.join('');
   sel.value = prev;
+  sel.hidden = opts.length <= 2 && !prev;
 }
 
 function canApproveLane(lane) {
@@ -577,7 +599,11 @@ async function openTaskDetail(taskId) {
   currentDetailTaskId = taskId;
   const d = await api('GET', `/api/tasks/${encodeURIComponent(taskId)}`);
   const t = d.task;
-  document.getElementById('td-title').textContent = `${t.id}: ${t.title}`;
+  const mode = getViewMode();
+  const tierFmt = formatTier(t.tier, mode);
+  const prioFmt = formatPriority(t.priority, mode);
+  const laneLabel = laneDisplayName(t.role, currentLanes);
+  document.getElementById('td-title').textContent = t.title;
 
   const auditRe = /^\[(Completed|Blocked|Approved|Requeued|Archived|Unarchived|stale-sweep)\b/i;
   const redactedRe = /^\[Redacted by\b/i;
@@ -605,8 +631,8 @@ async function openTaskDetail(taskId) {
         <strong>Handoff by ${esc(h.author)} (${esc(h.harness)})</strong>
         <span class="mono" style="font-size:0.72rem;color:var(--muted)">${esc(fmtAbsTime(h.created_at))}</span>
       </div>
-      <p><strong>Observation:</strong> ${renderInlineMd(esc(h.observation))}</p>
-      <p><strong>Conclusion:</strong> ${renderInlineMd(esc(h.conclusion))}</p>
+      <p><strong>Findings:</strong> ${renderInlineMd(esc(h.observation))}</p>
+      <p><strong>Recommendation:</strong> ${renderInlineMd(esc(h.conclusion))}</p>
       ${h.verification_method ? `<p><strong>Verification:</strong> ${renderInlineMd(esc(h.verification_method))}</p>` : ''}
       ${h.caveats ? `<p><strong>Caveats:</strong> ${renderInlineMd(esc(h.caveats))}</p>` : ''}
       ${h.artifacts ? `<p><strong>Artifacts:</strong> ${renderInlineMd(esc(h.artifacts))}</p>` : ''}
@@ -663,67 +689,63 @@ async function openTaskDetail(taskId) {
       </details>`
     : '';
 
-  const unmetDeps = Array.isArray(t.unmet_dependencies) ? t.unmet_dependencies : [];
-  const allDeps = Array.isArray(t.depends_on) ? t.depends_on : [];
-  const blocksList = Array.isArray(t.blocks) ? t.blocks : [];
-  const depsHtml = (allDeps.length || blocksList.length)
-    ? `<div style="display:flex;flex-wrap:wrap;align-items:center;gap:0.4rem;font-size:0.8rem">
-        ${allDeps.length ? `<strong>Depends on:</strong> ${allDeps.map((depId) => {
-          const isUnmet = unmetDeps.some((u) => u.id === depId);
-          return `<span class="pill" data-tone="${isUnmet ? 'warn' : 'ok'}">${esc(depId)}${isUnmet ? ' (open)' : ' (done)'}</span>`;
-        }).join(' ')}` : ''}
-        ${blocksList.length ? `<strong>Blocks:</strong> ${blocksList.map((bid) => `<span class="pill">${esc(bid)}</span>`).join(' ')}` : ''}
-      </div>`
+  const depsHtml = renderDependencyChips(t, currentTasks);
+  const moveLaneOpts = buildLaneSelectHtml(currentLanes, currentTasks, currentWorkers, t.role, { showUnused: true });
+  const moveLaneHtml = (!isAdvisor && t.status !== 'done' && t.status !== 'archived')
+    ? `<div style="display:flex;flex-wrap:wrap;gap:0.4rem;align-items:center;font-size:0.82rem"><strong>Department:</strong><select id="td-lane-sel" aria-label="Move to department">${moveLaneOpts}</select><button type="button" class="btn btn-sm" id="td-move-lane">Move</button></div>`
     : '';
-
-  const moveLaneOpts = currentLanes.map((ln) => `<option value="${esc(ln.name)}"${ln.name === t.role ? ' selected' : ''}>${esc(ln.name)}</option>`).join('');
-  const moveLaneHtml = (!isAdvisor && t.status !== 'done' && t.status !== 'archived' && currentLanes.length)
-    ? `<select id="td-lane-sel" aria-label="Move to lane">${moveLaneOpts}</select><button type="button" class="btn btn-sm" id="td-move-lane">Move Lane</button>`
-    : '';
+  const cleanBody = stripSetupDirective(t.body);
 
   document.getElementById('td-body').innerHTML = `
+    ${onboardingUI.renderTaskSetupBar(t)}
     ${calloutHtml}
     ${initiativesUI.renderInitiativeStrip(d)}
-    <div class="task-meta">
-      <span class="pill">${esc(t.status)}</span>
-      <span class="pill">${esc(t.role)}</span>
-      ${moveLaneHtml}
-      <span class="pill" data-tone="${tierToneOf(t.tier)}">${esc(t.tier)}</span>
-      <span>priority ${esc(t.priority)}</span>
-      ${t.repo ? `<span>repo: ${esc(t.repo)}</span>` : ''}
-      ${t.workspace ? `<span class="pill">ws: ${esc(t.workspace)}</span>` : ''}
+    <div class="td-summary-strip">
+      <span class="pill">${esc(formatStatus(t.status))}</span>
+      <span class="pill">${esc(laneLabel)}</span>
+      <span class="pill" data-tone="${esc(tierFmt.tone)}">${esc(tierFmt.label)}</span>
+      <span class="pill"${prioFmt.tone ? ` data-tone="${esc(prioFmt.tone)}"` : ''}>${esc(prioFmt.label)}</span>
+      ${t.approved_by ? `<span class="pill" data-tone="ok">Approved by ${esc(t.approved_by)}</span>` : ''}
+      ${t.workspace ? `<span class="pill">${esc(t.workspace)}</span>` : ''}
       ${t.remote_ref ? renderRemoteRefChip(t.remote_ref) : ''}
-      ${t.worker_id ? `<span>worker: ${esc(t.worker_id)}</span>` : ''}
-      ${t.approved_by ? `<span class="pill" data-tone="ok">approved by ${esc(t.approved_by)}</span>` : ''}
+      <span class="td-summary-for">For: <strong>${esc(describeAssignment(t))}</strong></span>
     </div>
     ${depsHtml}
-    <div class="timing-strip">${timingParts.join('')}</div>
-    ${t.tier === 'pair' ? `<div style="display:flex;flex-wrap:wrap;align-items:center;gap:0.45rem;font-size:0.82rem">
-      <strong>Pair:</strong>
-      <span>builder ${esc(t.builder_worker || (t.status === 'running' ? t.worker_id : '') || 'not yet')}${t.builder_harness ? ` (${esc(t.builder_harness)})` : ''}</span>
-      <span>· reviewer ${esc(t.reviewer_worker || (t.status === 'review' ? 'waiting for one' : 'not yet'))}${t.reviewer_harness ? ` (${esc(t.reviewer_harness)})` : ''}</span>
-      <span>· ${esc(describeReviewer(t.reviewer_type))}</span>
-      ${Number(t.review_round || 0) ? `<span class="pill" data-tone="warn">changes requested ${esc(t.review_round)}×</span>` : ''}
-    </div>` : ''}
-    <div style="display:flex;flex-wrap:wrap;align-items:center;gap:0.45rem;font-size:0.82rem">
-      <strong>For:</strong> <span>${esc(describeAssignment(t))}</span>
-      ${(t.status === 'ready' || t.status === 'blocked') ? `
-        <select id="td-assign-type" aria-label="Agent type">${agentTypeOptions(t.assigned_harness || '')}</select>
-        <select id="td-assign-worker" aria-label="Specific worker">${workerOptions(t.assigned_harness || '', t.assigned_worker || '')}</select>
-        <button type="button" class="btn btn-sm" id="td-assign">Reassign</button>` : ''}
-    </div>
-    ${swarmsUI.renderTaskSwarmSection(d)}
-    ${t.body ? `<div class="md-prose">${renderMarkdown(t.body)}</div>` : ''}
-    ${t.acceptance ? `<p style="margin:0;font-size:0.83rem"><strong>Acceptance:</strong> ${renderInlineMd(esc(t.acceptance))}</p>` : ''}
+    ${cleanBody ? `<div class="md-prose">${renderMarkdown(cleanBody)}</div>` : ''}
+    ${t.acceptance ? `<p style="margin:0;font-size:0.85rem"><strong>Done when:</strong> ${renderInlineMd(esc(t.acceptance))}</p>` : ''}
     ${handoffsHtml}
-    ${runsHtml}
-    ${deadEndsHtml}
-    <div style="min-inline-size:0"><strong style="font-size:0.82rem">Comments (${(d.comments || []).length})</strong><div style="display:grid;grid-template-columns:minmax(0,1fr);gap:0.45rem;margin-top:0.4rem;min-inline-size:0">${commentsHtml}</div></div>
+    <details class="eng-details" id="td-eng-details"${mode === 'engineer' ? ' open' : ''}>
+      <summary>Manage Department, Helper &amp; Engineering Details</summary>
+      <div class="eng-details-body">
+        ${moveLaneHtml}
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:0.45rem;font-size:0.82rem">
+          <strong>Helper:</strong>
+          ${(t.status === 'ready' || t.status === 'blocked') ? `
+            <select id="td-assign-type" aria-label="Agent type">${agentTypeOptions(t.assigned_harness || '')}</select>
+            <select id="td-assign-worker" aria-label="Specific worker">${workerOptions(t.assigned_harness || '', t.assigned_worker || '')}</select>
+            <button type="button" class="btn btn-sm" id="td-assign">Reassign</button>` : `<span>${esc(describeAssignment(t))}</span>`}
+        </div>
+        ${t.repo ? `<div style="font-size:0.8rem;color:var(--muted)"><strong>Repo:</strong> <code>${esc(t.repo)}</code></div>` : ''}
+        ${renderAntigravityInspectHelper(t)}
+        <div class="timing-strip">${timingParts.join('')}</div>
+        ${t.tier === 'pair' ? `<div style="display:flex;flex-wrap:wrap;align-items:center;gap:0.45rem;font-size:0.82rem">
+          <strong>Pair:</strong>
+          <span>builder ${esc(t.builder_worker || (t.status === 'running' ? t.worker_id : '') || 'not yet')}${t.builder_harness ? ` (${esc(t.builder_harness)})` : ''}</span>
+          <span>· reviewer ${esc(t.reviewer_worker || (t.status === 'review' ? 'waiting for one' : 'not yet'))}${t.reviewer_harness ? ` (${esc(t.reviewer_harness)})` : ''}</span>
+          <span>· ${esc(describeReviewer(t.reviewer_type))}</span>
+          ${Number(t.review_round || 0) ? `<span class="pill" data-tone="warn">changes requested ${esc(t.review_round)}×</span>` : ''}
+        </div>` : ''}
+        ${swarmsUI.renderTaskSwarmSection(d)}
+        ${runsHtml}
+        ${deadEndsHtml}
+      </div>
+    </details>
+    <div style="min-inline-size:0"><strong style="font-size:0.84rem">Comments (${(d.comments || []).length})</strong><div style="display:grid;grid-template-columns:minmax(0,1fr);gap:0.45rem;margin-top:0.4rem;min-inline-size:0">${commentsHtml}</div></div>
     <div class="field">
       <label for="td-comment-input">Add Comment</label>
       ${initiativesUI.renderSecretGuardBanner(d)}
       <div class="comment-compose">
-        <input id="td-comment-input" placeholder="${d.secret_input_warning?.warn ? `Do not paste secrets here — add to ${esc(d.secret_input_warning.recommended_path || '~/.config/agent-board/secrets.env')} and confirm...` : 'Write a note or guidance for workers...'}">
+        <input id="td-comment-input" placeholder="${d.secret_input_warning?.warn ? `Do not paste secrets here — add to ${esc(d.secret_input_warning.recommended_path || '~/.config/agent-board/secrets.env')} and confirm...` : 'Write a note or answer for helpers...'}">
         <button type="button" class="btn btn-primary" id="td-add-comment">Post</button>
       </div>
     </div>`;
@@ -751,9 +773,17 @@ async function openTaskDetail(taskId) {
   } else if (!needsSignoff(t.tier) || isAdmin || t.approved_by) {
     actions.push(`<button type="button" class="btn" id="td-archive">Archive</button>`);
   }
-  document.getElementById('td-foot').innerHTML = `<span class="mono" style="font-size:0.74rem;color:var(--muted)">Created by ${esc(t.created_by)}</span><div style="display:flex;gap:0.5rem;flex-wrap:wrap">${actions.join('')}</div>`;
+  document.getElementById('td-foot').innerHTML = `<div class="td-foot-meta"><span>Added by ${esc(t.created_by)}</span><button type="button" class="td-id-pill" id="td-copy-id" title="Copy task ID">${esc(t.id)}</button></div><div style="display:flex;gap:0.5rem;flex-wrap:wrap">${actions.join('')}</div>`;
+  document.getElementById('td-copy-id')?.addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(t.id); showToast(`Copied ${t.id}`); } catch (_) { showToast(t.id); }
+  });
+  document.getElementById('td-body').querySelectorAll('[data-open-task]').forEach((btn) => {
+    btn.addEventListener('click', () => openTaskDetail(btn.dataset.openTask));
+  });
   swarmsUI.bindTaskSwarmEvents(document.getElementById('td-body'), d);
   initiativesUI.bindTaskInitiativeAndSecretEvents(document.getElementById('td-body'), d);
+  onboardingUI.bindTaskSetupBar(document.getElementById('td-body'), t);
+  bindAntigravityInspectHelper(document.getElementById('td-body'), showToast);
 
   document.getElementById('td-add-comment').onclick = async () => {
     const val = document.getElementById('td-comment-input').value.trim();
@@ -802,7 +832,7 @@ async function openTaskDetail(taskId) {
     }
     document.getElementById('ap-task-id').value = taskId;
     document.getElementById('ap-token').value = '';
-    document.getElementById('ap-status').textContent = '';
+    document.getElementById('ap-status').textContent = 'Admin tokens cannot approve gate cards. Paste a human approver token, or create one with: agent-board token invite';
     document.getElementById('approve-dialog').showModal();
   });
   document.getElementById('td-assign-type')?.addEventListener('change', (ev) => {
@@ -981,8 +1011,11 @@ document.addEventListener('click', async (e) => {
 });
 
 document.getElementById('btn-help').addEventListener('click', () => {
-  document.getElementById('help-dialog').showModal();
+  recapDocsUI.openDocs('ai');
 });
+
+document.getElementById('btn-open-wizard')?.addEventListener('click', () => onboardingUI.openWizard());
+document.getElementById('btn-setup-open-wizard')?.addEventListener('click', () => onboardingUI.openWizard());
 
 document.getElementById('btn-seed-business').addEventListener('click', async () => {
   try {
@@ -1015,7 +1048,36 @@ document.querySelectorAll('[data-close]').forEach((btn) => {
 });
 
 document.getElementById('btn-refresh').addEventListener('click', refreshAll);
+document.getElementById('filter-role').addEventListener('change', renderBoard);
 document.getElementById('filter-role').addEventListener('input', renderBoard);
+document.getElementById('btn-view-mode')?.addEventListener('click', () => {
+  const next = setViewMode(getViewMode() === 'engineer' ? 'owner' : 'engineer');
+  const tpl = document.getElementById('worker-templates-details');
+  if (tpl && !tpl.dataset.userToggled) tpl.open = next === 'engineer';
+  const byokD = document.getElementById('byok-details');
+  if (byokD) byokD.open = next === 'engineer';
+  renderBoard();
+  populateAssignmentSelects();
+  syncLanesDatalist();
+  workersUI.renderWorkers(currentWorkers);
+  workersUI.renderLanes(currentLanes);
+  workersUI.renderHarnesses(currentHarnesses);
+});
+document.getElementById('worker-templates-details')?.addEventListener('toggle', (e) => {
+  e.currentTarget.dataset.userToggled = '1';
+});
+document.getElementById('workers-tbody')?.addEventListener('click', (e) => {
+  if (e.target.closest('#btn-workers-empty-wizard')) onboardingUI.openWizard();
+  else if (e.target.closest('#btn-workers-empty-add')) document.getElementById('btn-add-worker')?.click();
+});
+document.getElementById('nt-role')?.addEventListener('change', (e) => {
+  const custom = document.getElementById('nt-role-custom');
+  if (!custom) return;
+  const isCustom = e.target.value === '__custom__';
+  custom.hidden = !isCustom;
+  custom.required = isCustom;
+  if (isCustom) custom.focus();
+});
 document.getElementById('filter-workspace')?.addEventListener('change', (e) => {
   currentWorkspace = e.target.value;
   refreshAll();
@@ -1041,47 +1103,8 @@ document.getElementById('auth-form').addEventListener('submit', async (e) => {
   await refreshAll(true);
 });
 
-document.getElementById('btn-standup').addEventListener('click', async () => {
-  const dlg = document.getElementById('standup-dialog');
-  const body = document.getElementById('standup-body');
-  body.textContent = 'Loading standup digest...';
-  dlg.showModal();
-  try {
-    const standupUrl = `/api/standup?hours=24${currentWorkspace ? `&workspace=${encodeURIComponent(currentWorkspace)}` : ''}`;
-    const s = await api('GET', standupUrl);
-    const c = s.counts;
-    const w = s.workers;
-    const listHtml = (items, empty, mode = '') => items.length
-      ? `<ul style="margin:0.35rem 0 0;padding-inline-start:1.2rem;display:grid;gap:0.3rem">${items.map((t) => {
-          const tone = t.stale_level && t.stale_level !== 'ok' ? ` data-tone="${esc(t.stale_level)}"` : '';
-          let ageBadge = '';
-          if (mode === 'review') {
-            ageBadge = ` <span class="pill"${tone} title="Last activity: ${esc(fmtAbsTime(t.last_activity_at))}">in review ${esc(fmtCompactAge(t.in_status_sec))}</span>`;
-          } else if (mode === 'blocked') {
-            ageBadge = ` <span class="pill"${tone} title="Last activity: ${esc(fmtAbsTime(t.last_activity_at))}">idle ${esc(t.days_idle ?? 0)}d</span>`;
-          } else if (t.days_idle != null && t.stale_level && t.stale_level !== 'ok') {
-            ageBadge = ` <span class="pill"${tone}>idle ${esc(t.days_idle)}d</span>`;
-          }
-          return `<li><code>${esc(t.id)}</code> <span class="pill">${esc(t.role)}</span> ${esc(t.title)}${ageBadge}</li>`;
-        }).join('')}</ul>`
-      : `<p class="desc" style="margin-block-start:0.25rem">${empty}</p>`;
-    body.innerHTML = `
-      <div style="display:flex;flex-wrap:wrap;gap:0.4rem">
-        <span class="pill">Ready ${c.ready}</span>
-        <span class="pill" data-tone="${c.running ? 'ok' : ''}">Running ${c.running}</span>
-        <span class="pill" data-tone="${c.review ? 'warn' : ''}">Review ${c.review}</span>
-        <span class="pill" data-tone="${c.blocked ? 'danger' : ''}">Blocked ${c.blocked}</span>
-        <span class="pill">Done ${c.done}</span>
-        <span class="pill">Archived ${c.archived ?? 0}</span>
-        <span class="pill" style="margin-inline-start:auto">Workers ${w.online}/${w.total} online</span>
-      </div>
-      <div><strong>Completed (last ${s.window_hours}h): ${s.completed_recent.length}</strong>${listHtml(s.completed_recent, 'No tasks completed in this window.')}</div>
-      <div><strong>Awaiting Review: ${s.in_review.length}</strong>${listHtml(s.in_review, 'Nothing awaiting review.', 'review')}</div>
-      <div><strong>Blocked: ${s.blocked.length}</strong>${listHtml(s.blocked, 'No blocked tasks.', 'blocked')}</div>
-    `;
-  } catch (err) {
-    body.textContent = `Error loading standup: ${err.message}`;
-  }
+document.getElementById('btn-standup').addEventListener('click', () => {
+  recapDocsUI.openRecap(24);
 });
 
 document.getElementById('btn-signout').addEventListener('click', () => {
@@ -1091,14 +1114,24 @@ document.getElementById('btn-signout').addEventListener('click', () => {
   pwaUI.clearOfflineCache();
   document.getElementById('token-input').value = '';
   syncSignoutBtn();
+  setAuthUiState(true);
   showToast('Signed out — token cleared');
   refreshAll();
+});
+
+document.getElementById('btn-welcome-new-task')?.addEventListener('click', () => {
+  document.getElementById('btn-new-task').click();
 });
 
 document.getElementById('btn-new-task').addEventListener('click', () => {
   document.getElementById('nt-status').textContent = '';
   const ntWs = document.getElementById('nt-workspace');
   if (ntWs && !ntWs.value && currentWorkspace) ntWs.value = currentWorkspace;
+  const ntCustom = document.getElementById('nt-role-custom');
+  if (ntCustom) { ntCustom.hidden = true; ntCustom.required = false; ntCustom.value = ''; }
+  const ntEng = document.getElementById('nt-eng-details');
+  if (ntEng) ntEng.open = getViewMode() === 'engineer';
+  syncLanesDatalist();
   populateAssignmentSelects();
   syncReviewerField();
   document.getElementById('new-task-dialog').showModal();
@@ -1148,11 +1181,15 @@ document.getElementById('btn-today-more').addEventListener('click', () => {
 document.getElementById('new-task-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const fd = new FormData(e.target);
+  let roleVal = String(fd.get('role') || 'general').trim();
+  if (roleVal === '__custom__') {
+    roleVal = (document.getElementById('nt-role-custom')?.value || '').trim().toLowerCase() || 'general';
+  }
   const depsRaw = String(fd.get('depends_on') || '').split(',').map((s) => s.trim()).filter(Boolean);
   const parentIdVal = String(fd.get('parent_id') || '').trim();
   const payload = {
     title: fd.get('title'),
-    role: fd.get('role'),
+    role: roleVal,
     tier: fd.get('tier'),
     priority: Number(fd.get('priority') || 1),
     repo: fd.get('repo'),
@@ -1244,15 +1281,7 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
-document.querySelectorAll('button[data-doc-tab]').forEach((btn) => {
-  btn.addEventListener('click', () => {
-    const target = btn.dataset.docTab;
-    document.querySelectorAll('button[data-doc-tab]').forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
-    ['workflow', 'agents', 'security', 'shortcuts'].forEach((name) => {
-      document.getElementById(`doc-${name}`).hidden = name !== target;
-    });
-  });
-});
+// Help dialog tabs managed by recap-docs.js
 
 // Stale Card Maintenance modal
 document.getElementById('btn-stale-sweep').addEventListener('click', async () => {
@@ -1315,7 +1344,16 @@ const deliverablesUI = initDeliverables({
 });
 const initiativesUI = initInitiatives({ api, esc, showToast, refreshAll, openTaskDetail, getIsAdmin: () => isAdmin });
 const playbooksUI = initPlaybooks({
-  api, esc, showToast, refreshAll, openTaskDetail, getIsAdmin: () => isAdmin, getIsAdvisor: () => isAdvisor,
+  api, esc, showToast, refreshAll, openTaskDetail,
+  getIsAdmin: () => isAdmin,
+  getIsAdvisor: () => isAdvisor,
+  laneDisplayName,
+  buildLaneSelectHtml,
+  formatTier,
+  getViewMode,
+  getCurrentLanes: () => currentLanes,
+  getCurrentTasks: () => currentTasks,
+  getCurrentWorkers: () => currentWorkers,
 });
 let workersUI;
 const tokensUI = initTokensUI({
@@ -1353,10 +1391,35 @@ workersUI = initWorkersUI({
   revokeTokenByPrefix: (p) => tokensUI.revokeTokenByPrefix(p),
   renderSwarmTierBadge: (s) => swarmsUI.renderTierBadge(s),
 });
+const byokUI = initByok({
+  showToast,
+  getPublicUrl: () => publicUrl,
+  renderLanePicker,
+  getLanePickerValues,
+  switchTab,
+});
+const onboardingUI = initOnboarding({
+  api, showToast, refreshAll, switchTab,
+  getIsAdmin: () => isAdmin,
+  getHarnessCatalog,
+  openAddWorkerDialog: (opts) => tokensUI.openAddWorkerDialog(opts),
+  openInviteDialog: (opts) => tokensUI.openInviteDialog(opts),
+  renderByokCard: (list) => byokUI.renderByokCard(list),
+  openByokSection: (prov) => byokUI.openByokSection(prov),
+});
+const recapDocsUI = initRecapAndDocs({
+  api, showToast, openTaskDetail,
+  getCurrentLanes: () => currentLanes,
+  getWorkspace: () => currentWorkspace,
+  getViewMode,
+  openWizard: () => onboardingUI.openWizard(),
+});
+applyViewMode(getViewMode());
 tokensUI.populateAwAgentSelect();
 workersUI.populateWorkerHarnessSelects();
 syncAllLanePickers();
 workersUI.updateSetupSnippets();
+byokUI.renderByokCard();
 {
   const m = location.hash.match(/^#invite=(abi_[A-Za-z0-9_-]+)$/);
   if (m) {

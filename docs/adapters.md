@@ -25,7 +25,7 @@ When `scripts/agent-worker.sh` claims a task, it exports:
 `agent-board` includes built-in harness definitions (seeded in SQLite `harnesses`) and shell adapters in `adapters/`:
 
 - **CLI pull-workers:** `claude` (`adapters/claude.sh`), `agy` (`adapters/agy.sh`), `codex` (`adapters/codex.sh`), `aider` (`adapters/aider.sh`), `opencode` (`adapters/opencode.sh`), `grok` (`adapters/grok.sh`), `muse` (`adapters/muse.sh`), `openclaw` (`adapters/custom.sh` with `openclaw`), `hermes` (`adapters/custom.sh` with `hermes`), and `custom` (`adapters/custom.sh`).
-- **GUI / IDE MCP agents:** `claude-gui`, `cursor`, `windsurf`, `cline`, `copilot-ide`, `agy-ide`, and `t3-code` (T3 Code GUI/orchestrator via local stdio or Streamable HTTP `/mcp`).
+- **GUI / IDE MCP agents:** `claude-gui`, `cursor`, `windsurf`, `cline`, `copilot-ide`, `agy-ide` (Antigravity desktop App, `agy --hub` browser workspace on `localhost:4400`, and `agy agentview` persistent split-terminal cockpit), and `t3-code` (T3 Code GUI/orchestrator via local stdio or Streamable HTTP `/mcp`).
 - **Cloud / hosted MCP agents:** `claude-duet`, `devin`, `codex-web`, `copilot-cloud`, and `grokbot` (Grok Bot cloud VM connecting over HTTPS `/mcp` with a scoped Bearer token).
 
 ## Model Tiers (`*_MODEL_{FAST,STANDARD,DEEP}`) & Thinking Effort
@@ -42,7 +42,24 @@ The built-in CLI adapters (`agy.sh`, `claude.sh`, `codex.sh`, `aider.sh`, `openc
    - `OPENCODE_MODEL_FAST`, `OPENCODE_MODEL_STANDARD`, `OPENCODE_MODEL_DEEP`
    - `GROK_MODEL_FAST`, `GROK_MODEL_STANDARD`, `GROK_MODEL_DEEP`
 
-`adapters/agy.sh` and `adapters/grok.sh` also map `EFFECTIVE_THINKING_LEVEL` / `CARD_THINKING_LEVEL` (`low`, `medium`, `high`) to `--effort` (or `$GROK_EFFORT_FLAG`) when `*_EFFORT` is `auto` or unset, and enforce a bounded execution timeout (`AGY_TIMEOUT_SEC` / `GROK_TIMEOUT_SEC`, default `1500`s). In `adapters/agy.sh`, `CARD_THINKING_LEVEL` only appends `--effort` when an explicit model is configured or `AGY_ALLOW_EFFORT=1`; if the CLI rejects `--effort` (older/unsupported model builds), `agy.sh` automatically retries once without `--effort`.
+`adapters/agy.sh` and `adapters/grok.sh` also map `EFFECTIVE_THINKING_LEVEL` / `CARD_THINKING_LEVEL` (`low`, `medium`, `high`) to `--effort` (or `$GROK_EFFORT_FLAG`) when `*_EFFORT` is `auto` or unset, and enforce a bounded execution timeout (`AGY_TIMEOUT_SEC` / `GROK_TIMEOUT_SEC`, default `1500`s). In `adapters/agy.sh`:
+
+- `CARD_THINKING_LEVEL` only appends `--effort` when an explicit model is configured or `AGY_ALLOW_EFFORT=1`; if the CLI rejects `--effort` (older/unsupported model builds), `agy.sh` automatically retries once without `--effort`.
+- Optional `AGY_SERVER_MODE` controls interaction with the persistent Antigravity CLI server (`agy server` / `agy agentview`, CLI v1.6.1+):
+  - `auto` (default, unset): passes no server flag (backwards-compatible).
+  - `isolated`: passes `--no-server` so unattended pull-workers stay separate from your interactive `agy agentview` session list.
+  - `shared`: opt-in `--server` so engineers can watch live runs inside `agy agentview` when supported.
+  - If the installed `agy` build rejects `--no-server`/`--server` (unknown, unsupported, or incompatible with `-p`), `agy.sh` logs a warning and retries cleanly without the flag.
+
+### Three Antigravity Modes (Google AI Pro / Ultra)
+
+Antigravity CLI v1.6.1+/v1.6.2+ separates headless worker runs from interactive cockpits (`--hub` is incompatible with `-p`, `--effort`, and `--server`/`--no-server`):
+
+- **Background pull-worker (`agy-headless` via `adapters/agy.sh`):** Claims ready cards unattended, works in isolated `--worktree` branches, and posts handoffs back to `agent-board`.
+- **Browser workspace (`agy --hub`):** Serves Antigravity's visual workspace at `http://localhost:4400` on headless Linux/WSL for side-by-side diff review (connect remotely via `ssh -L 4400:localhost:4400 <host>` or `--remote-control`) paired with local `agent-board-mcp`.
+- **Persistent split-terminal cockpit (`agy agentview` + `agy server`):** Run `agy agentview --needs-you` to triage parallel sessions across repos (survives `/detach` and SSH drops) or `agy agentview --remote-agent` to monitor cloud runs, paired with local `agent-board-mcp`.
+
+Run `agent-board doctor` to verify your installed `agy` version (`>= 1.6.1` for `agentview`, `>= 1.6.2` for `--hub`).
 
 ## Per-Card Git Worktree Isolation (`--worktree`)
 

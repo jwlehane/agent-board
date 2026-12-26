@@ -3,9 +3,10 @@
 import {
   esc, fmtDur, fmtCompactAge, fmtAbsTime, tierToneOf, renderWorkerMetaPills, buildHarnessOptgroups,
 } from '/ui-utils.js';
+import { laneDisplayName, formatTier, getViewMode } from '/card-ui.js';
 
 const TOKEN_SYSTEM_HARNESSES = new Set(['', 'web-ui', 'cli', 'generic']);
-const TYPE_LABELS = { cli: 'CLI', gui: 'GUI / IDE', cloud: 'Cloud' };
+const TYPE_LABELS = { cli: 'Background', gui: 'Desktop', cloud: 'Phone & Web' };
 
 const workerStatusBadge = (w) => {
   if (w.online) return { label: `Live (${w.status || 'idle'})`, tone: 'ok' };
@@ -61,8 +62,14 @@ export function initWorkersUI(deps) {
     const isHttps = liveBase.startsWith('https://');
     const httpsPill = $('setup-https-pill');
     if (httpsPill) {
-      httpsPill.textContent = isHttps ? 'HTTPS Ready (Cloud MCP ok)' : 'Private HTTP (LAN / Tailnet)';
+      httpsPill.textContent = isHttps ? 'HTTPS Ready (Phone & Web OK)' : 'Private HTTP (LAN / Tailnet)';
       httpsPill.dataset.tone = isHttps ? 'ok' : 'warn';
+    }
+    const statusNote = $('setup-status-note');
+    if (statusNote) {
+      statusNote.textContent = isHttps
+        ? 'Your board has HTTPS enabled — phone and cloud assistants (Claude Duet, ChatGPT Web, Dot, Grok Bot) can connect right away using the /mcp URL below.'
+        : 'Right now this board is private on your local/Tailscale network. That is already enough for your browser and background workers. Only complete Step 1 below if you want hosted phone/web assistants (Claude Duet, ChatGPT Web, Dot, Grok Bot) to connect.';
     }
     if ($('setup-url-pill')) $('setup-url-pill').textContent = `URL: ${liveBase}`;
     if ($('setup-mcp-pill')) $('setup-mcp-pill').textContent = `MCP: ${liveBase}/mcp`;
@@ -168,11 +175,16 @@ Authorization: Bearer abt_<your-scoped-token>`;
     const filtered = workerTypeFilter === 'all' ? unified : unified.filter((u) => (u.agent_type || 'cli') === workerTypeFilter);
     const tbody = $('workers-tbody');
     if (!filtered.length) {
-      tbody.innerHTML = `<tr class="empty-row"><td colspan="7" style="color:var(--muted);text-align:center;padding:1rem">${unified.length ? 'No fleet entries match the selected type filter.' : 'No workers or MCP agents connected yet. Click "+ Add Worker / Connect Agent" to onboard your first machine or agent.'}</td></tr>`;
+      tbody.innerHTML = unified.length
+        ? `<tr class="empty-row"><td colspan="7" style="color:var(--muted);text-align:center;padding:1rem">No helpers match this filter.</td></tr>`
+        : `<tr class="empty-row"><td colspan="7"><div class="empty-cta"><p class="desc" style="margin:0">No AI helpers connected yet. Start from the accounts you already pay for, or connect a single tool.</p><div style="display:flex;gap:0.5rem;flex-wrap:wrap;justify-content:center"><button type="button" class="btn btn-sm btn-primary" id="btn-workers-empty-wizard">Launch Setup Wizard</button><button type="button" class="btn btn-sm" id="btn-workers-empty-add">+ Connect AI Helper</button></div></div></td></tr>`;
       return;
     }
+    const lanes = getCurrentLanes();
+    const mode = getViewMode();
     tbody.innerHTML = filtered.map((u) => {
-      const rolesTxt = (u.roles || []).join(', '), fbTxt = (u.fallbacks || []).length ? ` -> ${u.fallbacks.join(', ')}` : '';
+      const rolesTxt = (u.roles || []).map((r) => (r === '*' ? 'All departments' : laneDisplayName(r, lanes))).join(', ');
+      const fbTxt = (u.fallbacks || []).length ? ` → ${u.fallbacks.map((r) => laneDisplayName(r, lanes)).join(', ')}` : '';
       let controls = '—';
       if (isAdmin && u.kind === 'worker') {
         const w = u.raw;
@@ -181,7 +193,8 @@ Authorization: Bearer abt_<your-scoped-token>`;
         const t = u.raw;
         controls = `<div style="display:flex;gap:0.35rem;flex-wrap:wrap"><button type="button" class="btn btn-sm" data-edit-token="${esc(t.prefix)}">Permissions</button><button type="button" class="btn btn-sm btn-danger" data-revoke-prefix="${esc(t.prefix)}">Revoke</button></div>`;
       }
-      return `<tr><th scope="row"><strong>${esc(u.id)}</strong><br><span class="mono" style="font-size:0.72rem;color:var(--muted)">${esc(u.subtitle)}</span>${u.metaPills}</th><td data-label="Status"><span class="pill" data-tone="${esc(u.statusBadge.tone)}"><span class="dot"></span>${esc(u.statusBadge.label)}</span></td><td data-label="Type &amp; Harness"><span class="pill">${esc(TYPE_LABELS[u.agent_type] || u.agent_type)}</span> <span class="mono">${esc(u.harness)}</span></td><td data-label="Lanes" class="mono">${esc(rolesTxt + fbTxt)}</td><td data-label="Seen &amp; Activity"><span class="mono" style="font-size:0.74rem;color:var(--muted)">${esc(u.seenText)}</span><br>${u.activityHtml}</td><td data-label="RAM" class="mono">${u.memText}</td><td class="cell-actions">${controls}</td></tr>`;
+      const subHtml = mode === 'engineer' ? `<br><span class="mono" style="font-size:0.72rem;color:var(--muted)">${esc(u.subtitle)}</span>${u.metaPills}` : '';
+      return `<tr><th scope="row"><strong>${esc(u.id)}</strong>${subHtml}</th><td data-label="Status"><span class="pill" data-tone="${esc(u.statusBadge.tone)}"><span class="dot"></span>${esc(u.statusBadge.label)}</span></td><td data-label="Type"><span class="pill">${esc(TYPE_LABELS[u.agent_type] || u.agent_type)}</span> <span class="mono" style="font-size:0.76rem">${esc(u.harness)}</span></td><td data-label="Departments">${esc(rolesTxt + fbTxt)}</td><td data-label="Activity"><span style="font-size:0.74rem;color:var(--muted)">${esc(u.seenText)}</span><br>${u.activityHtml}</td><td data-label="RAM" class="mono eng-col">${u.memText}</td><td class="cell-actions">${controls}</td></tr>`;
     }).join('');
   }
 
@@ -197,23 +210,27 @@ Authorization: Bearer abt_<your-scoped-token>`;
       return;
     }
     const isAdmin = getIsAdmin();
+    const mode = getViewMode();
     tbody.innerHTML = list.map((ln) => {
       const safeColor = /^#[0-9a-fA-F]{3,8}$/.test(ln.color || '') ? ln.color : '';
       const swatch = safeColor ? `<span class="lane-swatch" style="background:${safeColor}"></span>` : '';
+      const display = ln.display_name || laneDisplayName(ln.name, list);
+      const tierFmt = formatTier(ln.default_tier, mode);
       const aliasesHtml = (ln.aliases || []).length ? ln.aliases.map((a) => `<span class="pill">${esc(a)}</span>`).join(' ') : '<span style="color:var(--muted)">—</span>';
       const actions = isAdmin ? `<div style="display:flex;gap:0.3rem;flex-wrap:wrap"><button type="button" class="btn btn-sm" data-edit-lane="${esc(ln.name)}">Edit</button><button type="button" class="btn btn-sm btn-danger" data-delete-lane="${esc(ln.name)}">Delete</button></div>` : '—';
       const cov = Array.isArray(ln.covering_workers) ? ln.covering_workers : [];
-      const covPills = cov.slice(0, 3).map((c) => `<span class="pill" data-tone="${c.wildcard ? '' : 'ok'}" title="${c.wildcard ? 'Matches all lanes via wildcard (*)' : 'Dedicated lane worker/agent'}">${esc(c.id)}${c.wildcard ? ' (*)' : ''}</span>`).join(' ');
+      const covPills = cov.slice(0, 3).map((c) => `<span class="pill" data-tone="${c.wildcard ? '' : 'ok'}" title="${c.wildcard ? 'Matches all departments (*)' : 'Dedicated helper'}">${esc(c.id)}${c.wildcard ? ' (*)' : ''}</span>`).join(' ');
       const extraCov = cov.length > 3 ? ` <span class="pill">+${cov.length - 3}</span>` : '';
       const coverage = ln.uncovered
-        ? `<span class="pill" data-tone="warn" title="Ready cards here, but no online worker lists this lane">${esc(ln.ready_cards)} ready · no worker online</span>`
-        : `<span class="mono">${esc(ln.ready_cards ?? 0)} ready</span>${cov.length ? `<div class="telemetry-pills">${covPills}${extraCov}</div>` : ` <span class="mono" style="color:var(--muted)">(${esc(ln.online_workers ?? 0)} online)</span>`}`;
+        ? `<span class="pill" data-tone="warn" title="Ready tasks here, but no online helper covers this department">${esc(ln.ready_cards)} ready · needs helper</span>`
+        : `<span>${esc(ln.ready_cards ?? 0)} ready</span>${cov.length ? `<div class="telemetry-pills">${covPills}${extraCov}</div>` : ` <span style="color:var(--muted)">(${esc(ln.online_workers ?? 0)} online)</span>`}`;
+      const slugSub = display.toLowerCase() !== String(ln.name).toLowerCase() ? `<br><span class="mono eng-col" style="font-size:0.72rem;color:var(--muted)">${esc(ln.name)}</span>` : '';
       return `<tr>
-        <th scope="row">${swatch}<strong>${esc(ln.name)}</strong>${ln.display_name && ln.display_name !== ln.name ? `<br><span style="font-size:0.72rem;color:var(--muted)">${esc(ln.display_name)}</span>` : ''}</th>
+        <th scope="row">${swatch}<strong>${esc(display)}</strong>${slugSub}</th>
         <td data-label="Coverage">${coverage}</td>
-        <td data-label="Aliases">${aliasesHtml}</td>
-        <td data-label="Default Tier"><span class="pill" data-tone="${tierToneOf(ln.default_tier)}">${esc(ln.default_tier)}</span></td>
-        <td data-label="Min RAM" class="mono">${esc(ln.min_mem_mb ?? 512)} MiB</td>
+        <td data-label="Aliases" class="eng-col">${aliasesHtml}</td>
+        <td data-label="Default Approval"><span class="pill" data-tone="${esc(tierFmt.tone)}">${esc(tierFmt.label)}</span></td>
+        <td data-label="Min RAM" class="mono eng-col">${esc(ln.min_mem_mb ?? 512)} MiB</td>
         <td data-label="Description" style="font-size:0.78rem;color:var(--muted)">${esc(ln.description || '—')}</td>
         <td class="cell-actions">${actions}</td>
       </tr>`;
@@ -236,15 +253,19 @@ Authorization: Bearer abt_<your-scoped-token>`;
       toggleBtn.textContent = showAllHarnesses ? `Show active only (${activeList.length})` : `Show all ${catalog.length} templates`;
     }
     const list = (!showAllHarnesses && activeList.length > 0) ? activeList : catalog;
+    const tplDetails = $('worker-templates-details');
+    if (tplDetails && !tplDetails.dataset.userToggled) {
+      tplDetails.open = getViewMode() === 'engineer';
+    }
     const isAdmin = getIsAdmin();
     tbody.innerHTML = list.map((h) => {
       const actions = isAdmin ? `<div style="display:flex;gap:0.3rem;flex-wrap:wrap"><button type="button" class="btn btn-sm" data-edit-harness="${esc(h.id)}">Edit</button>${h.builtin ? '' : `<button type="button" class="btn btn-sm btn-danger" data-delete-harness="${esc(h.id)}">Delete</button>`}</div>` : '—';
       return `<tr>
         <th scope="row" class="mono"><strong>${esc(h.id)}</strong>${h.builtin ? ' <span class="pill" style="font-size:0.64rem">built-in</span>' : ''}</th>
         <td data-label="Name">${esc(h.name)}</td>
-        <td data-label="Online / Waiting">${h.waiting && !h.online ? `<span class="pill" data-tone="warn" title="Cards are waiting for this agent type but none is online">0 online · ${esc(h.waiting)} waiting</span>` : `<span class="mono">${esc(h.online || 0)} online${h.waiting ? ` · ${esc(h.waiting)} waiting` : ''}</span>`}</td>
+        <td data-label="Online / Waiting">${h.waiting && !h.online ? `<span class="pill" data-tone="warn" title="Cards are waiting for this helper type but none is online">0 online · ${esc(h.waiting)} waiting</span>` : `<span class="mono">${esc(h.online || 0)} online${h.waiting ? ` · ${esc(h.waiting)} waiting` : ''}</span>`}</td>
         <td data-label="Type"><span class="pill">${esc(TYPE_LABELS[h.type] || h.type)}</span></td>
-        <td data-label="Adapter / Cmd" class="mono">${esc(h.adapter || 'custom')}${h.default_cmd ? `<br><span style="font-size:0.72rem;color:var(--muted)">${esc(h.default_cmd)}</span>` : ''}</td>
+        <td data-label="Adapter / Cmd" class="mono eng-col">${esc(h.adapter || 'custom')}${h.default_cmd ? `<br><span style="font-size:0.72rem;color:var(--muted)">${esc(h.default_cmd)}</span>` : ''}</td>
         <td data-label="Description" style="font-size:0.78rem;color:var(--muted)">${esc(h.desc || '—')}</td>
         <td class="cell-actions">${actions}</td>
       </tr>`;
@@ -260,8 +281,11 @@ Authorization: Bearer abt_<your-scoped-token>`;
       return;
     }
     const isAdmin = getIsAdmin();
+    const lanes = getCurrentLanes();
+    const mode = getViewMode();
     tbody.innerHTML = currentSchedules.map((s) => {
-      const tierBadge = renderSwarmTierBadge(s);
+      const tierFmt = formatTier(s.tier, mode);
+      const tierBadge = mode === 'engineer' ? renderSwarmTierBadge(s) : '';
       const actions = isAdmin ? `<div style="display:flex;gap:0.35rem;flex-wrap:wrap">
         <button type="button" class="btn btn-sm btn-primary" data-run-schedule="${esc(s.id)}">Run Now</button>
         <button type="button" class="btn btn-sm" data-edit-schedule="${esc(s.id)}">Edit</button>
@@ -270,9 +294,9 @@ Authorization: Bearer abt_<your-scoped-token>`;
       </div>` : '—';
       return `<tr>
         <th scope="row"><strong>${esc(s.name)}</strong><br><span style="font-size:0.72rem;color:var(--muted)">${esc(s.title_template)}</span></th>
-        <td data-label="Cadence" class="mono">${esc(s.cadence)}</td>
-        <td data-label="Lane &amp; Tier"><span class="pill">${esc(s.role)}</span> <span class="pill" data-tone="${tierToneOf(s.tier)}">${esc(s.tier)}</span>${tierBadge ? ` ${tierBadge}` : ''}</td>
-        <td data-label="Next Run" class="mono">${esc(fmtAbsTime(s.next_run_at))}</td>
+        <td data-label="Schedule" class="mono">${esc(s.cadence)}</td>
+        <td data-label="Department &amp; Approval"><span class="pill">${esc(laneDisplayName(s.role, lanes))}</span> <span class="pill" data-tone="${esc(tierFmt.tone)}">${esc(tierFmt.label)}</span>${tierBadge ? ` ${tierBadge}` : ''}</td>
+        <td data-label="Next Run">${esc(fmtAbsTime(s.next_run_at))}</td>
         <td data-label="Status"><span class="pill" data-tone="${s.enabled ? 'ok' : 'warn'}">${s.enabled ? 'active' : 'paused'}</span></td>
         <td class="cell-actions">${actions}</td>
       </tr>`;
