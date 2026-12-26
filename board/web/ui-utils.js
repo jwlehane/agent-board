@@ -191,9 +191,30 @@ export function parseLaneList(raw) {
   return String(raw || '').split(',').map((s) => s.trim()).filter(Boolean);
 }
 
-export function renderWorkerMetaPills(meta) {
+export function compareSemver(a, b) {
+  const parse = (v) => String(v || '').trim().replace(/^v/i, '').split(/[-+]/)[0]
+    .split('.').map((p) => { const m = p.match(/^(\d+)/); return m ? Number(m[1]) : 0; });
+  const pa = parse(a);
+  const pb = parse(b);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i += 1) {
+    const da = pa[i] || 0;
+    const db = pb[i] || 0;
+    if (da !== db) return da < db ? -1 : 1;
+  }
+  return 0;
+}
+
+export function renderWorkerMetaPills(meta, serverVersion = '') {
   if (!meta || typeof meta !== 'object') return '';
   const pills = [];
+  if (meta.worker_version) {
+    const wv = String(meta.worker_version).replace(/^v/i, '');
+    const behind = serverVersion && compareSemver(wv, serverVersion) < 0;
+    pills.push(behind
+      ? `<span class="pill" data-tone="warn" title="Worker v${esc(wv)} is behind board v${esc(String(serverVersion).replace(/^v/i, ''))} — run 'agent-board update --tagged' on this host">v${esc(wv)} · update</span>`
+      : `<span class="pill" data-tone="ok" title="Worker code version">v${esc(wv)}</span>`);
+  }
   if (meta.cgroup_version != null) {
     pills.push(`<span class="pill" data-tone="${Number(meta.cgroup_version) >= 2 ? 'ok' : ''}" title="Host cgroup hierarchy">cg v${esc(meta.cgroup_version)}</span>`);
   }

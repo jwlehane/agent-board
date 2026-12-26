@@ -203,7 +203,7 @@ class TestOnboardingAndByokV120(unittest.TestCase):
         self.assertEqual(code, 403)
         code, _ = self._req("POST", "/api/demo/clear", {"scope": "demo"}, token=self.worker_tok)
         self.assertEqual(code, 403)
-        self.assertEqual(__version__, "1.2.0")
+        self.assertEqual(__version__, "1.3.0")
 
         for asset in ("/onboarding.js", "/byok.js", "/onboarding.css", "/card-ui.js", "/cards.css", "/recap-docs.js", "/sw.js"):
             with urlopen(f"{self.base_url}{asset}", timeout=5) as resp:
@@ -216,7 +216,7 @@ class TestOnboardingAndByokV120(unittest.TestCase):
                     self.assertIn("/card-ui.js", text)
                     self.assertIn("/cards.css", text)
                     self.assertIn("/recap-docs.js", text)
-                    self.assertIn("CACHE_VERSION = 10", text)
+                    self.assertIn("CACHE_VERSION = 11", text)
 
 
 if __name__ == "__main__":

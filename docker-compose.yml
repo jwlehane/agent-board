@@ -1,0 +1,26 @@
+# Quick start:
+#   docker compose up -d
+# Update later:
+#   docker compose pull && docker compose up -d
+services:
+  agent-board:
+    image: ghcr.io/jwlehane/agent-board:latest
+    # Uncomment to build locally instead of pulling from GHCR:
+    # build: .
+    container_name: agent-board
+    restart: unless-stopped
+    ports:
+      - "8731:8731"
+    environment:
+      AGENT_BOARD_HOST: "0.0.0.0"
+      AGENT_BOARD_PORT: "8731"
+      AGENT_BOARD_DB: "/data/board.db"
+      AGENT_BOARD_TOKENS: "/data/tokens.json"
+      AGENT_BOARD_INSTALL_MODE: "docker"
+      # Set your HTTPS URL when behind a reverse proxy or tunnel:
+      # AGENT_BOARD_PUBLIC_URL: "https://board.example.com"
+    volumes:
+      - agent_board_data:/data
+
+volumes:
+  agent_board_data:

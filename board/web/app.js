@@ -92,6 +92,8 @@ let archiveLimit = 15;
 let showArchived = false;
 let showInitiativesOnly = false;
 let archiveDays = 7;
+let serverVersion = '';
+let lastUpdateInfo = null;
 
 function showToast(msg) {
   const el = document.getElementById('toast');
@@ -908,6 +910,8 @@ async function refreshAll(surfaceError = false) {
     const newSwarmBtn = document.getElementById('btn-new-swarm');
     if (newSwarmBtn) newSwarmBtn.hidden = isAdvisor;
     publicUrl = me.public_url || window.location.origin;
+    serverVersion = String(me.version || '');
+    lastUpdateInfo = me.update || null;
     workersUI.updateSetupSnippets();
     archiveDays = me.archive_days ?? 7;
     const policyPill = document.getElementById('archive-policy-pill');
@@ -926,7 +930,6 @@ async function refreshAll(surfaceError = false) {
     const updatePill = document.getElementById('update-pill');
     if (me.update && me.update.update_available) {
       updatePill.textContent = `Update ${me.update.latest} available`;
-      updatePill.href = /^https?:\/\//i.test(me.update.url || '') ? me.update.url : '#';
       updatePill.hidden = false;
     } else {
       updatePill.hidden = true;
@@ -1373,6 +1376,7 @@ workersUI = initWorkersUI({
   api, showToast, refreshAll,
   getIsAdmin: () => isAdmin,
   getPublicUrl: () => publicUrl,
+  getServerVersion: () => serverVersion,
   getHarnessCatalog,
   getCurrentLanes: () => currentLanes,
   setCurrentLanes: (l) => { currentLanes = l; },
@@ -1413,6 +1417,9 @@ const recapDocsUI = initRecapAndDocs({
   getWorkspace: () => currentWorkspace,
   getViewMode,
   openWizard: () => onboardingUI.openWizard(),
+});
+document.getElementById('update-pill')?.addEventListener('click', () => {
+  if (lastUpdateInfo) recapDocsUI.openUpdateDialog(lastUpdateInfo);
 });
 applyViewMode(getViewMode());
 tokensUI.populateAwAgentSelect();

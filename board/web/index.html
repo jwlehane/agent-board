@@ -30,7 +30,7 @@
         <h1>Agent Board</h1>
         <p id="subtitle">Your Shared Desk for AI Helpers — You Stay in Charge</p>
       </div>
-      <a id="update-pill" class="pill" data-tone="warn" hidden target="_blank" rel="noopener" style="text-decoration:none" title="Run 'agent-board update' on your server to upgrade"></a>
+      <button type="button" id="update-pill" class="pill" data-tone="warn" hidden title="See what's new and how to update"></button>
       <nav class="tabs" role="tablist" aria-label="Main views">
         <button type="button" class="tab-btn" role="tab" data-tab="board" aria-selected="true">Board</button>
         <button type="button" class="tab-btn" role="tab" data-tab="workers" aria-selected="false">Workers<span id="pending-tab-badge" class="pill" data-tone="warn" hidden style="margin-inline-start:0.35rem;padding:0.02rem 0.4rem;font-size:0.66rem"></span></button>
@@ -927,6 +927,20 @@
       <div class="modal-body" id="help-body" style="font-size:0.84rem"></div>
       <div class="modal-foot">
         <span style="font-size:0.75rem;color:var(--muted)">Self-hosted &bull; Zero external dependencies &bull; Private by default</span>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="update-dialog" class="modal" aria-labelledby="update-dialog-title">
+    <div class="modal-inner">
+      <div class="modal-head">
+        <h3 id="update-dialog-title">What&apos;s New in Agent Board</h3>
+        <button type="button" class="btn btn-sm" data-close="update-dialog">Close</button>
+      </div>
+      <div class="modal-body" id="update-dialog-body" style="font-size:0.84rem"></div>
+      <div class="modal-foot">
+        <span style="font-size:0.75rem;color:var(--muted)">Backups run automatically before every update</span>
+        <button type="button" class="btn btn-sm" data-close="update-dialog">Done</button>
       </div>
     </div>
   </dialog>

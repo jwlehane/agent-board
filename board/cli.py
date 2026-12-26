@@ -1010,6 +1010,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     sp_upd = sub.add_parser("update", help="Pull latest release, run migrations, and restart services")
     sp_upd.add_argument("--force", action="store_true", help="Proceed even if the git working tree has uncommitted changes")
+    sp_upd.add_argument("--tagged", action="store_true", help="Update to the latest tagged semver release instead of main")
+    sp_upd.add_argument("--dry-run", action="store_true", help="Show what would be updated without making changes")
 
     sp_whb = sub.add_parser("worker-heartbeat", help="Report worker liveness and pull desired config")
     sp_whb.add_argument("--worker-id", required=True)
@@ -1148,6 +1150,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             cmd = ["bash", str(update_script)]
             if args.force:
                 cmd.append("--force")
+            if args.tagged:
+                cmd.append("--tagged")
+            if args.dry_run:
+                cmd.append("--dry-run")
             proc = subprocess.run(cmd)
             return proc.returncode
 

@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-board"
+version = "1.3.0"
+description = "Zero-dependency task board & MCP control plane for multi-vendor AI agents and human approvers."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/jwlehane/agent-board"
+Repository = "https://github.com/jwlehane/agent-board"
+Issues = "https://github.com/jwlehane/agent-board/issues"
+
+[project.scripts]
+agent-board = "board.cli:main"
+agent-board-mcp = "board.mcp_stdio:main"
+
+[tool.setuptools.packages.find]
+include = ["board*"]
+
+[tool.setuptools.package-data]
+board = ["schema.sql", "web/*"]

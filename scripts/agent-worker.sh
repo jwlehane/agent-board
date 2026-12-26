@@ -71,6 +71,7 @@ mapping = {
     "max_cards_per_run": "WORKER_MAX_CARDS_PER_RUN",
     "worktree": "WORKER_USE_WORKTREE",
     "worktree_root": "WORKER_WORKTREE_ROOT",
+    "auto_update": "WORKER_AUTO_UPDATE",
 }
 for k, env_k in mapping.items():
     if d.get(k) not in (None, ""):
@@ -131,13 +132,20 @@ get_mem_avail_mb() {
 }
 
 collect_host_telemetry() {
-  "$PYTHON_BIN" - << 'PYEOF'
+  REPO_DIR="$REPO_DIR" "$PYTHON_BIN" - << 'PYEOF'
 import json, os, re, shutil
 from pathlib import Path
 from urllib.request import urlopen
 
 meta = {}
 meta["cgroup_version"] = 2 if Path("/sys/fs/cgroup/cgroup.controllers").is_file() else 1
+try:
+    init_py = Path(os.environ.get("REPO_DIR", ".")).joinpath("board/__init__.py")
+    mv = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', init_py.read_text(encoding="utf-8"))
+    if mv:
+        meta["worker_version"] = mv.group(1)
+except OSError:
+    pass
 
 swap_mb = 0
 try:
@@ -269,6 +277,13 @@ stop_heartbeat() {
     HB_PID=""
   fi
 }
+
+# 0b. Opt-in throttled auto-update on clean checkouts
+case "${WORKER_AUTO_UPDATE:-0}" in
+  1|true|True|TRUE|yes|Yes|YES|on|On|ON)
+    bash "$REPO_DIR/scripts/worker-autoupdate.sh" || true
+    ;;
+esac
 
 # 1. Worker heartbeat & remote config sync (pause / role updates)
 HB_OUT="$(send_heartbeat idle)"

@@ -2,6 +2,30 @@
 
 All notable changes to `agent-board` are documented in this file.
 
+## v1.3.0 — 2026-12-25
+
+**Effortless updates, version drift visibility & zero-git distribution:** upgrades `update.sh` with WAL-safe SQLite backups, multi-unit discovery, `--tagged` releases, and automatic `/health`-checked rollback; replaces the external update pill with an in-app **"What's New"** modal; adds worker version drift badges + opt-in auto-update; and ships a one-line curl bootstrapper, Docker/Compose image, `pyproject.toml`, and GitHub Release asset workflow.
+
+### Added
+- **WAL-Safe, Unit-Aware `update.sh` & `--tagged` / `--dry-run` CLI Flags (`update.sh`, `board/cli.py`):**
+  - Uses `sqlite3.Connection.backup()` (`0600`) instead of `cp -p` for safe hot backups under WAL mode.
+  - Auto-discovers active `agent-board*.service` / `agent-board-worker*.timer` user units (including custom `AGENT_BOARD_DB` and host/port settings).
+  - Probes `/health` after restart and automatically rolls back git `HEAD` and SQLite backup(s) if the health check fails (`--no-rollback` to opt out).
+- **In-App "What's New & How to Update" Modal (`board/updater.py`, `board/web/recap-docs.js`, `board/web/index.html`, `board/web/app.js`):**
+  - Caches GitHub Release titles and notes alongside `update_check.json`, detects install mode (`docker`, `desk`, `pipx`, `git`), and opens a plain-English modal with a 1-click copyable update command and alternate instructions.
+- **Worker Version Drift Detection & Opt-In Auto-Update (`scripts/agent-worker.sh`, `scripts/worker-autoupdate.sh`, `board/web/ui-utils.js`, `board/web/workers-ui.js`):**
+  - Workers include `worker_version` in heartbeats; outdated workers display a warning pill (`vX.Y.Z · update`) in the **Workers** tab.
+  - Opt-in `"auto_update": true` in `worker.json` fast-forwards clean checkouts to the latest semver tag (throttled to every 6 hours, skipping dirty trees safely).
+- **Opt-In Safe Auto-Update Timer (`scripts/autoupdate.sh`):**
+  - Installs/manages `agent-board-autoupdate.timer` (`--schedule weekly|daily`) running `update.sh --tagged`.
+- **Zero-Git Distribution Channels (`scripts/bootstrap.sh`, `Dockerfile`, `docker-compose.yml`, `.dockerignore`, `pyproject.toml`, `.github/workflows/release.yml`, `docs/updating.md`):**
+  - One-line curl bootstrapper verifying SHA-256 `checksums.txt` when published.
+  - Non-root Python 3.12 Docker image with built-in `/health` check and GHCR release workflow (`amd64`/`arm64`).
+  - Zero-dependency PEP 621 `pyproject.toml` (`dependencies = []`) for `pipx` / packaged installs.
+
+### Changed
+- Bumped PWA shell cache to `CACHE_VERSION = 11` in `board/web/sw.js`.
+
 ## v1.2.0 — 2026-12-24
 
 **Account-first onboarding, actionable setup cards, BYOK/OpenRouter configurator & owner UX polish:** replaces throwaway-only onboarding with a 3-step guided setup wizard that reveals recommended helpers from the AI accounts a user already owns (with a 1-click technical exact-tool mode), adds `dot` and `gemini-cli` built-in presets (Migration 17), adds one-click demo cleanup and setup-card archiving, and ships an interactive technical BYOK / OpenRouter configurator in **Setup & DNS**.

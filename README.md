@@ -374,7 +374,7 @@ Cards in a lane nobody has defined still work; the board warns you. Set `AGENT_B
 
 - **Backups you have tested:** `agent-board backup` writes a self-contained copy of the board (`0600`), a copy of the token registry (hashes only, never a usable token) and a manifest of both checksums and the card count, keeps the newest 14 (`--keep`), and can hand each file to a copy command for offsite storage (`--copy-cmd 'rclone copy {file} drive:board'`; run directly, never through a shell; the manifest goes last). `agent-board drill` restores the newest backup into a scratch folder, runs SQLite's integrity check, and checks that every card on the live board that was created before the backup is in it. Both record their result, and **Today** and `agent-board doctor` show a failed run, or one that has not run in 2 days (backup) or 8 days (drill). The desk profile schedules both for you. `agent-board restore` puts a backup back as the live board: see below.
 
-- **One-command updater:** Run `agent-board update` (`update.sh`) to verify a clean git folder, back up the database, pull updates, run migrations, restart services, and verify health.
+- **One-command updater & zero-git options:** Run `agent-board update --tagged` (`update.sh`) for WAL-safe SQLite backups, multi-unit discovery, migration, `/health` check, and automatic rollback. Also ships a one-line curl bootstrapper, Docker Compose (`ghcr.io/jwlehane/agent-board`), `pipx` metadata, opt-in weekly auto-update timer (`scripts/autoupdate.sh`), and worker version drift badges — see [docs/updating.md](docs/updating.md).
 
 - **Redacted diagnostics:** Run `agent-board doctor` to check Python, disk permissions (`0600`), local CLI tools, server health, and newer releases—without leaking secrets.
 
@@ -447,7 +447,7 @@ Pass `--url` and `--token` (or set `AGENT_BOARD_URL` and `AGENT_BOARD_TOKEN`) to
 | `agent-board drill [--dest DIR]` | Restore the newest backup to a scratch folder and check it against the live board |
 | `agent-board restore [BACKUP] [--list] [--tokens auto\|keep\|backup] [--yes]` | With the board stopped, check a backup (default: the newest) and make it the live board. The replaced files go to `before-restore-<time>/`. Tokens: `auto` keeps this machine's if it has any, else restores the backup's |
 | `agent-board migrate [--dry-run]` | Preview or apply database upgrades with automatic backup |
-| `agent-board update [--force]` | Back up SQLite, pull `origin/main`, migrate, restart services, run `doctor` |
+| `agent-board update [--tagged] [--dry-run] [--force]` | WAL-safe SQLite backup, update to latest release tag or `origin/main`, migrate, restart units, verify `/health` (with auto-rollback) |
 | `agent-board token invite [--label NAME] [--hours 24] [--roles R] [--approver-roles R] [--no-admin]` | Create a one-time approver link: opening it gives a person their human approver token in their browser. Needs a human approver token, or an interactive terminal on the server |
 | `agent-board token invites [--revoke ID]` | List approver links (pending, used, expired, cancelled), or cancel one |
 | `agent-board token {issue,list,update,revoke}` | Create (`--roles`, `--harness`, `--label`, `--admin`, `--human`, `--approver-roles`, `--advisor`), list, edit (`--human/--no-human` needs a human; `--approver-roles`), or revoke tokens |

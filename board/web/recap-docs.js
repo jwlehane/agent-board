@@ -1,6 +1,6 @@
 // Zero-build ES module for modern Recap (Standup) dialog & 5-tab Docs (with AI Chief-of-Staff guide).
 
-import { esc, fmtCompactAge, fmtAbsTime } from '/ui-utils.js';
+import { esc, fmtCompactAge, fmtAbsTime, renderMarkdown } from '/ui-utils.js';
 import { laneDisplayName } from '/card-ui.js';
 
 const STARTER_PROMPTS = [
@@ -259,5 +259,54 @@ export function initRecapAndDocs({
     $('help-dialog')?.showModal();
   }
 
-  return { openRecap: loadRecap, openDocs };
+  function openUpdateDialog(info) {
+    const dlg = $('update-dialog');
+    const body = $('update-dialog-body');
+    if (!dlg || !body || !info) return;
+    const latest = info.latest ? `v${String(info.latest).replace(/^v/i, '')}` : 'Latest';
+    const current = info.current ? `v${String(info.current).replace(/^v/i, '')}` : 'Current';
+    const relName = info.release_name || latest;
+    const cmd = info.update_command || 'agent-board update --tagged';
+    const modeLabel = info.install_label || info.install_mode || 'Git Checkout';
+    const releaseUrl = /^https?:\/\//i.test(info.url || '') ? info.url : '';
+    const notesHtml = info.notes
+      ? `<div class="md-prose" style="max-block-size:260px;overflow:auto;padding:0.55rem 0.7rem;border:1px solid var(--border);border-radius:8px;background:var(--surface-2)">${renderMarkdown(info.notes)}</div>`
+      : `<p class="desc" style="margin:0">A newer release is available. View full release highlights on GitHub.</p>`;
+
+    body.innerHTML = `
+      <div style="display:grid;gap:0.75rem">
+        <div style="display:flex;flex-wrap:wrap;gap:0.4rem;align-items:center">
+          <span class="pill">Running ${esc(current)}</span>
+          <span class="pill" data-tone="warn">Available ${esc(latest)}</span>
+          <span class="pill" data-tone="ok">${esc(modeLabel)}</span>
+        </div>
+        <div>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;margin-bottom:0.35rem;flex-wrap:wrap">
+            <strong>Recommended update command</strong>
+            <button type="button" class="btn btn-sm btn-primary" id="btn-copy-update-cmd">Copy Command</button>
+          </div>
+          <pre class="codebox" style="margin:0">${esc(cmd)}</pre>
+        </div>
+        <div>
+          <strong style="display:block;margin-bottom:0.35rem">${esc(relName)}</strong>
+          ${notesHtml}
+        </div>
+        ${releaseUrl ? `<div><a href="${esc(releaseUrl)}" target="_blank" rel="noopener noreferrer" style="font-size:0.82rem">Open full release notes on GitHub &rarr;</a></div>` : ''}
+        <details class="eng-details">
+          <summary>Other install &amp; auto-update options</summary>
+          <div class="eng-details-body" style="font-size:0.8rem">
+            <div><strong>Git checkout (latest release tag):</strong><pre class="codebox" style="margin:0.25rem 0 0">agent-board update --tagged</pre></div>
+            <div><strong>Git checkout (latest main):</strong><pre class="codebox" style="margin:0.25rem 0 0">agent-board update</pre></div>
+            <div><strong>Desk server install:</strong><pre class="codebox" style="margin:0.25rem 0 0">git pull --ff-only &amp;&amp; sudo bash install.sh --profile desk</pre></div>
+            <div><strong>Docker Compose:</strong><pre class="codebox" style="margin:0.25rem 0 0">docker compose pull &amp;&amp; docker compose up -d</pre></div>
+            <div><strong>Packaged CLI (pipx):</strong><pre class="codebox" style="margin:0.25rem 0 0">pipx upgrade agent-board</pre></div>
+            <div><strong>Opt-in weekly auto-update timer:</strong><pre class="codebox" style="margin:0.25rem 0 0">bash scripts/autoupdate.sh enable --schedule weekly</pre></div>
+          </div>
+        </details>
+      </div>`;
+    body.querySelector('#btn-copy-update-cmd')?.addEventListener('click', () => copyText(cmd, 'Update command copied'));
+    dlg.showModal();
+  }
+
+  return { openRecap: loadRecap, openDocs, openUpdateDialog };
 }

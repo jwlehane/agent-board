@@ -27,6 +27,7 @@ const mcpStatusBadge = (tok) => {
 export function initWorkersUI(deps) {
   const {
     api, showToast, refreshAll, getIsAdmin, getPublicUrl, getHarnessCatalog,
+    getServerVersion = () => '',
     getCurrentLanes, setCurrentLanes, getCurrentWorkers, setCurrentWorkers,
     getCurrentHarnesses, setCurrentHarnesses, getCurrentTokens,
     syncLanesDatalist, syncAllLanePickers, renderLanePicker, getLanePickerValues,
@@ -125,7 +126,7 @@ Authorization: Bearer abt_<your-scoped-token>`;
     tbody.innerHTML = currentPendingWorkers.map((p) => {
       const rolesTxt = (p.requested_roles || ['general']).join(', ');
       const fbTxt = (p.requested_fallbacks || []).length ? ` -> ${p.requested_fallbacks.join(', ')}` : '';
-      return `<tr><th scope="row"><strong>${esc(p.worker_id)}</strong><br><span class="mono" style="font-size:0.72rem;color:var(--muted)">${esc(p.hostname)}${p.client_ip ? ` · ${esc(p.client_ip)}` : ''}</span>${renderWorkerMetaPills(p.meta)}</th><td data-label="Verify Code"><span class="pill mono" data-tone="warn">${esc(p.code || '—')}</span></td><td data-label="Harness" class="mono">${esc(p.harness || 'custom')}</td><td data-label="Requested Lanes" class="mono">${esc(rolesTxt + fbTxt)}</td><td data-label="RAM Free" class="mono">${p.mem_avail_mb != null ? `${esc(p.mem_avail_mb)} MiB` : '—'}</td><td data-label="Expires" class="mono">${fmtDur(p.expires_in_sec)}</td><td class="cell-actions"><div style="display:flex;gap:0.35rem;flex-wrap:wrap"><button type="button" class="btn btn-sm btn-primary" data-approve-quick="${esc(p.request_id)}">Approve</button><button type="button" class="btn btn-sm" data-approve-custom="${esc(p.request_id)}">Assign Lanes…</button><button type="button" class="btn btn-sm btn-danger" data-deny-pending="${esc(p.request_id)}">Deny</button></div></td></tr>`;
+      return `<tr><th scope="row"><strong>${esc(p.worker_id)}</strong><br><span class="mono" style="font-size:0.72rem;color:var(--muted)">${esc(p.hostname)}${p.client_ip ? ` · ${esc(p.client_ip)}` : ''}</span>${renderWorkerMetaPills(p.meta, getServerVersion())}</th><td data-label="Verify Code"><span class="pill mono" data-tone="warn">${esc(p.code || '—')}</span></td><td data-label="Harness" class="mono">${esc(p.harness || 'custom')}</td><td data-label="Requested Lanes" class="mono">${esc(rolesTxt + fbTxt)}</td><td data-label="RAM Free" class="mono">${p.mem_avail_mb != null ? `${esc(p.mem_avail_mb)} MiB` : '—'}</td><td data-label="Expires" class="mono">${fmtDur(p.expires_in_sec)}</td><td class="cell-actions"><div style="display:flex;gap:0.35rem;flex-wrap:wrap"><button type="button" class="btn btn-sm btn-primary" data-approve-quick="${esc(p.request_id)}">Approve</button><button type="button" class="btn btn-sm" data-approve-custom="${esc(p.request_id)}">Assign Lanes…</button><button type="button" class="btn btn-sm btn-danger" data-deny-pending="${esc(p.request_id)}">Deny</button></div></td></tr>`;
     }).join('');
   }
 
@@ -140,7 +141,7 @@ Authorization: Bearer abt_<your-scoped-token>`;
       harness: w.harness || 'custom', roles: w.roles || [], fallbacks: w.fallbacks || [], statusBadge: workerStatusBadge(w),
       seenText: w.online ? `up ${fmtDur(w.uptime_sec)} · seen ${fmtDur(w.last_seen_age_sec)} ago` : `seen ${fmtDur(w.last_seen_age_sec)} ago`,
       activityHtml: `${w.current_task_id ? `<span class="pill" data-tone="ok">${esc(w.current_task_id)}</span> ` : ''}<span style="font-size:0.78rem">${esc(w.last_action || '—')}</span>`,
-      memText: w.mem_avail_mb != null ? `${esc(w.mem_avail_mb)} MiB` : '—', metaPills: renderWorkerMetaPills(w.meta), raw: w,
+      memText: w.mem_avail_mb != null ? `${esc(w.mem_avail_mb)} MiB` : '—', metaPills: renderWorkerMetaPills(w.meta, getServerVersion()), raw: w,
     }));
 
     for (const tok of getCurrentTokens()) {
