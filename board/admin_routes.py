@@ -145,6 +145,7 @@ def _handle_post(
             display_name=str(body.get("display_name") or ""),
             description=str(body.get("description") or ""),
             aliases=body.get("aliases"),
+            alias_transforms=body.get("alias_transforms"),
             color=str(body.get("color") or ""),
             default_tier=str(body.get("default_tier") or "notify"),
             default_prompt=str(body.get("default_prompt") or ""),
@@ -351,7 +352,7 @@ def _handle_patch(handler: Any, path: str, parts: List[str], ident: Dict[str, An
         lane_name = unquote(parts[2])
         body = handler._read_json()
         fields: Dict[str, Any] = {
-            k: body[k] for k in ("display_name", "description", "aliases", "color", "default_tier", "default_prompt", "workspace") if k in body
+            k: body[k] for k in ("display_name", "description", "aliases", "alias_transforms", "color", "default_tier", "default_prompt", "workspace") if k in body
         }
         fields.update(_lane_int_fields(body, is_create=False))
         lane = handler.server.store.update_lane(lane_name, **fields)

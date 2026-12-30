@@ -66,6 +66,26 @@ MCP_EXTRA_TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "board_reroute",
+        "description": (
+            "Atomically reroute a running task you hold to another lane (cap 2; 3rd -> blocked/needs_input). "
+            "Closes the active run as outcome='rerouted', appends you to excluded_workers, preserves observation, "
+            "and refuses cards with install_request (S13) or needs_admin (S14)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "run_id": {"type": "integer", "minimum": 1},
+                "target_role": {"type": "string"},
+                "reason": {"type": "string"},
+                "observation": {"type": "string"},
+                "worker_id": {"type": "string"},
+            },
+            "required": ["task_id", "run_id", "target_role", "reason"],
+        },
+    },
+    {
         "name": "board_worker_heartbeat",
         "description": (
             "Register or refresh a cloud/scheduled/session worker record over MCP so its lanes "
@@ -222,6 +242,28 @@ def execute_extra_mcp_tool(
         if not is_admin and not authorized_for_role(identity, role, resolve_lane=store.resolve_lane):
             raise BoardError(f"Token not authorized to unblock tasks in lane '{role}'.", 403)
         return store.unblock_or_requeue(tid, author=author, note=str(args.get("note") or ""))
+
+    if name == "board_reroute":
+        if is_advisor(identity):
+            raise BoardError("Advisor tokens are read-only and cannot reroute tasks.", 403)
+        tid = str(args.get("task_id") or "").strip()
+        if not tid:
+            raise BoardError("task_id is required.", 400)
+        detail = store.get_task_detail(tid)
+        if not authorized_for_task_action(identity, detail["task"], "reroute", resolve_lane=store.resolve_lane):
+            raise BoardError("Token not authorized to reroute this task.", 403)
+        wid = auth_guards.assert_bound_worker_id(identity, args.get("worker_id"), default=author)
+        run_id_val = mcp_int_fn(args.get("run_id"), 0, "run_id")
+        return store.reroute_task(
+            tid,
+            run_id=run_id_val,
+            target_role=str(args.get("target_role") or ""),
+            reason=str(args.get("reason") or ""),
+            observation=str(args.get("observation") or ""),
+            author=author,
+            worker_id=wid,
+            harness=auth_guards.effective_harness(identity, args.get("harness")),
+        )
 
     if name == "board_worker_heartbeat":
         if is_advisor(identity):

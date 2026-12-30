@@ -167,6 +167,7 @@ CREATE TABLE IF NOT EXISTS lanes (
     display_name      TEXT NOT NULL DEFAULT '',
     description       TEXT NOT NULL DEFAULT '',
     aliases_json      TEXT NOT NULL DEFAULT '[]',
+    alias_transforms_json TEXT NOT NULL DEFAULT '{}',
     color             TEXT NOT NULL DEFAULT '',
     default_tier      TEXT NOT NULL DEFAULT 'notify',
     default_prompt    TEXT NOT NULL DEFAULT '',

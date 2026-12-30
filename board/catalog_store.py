@@ -9,6 +9,8 @@ import sqlite3
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from board import hygiene_and_reroute as hr_mod
+
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
 BUILTIN_HARNESSES: List[Tuple[str, str, str, str, str, str]] = [
@@ -61,6 +63,7 @@ class CatalogStoreMixin:
             "display_name": row["display_name"] or row["name"],
             "description": row["description"] or "",
             "aliases": [str(a) for a in aliases if str(a).strip()],
+            "alias_transforms": hr_mod.format_alias_transforms(row),
             "color": row["color"] or "",
             "default_tier": row["default_tier"] or "notify",
             "default_prompt": row["default_prompt"] or "",
@@ -215,6 +218,7 @@ class CatalogStoreMixin:
         stale_expire_days: Optional[int] = None,
         archive_days: Optional[int] = None,
         workspace: str = "",
+        alias_transforms: Any = None,
     ) -> Dict[str, Any]:
         from board.store import BoardError, VALID_TIERS
 
@@ -222,36 +226,29 @@ class CatalogStoreMixin:
         tier = (default_tier or "notify").strip().lower()
         if tier not in VALID_TIERS:
             raise BoardError(f"Invalid default_tier '{tier}'.", 400)
-        clean_aliases = self._clean_aliases(aliases, slug)
+        clean_aliases, clean_tfs = hr_mod.parse_aliases_and_transforms(
+            aliases, alias_transforms, slug, aliases_provided=True, transforms_provided=(alias_transforms is not None)
+        )
         mem_mb = max(0, int(min_mem_mb if min_mem_mb is not None else 512))
         now = int(time.time())
         with self._lock:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                hr_mod.ensure_alias_transforms_col_conn(conn)
                 if conn.execute("SELECT 1 FROM lanes WHERE lower(name)=?", (slug,)).fetchone():
                     raise BoardError(f"Lane '{slug}' already exists.", 409)
                 self._check_lane_alias_conflicts(conn, slug, clean_aliases)
                 conn.execute(
-                    "INSERT INTO lanes(name, display_name, description, aliases_json, color, default_tier, "
+                    "INSERT INTO lanes(name, display_name, description, aliases_json, alias_transforms_json, color, default_tier, "
                     "default_prompt, min_mem_mb, stale_warn_hours, stale_expire_days, archive_days, workspace, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        slug,
-                        (display_name or slug).strip(),
-                        (description or "").strip(),
-                        json.dumps(clean_aliases),
-                        (color or "").strip(),
-                        tier,
-                        default_prompt or "",
-                        mem_mb,
-                        int(stale_warn_hours) if stale_warn_hours not in (None, "") else None,
-                        int(stale_expire_days) if stale_expire_days not in (None, "") else None,
-                        int(archive_days) if archive_days not in (None, "") else None,
-                        (workspace or "").strip()[:64],
-                        now,
-                        now,
-                    ),
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (slug, (display_name or slug).strip(), (description or "").strip(), json.dumps(clean_aliases), json.dumps(clean_tfs),
+                     (color or "").strip(), tier, default_prompt or "", mem_mb,
+                     int(stale_warn_hours) if stale_warn_hours not in (None, "") else None,
+                     int(stale_expire_days) if stale_expire_days not in (None, "") else None,
+                     int(archive_days) if archive_days not in (None, "") else None,
+                     (workspace or "").strip()[:64], now, now),
                 )
                 conn.execute("COMMIT")
                 row = conn.execute("SELECT * FROM lanes WHERE name=?", (slug,)).fetchone()
@@ -271,13 +268,18 @@ class CatalogStoreMixin:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                hr_mod.ensure_alias_transforms_col_conn(conn)
                 row = conn.execute("SELECT * FROM lanes WHERE lower(name)=?", (slug,)).fetchone()
                 if not row:
                     raise BoardError(f"Lane '{name}' not found.", 404)
                 cur = self._format_lane(row)
                 display_name = str(fields["display_name"]).strip() if "display_name" in fields and fields["display_name"] is not None else cur["display_name"]
                 description = str(fields["description"]).strip() if "description" in fields and fields["description"] is not None else cur["description"]
-                aliases = self._clean_aliases(fields["aliases"], cur["name"]) if "aliases" in fields else cur["aliases"]
+                aliases, alias_tfs = hr_mod.parse_aliases_and_transforms(
+                    fields.get("aliases"), fields.get("alias_transforms"), cur["name"],
+                    existing_aliases=cur["aliases"], existing_transforms=cur["alias_transforms"],
+                    aliases_provided=("aliases" in fields), transforms_provided=("alias_transforms" in fields),
+                )
                 color = str(fields["color"]).strip() if "color" in fields and fields["color"] is not None else cur["color"]
                 default_tier = str(fields["default_tier"]).strip().lower() if "default_tier" in fields and fields["default_tier"] is not None else cur["default_tier"]
                 if default_tier not in VALID_TIERS:
@@ -302,24 +304,11 @@ class CatalogStoreMixin:
                 workspace = str(fields["workspace"]).strip()[:64] if "workspace" in fields and fields["workspace"] is not None else cur["workspace"]
                 self._check_lane_alias_conflicts(conn, cur["name"], aliases)
                 conn.execute(
-                    "UPDATE lanes SET display_name=?, description=?, aliases_json=?, color=?, default_tier=?, "
+                    "UPDATE lanes SET display_name=?, description=?, aliases_json=?, alias_transforms_json=?, color=?, default_tier=?, "
                     "default_prompt=?, min_mem_mb=?, stale_warn_hours=?, stale_expire_days=?, archive_days=?, workspace=?, updated_at=? "
                     "WHERE name=?",
-                    (
-                        display_name or cur["name"],
-                        description,
-                        json.dumps(aliases),
-                        color,
-                        default_tier,
-                        default_prompt,
-                        min_mem_mb,
-                        stale_warn_hours,
-                        stale_expire_days,
-                        archive_days,
-                        workspace,
-                        now,
-                        cur["name"],
-                    ),
+                    (display_name or cur["name"], description, json.dumps(aliases), json.dumps(alias_tfs), color, default_tier,
+                     default_prompt, min_mem_mb, stale_warn_hours, stale_expire_days, archive_days, workspace, now, cur["name"]),
                 )
                 conn.execute("COMMIT")
                 updated = conn.execute("SELECT * FROM lanes WHERE name=?", (cur["name"],)).fetchone()
@@ -332,32 +321,12 @@ class CatalogStoreMixin:
 
     def expand_role_aliases(self, roles: List[str]) -> List[str]:
         """Expand roles bidirectionally to include each matching lane's canonical name and aliases."""
-        cleaned = [str(r).strip() for r in roles if str(r).strip()]
-        if not cleaned or "*" in cleaned:
-            return cleaned
         with self._lock:
             conn = self._connect()
             try:
-                rows = conn.execute("SELECT name, aliases_json FROM lanes").fetchall()
+                return hr_mod.expand_role_family_conn(conn, roles)
             finally:
                 conn.close()
-        out: List[str] = list(dict.fromkeys(cleaned))
-        seen = {r.lower() for r in out}
-        for r in cleaned:
-            low = r.lower()
-            for row in rows:
-                name = str(row["name"] or "").strip()
-                try:
-                    aliases = [str(a).strip() for a in json.loads(row["aliases_json"] or "[]") if str(a).strip()]
-                except ValueError:
-                    aliases = []
-                family = [name] + aliases
-                if any(f.lower() == low for f in family if f):
-                    for member in family:
-                        if member and member.lower() not in seen:
-                            seen.add(member.lower())
-                            out.append(member)
-        return out
 
     def delete_lane(self, name: str) -> Dict[str, Any]:
         from board.store import BoardError

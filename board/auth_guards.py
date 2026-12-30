@@ -62,6 +62,7 @@ _MCP_BINDING_ACTIONS: Dict[str, str] = {
     "board_handoff": "handoff",
     "board_complete": "complete",
     "board_block": "block",
+    "board_reroute": "reroute",
     "board_dead_end": "dead-end",
 }
 
@@ -151,7 +152,7 @@ def check_task_mutation_binding(
         return
     if body and body.get("worker_id") not in (None, ""):
         assert_bound_worker_id(identity, str(body.get("worker_id")))
-    if action not in ("heartbeat", "handoff", "complete", "block", "dead-end", "review"):
+    if action not in ("heartbeat", "handoff", "complete", "block", "dead-end", "review", "reroute"):
         return
     status = str(task.get("status") or "")
     tw = str(task.get("worker_id") or "").strip()

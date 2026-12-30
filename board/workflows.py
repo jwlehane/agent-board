@@ -243,6 +243,7 @@ def update_task_conn(
 ) -> Dict[str, Any]:
     """Update editable fields, lane routing, and dependencies with gate-approval safety."""
     from board import admin_cards as admin_cards_mod
+    from board import hygiene_and_reroute as hr_mod
     from board import installs as installs_mod
     from board import profiles as profiles_mod
     from board.auth_guards import check_tier_downgrade
@@ -260,11 +261,12 @@ def update_task_conn(
     changes: List[str] = []
 
     new_role = str(row["role"])
+    alias_tf: Dict[str, str] = {}
     if role is not None:
         raw_role = role.strip()
         if not raw_role:
             raise BoardError("role cannot be empty.", 400)
-        resolved = store._resolve_lane_conn(conn, raw_role)
+        resolved, alias_tf = hr_mod.resolve_lane_transform_conn(conn, raw_role)
         if resolved != new_role:
             changes.append(f"lane {new_role} -> {resolved}")
             new_role = resolved
@@ -272,7 +274,7 @@ def update_task_conn(
 
     new_title = str(row["title"])
     if title is not None:
-        t_clean = title.strip()
+        t_clean = hr_mod.strip_url_query_strings(title).strip()
         if not t_clean:
             raise BoardError("title cannot be empty.", 400)
         if t_clean != new_title:
@@ -280,9 +282,11 @@ def update_task_conn(
             changes.append("title updated")
 
     new_body = str(row["body"] or "")
-    if body is not None and body != new_body:
-        new_body = body
-        changes.append("body updated")
+    if body is not None:
+        b_clean = hr_mod.strip_url_query_strings(body)
+        if b_clean != new_body:
+            new_body = b_clean
+            changes.append("body updated")
 
     new_priority = int(row["priority"])
     if priority is not None:
@@ -303,14 +307,18 @@ def update_task_conn(
             new_tier = t_low
 
     new_acceptance = str(row["acceptance"] or "")
-    if acceptance is not None and acceptance != new_acceptance:
-        new_acceptance = acceptance
-        changes.append("acceptance updated")
+    if acceptance is not None:
+        a_clean = hr_mod.strip_url_query_strings(acceptance)
+        if a_clean != new_acceptance:
+            new_acceptance = a_clean
+            changes.append("acceptance updated")
 
     new_repo = str(row["repo"] or "")
-    if repo is not None and repo.strip() != new_repo:
-        new_repo = repo.strip()
-        changes.append(f"repo -> {new_repo or '(none)'}")
+    if repo is not None:
+        r_clean = hr_mod.strip_url_query_strings(repo).strip()
+        if r_clean != new_repo:
+            new_repo = r_clean
+            changes.append(f"repo -> {new_repo or '(none)'}")
 
     new_branch = str(row["branch_name"] or "")
     if branch_name is not None and branch_name.strip() != new_branch:
@@ -369,7 +377,7 @@ def update_task_conn(
     inst_agent_event = inst_st["agent_event"]
 
     if assigned_harness is not None or assigned_worker is not None or role is not None or eff_target_worker:
-        eff_h = cur_h if assigned_harness is None else assigned_harness
+        eff_h = (cur_h or alias_tf.get("assigned_harness", "")) if assigned_harness is None else assigned_harness
         eff_w = eff_target_worker or (cur_w if assigned_worker is None else assigned_worker)
         canon_h, canon_w, assign_warnings = store._resolve_assignment_conn(conn, new_role, eff_h, eff_w)
         warnings.extend(assign_warnings)
@@ -513,15 +521,16 @@ def record_dead_end_conn(
     evidence: str = "",
 ) -> Dict[str, Any]:
     """Record a failed approach so future agents avoid repeating it."""
+    from board import hygiene_and_reroute as hr_mod
     from board.store import BoardError
 
     exists = conn.execute("SELECT 1 FROM tasks WHERE id=?", (task_id,)).fetchone()
     if not exists:
         raise BoardError(f"Task '{task_id}' not found.", 404)
 
-    app_clean = (approach or "").strip()
-    why_clean = (why_failed or "").strip()
-    ev_clean = (evidence or "").strip()
+    app_clean = hr_mod.strip_url_query_strings(approach or "").strip()
+    why_clean = hr_mod.strip_url_query_strings(why_failed or "").strip()
+    ev_clean = hr_mod.strip_url_query_strings(evidence or "").strip()
     if not app_clean:
         raise BoardError("'approach' is required.", 400)
     if not why_clean:

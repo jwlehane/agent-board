@@ -236,31 +236,33 @@ def _spec_fields(
     default_workspace: str = "",
     fallback_title: str = "",
 ) -> Dict[str, Any]:
+    from board import hygiene_and_reroute as hr_mod
     from board.store import BoardError, VALID_TIERS
 
-    title = str(spec.get("title") or "").strip() or fallback_title
+    title = hr_mod.strip_url_query_strings(spec.get("title") or "").strip() or hr_mod.strip_url_query_strings(fallback_title)
     if not title:
         raise BoardError(f"{label}.title is required.", 400)
-    role = store._resolve_lane_conn(conn, str(spec.get("role") or "").strip() or default_role)
+    role, alias_tf = hr_mod.resolve_lane_transform_conn(conn, str(spec.get("role") or "").strip() or default_role)
     tier = str(spec.get("tier") or "notify").strip().lower()
     if tier not in VALID_TIERS:
         raise BoardError(f"Invalid tier '{tier}' in {label}. Must be one of: {', '.join(sorted(VALID_TIERS))}.", 400)
     raw_h = spec.get("assigned_harness") if spec.get("assigned_harness") is not None else spec.get("agent_type")
-    canon_h, canon_w, _ = store._resolve_assignment_conn(conn, role, str(raw_h or ""), str(spec.get("assigned_worker") or ""))
+    eff_h = str(raw_h or "") or alias_tf.get("assigned_harness", "")
+    canon_h, canon_w, _ = store._resolve_assignment_conn(conn, role, eff_h, str(spec.get("assigned_worker") or ""))
     if canon_w:
         from board import profiles as profiles_mod
 
         profiles_mod.assert_worker_assignment_allowed_conn(conn, canon_w, {"role": role})
     return {
         "title": title,
-        "body": str(spec.get("body") or ""),
+        "body": hr_mod.strip_url_query_strings(spec.get("body") or ""),
         "role": role,
         "tier": tier,
         "priority": _clamp_priority(spec.get("priority"), default=default_priority),
-        "repo": str(spec.get("repo") or "").strip() or default_repo,
+        "repo": hr_mod.strip_url_query_strings(spec.get("repo") or "").strip() or default_repo,
         "workspace": str(spec.get("workspace") or "").strip()[:64] or default_workspace,
         "branch_name": str(spec.get("branch_name") or "").strip(),
-        "acceptance": str(spec.get("acceptance") or ""),
+        "acceptance": hr_mod.strip_url_query_strings(spec.get("acceptance") or ""),
         "assigned_harness": canon_h,
         "assigned_worker": canon_w,
         "model_tier": normalize_model_tier(spec.get("model_tier") or default_mt),
@@ -285,6 +287,7 @@ def spawn_swarm_conn(
     origin: str = "human",
 ) -> Dict[str, Any]:
     """Create a goal parent (if needed), parallel subtasks, and optional synthesis card."""
+    from board import hygiene_and_reroute as hr_mod
     from board import installs as installs_mod
     from board.store import BoardError
 
@@ -309,17 +312,17 @@ def spawn_swarm_conn(
         default_ws = ws_override or (str(p_row["workspace"] or "") if "workspace" in p_row.keys() else "")
         eff_parent_priority = _clamp_priority(p_row["priority"], default=3)
     else:
-        parent_title = (title or "").strip()
+        parent_title = hr_mod.strip_url_query_strings(title or "").strip()
         if not parent_title:
             raise BoardError("title is required when parent_id is not provided.", 400)
-        parent_role = store._resolve_lane_conn(conn, (role or "general").strip() or "general")
-        parent_repo = (repo or "").strip()
+        parent_role, parent_tf = hr_mod.resolve_lane_transform_conn(conn, (role or "general").strip() or "general")
+        parent_repo = hr_mod.strip_url_query_strings(repo or "").strip()
         default_ws = ws_override
         eff_parent_priority = _clamp_priority(priority, default=3)
         eff_parent_id = _create_node_conn(
-            store, conn, parent_id=None, title=parent_title, body=body or "", role=parent_role,
+            store, conn, parent_id=None, title=parent_title, body=hr_mod.strip_url_query_strings(body or ""), role=parent_role,
             tier="notify", priority=eff_parent_priority, repo=parent_repo, branch_name="",
-            acceptance="", created_by=created_by, assigned_harness=None, assigned_worker=None,
+            acceptance="", created_by=created_by, assigned_harness=parent_tf.get("assigned_harness") or None, assigned_worker=None,
             model_tier="deep", thinking_level="high", deps=[], now=now, gate_events=gate_events,
             workspace=default_ws, origin=origin,
         )
