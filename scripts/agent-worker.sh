@@ -24,8 +24,12 @@ set -euo pipefail
 
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")"
 REPO_DIR="$(cd "$(dirname "$SCRIPT_PATH")/.." && pwd)"
-BOARD_CLI="$REPO_DIR/scripts/agent-board"
+REAL_BOARD_CLI="$REPO_DIR/scripts/agent-board"
+BOARD_CLI="$REAL_BOARD_CLI"
+WORKER_BOARD_TOKEN="${AGENT_BOARD_TOKEN:-}"
+unset AGENT_BOARD_TOKEN
 source "$REPO_DIR/scripts/worker-worktree.sh"
+source "$REPO_DIR/scripts/worker-sandbox.sh"
 CFG_FILE="${AGENT_BOARD_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/agent-board/worker.json}"
 FORCE_ENROLL=0
 ENROLL_WAIT_SEC="${AGENT_BOARD_ENROLL_WAIT:-300}"
@@ -60,7 +64,6 @@ except Exception:
 override = sys.argv[2] == "1"
 mapping = {
     "board_url": "AGENT_BOARD_URL",
-    "token": "AGENT_BOARD_TOKEN",
     "worker_id": "WORKER_ID",
     "harness": "WORKER_HARNESS",
     "repo_dir": "TARGET_REPO_DIR",
@@ -81,6 +84,12 @@ for k, env_k in mapping.items():
             print(f'export {env_k}={val}')
         else:
             print(f'[[ -n "${{{env_k}:-}}" ]] || export {env_k}={val}')
+if d.get("token") not in (None, ""):
+    val = shlex.quote(str(d["token"]))
+    if override:
+        print(f'WORKER_BOARD_TOKEN={val}')
+    else:
+        print(f'[[ -n "${{WORKER_BOARD_TOKEN:-}}" ]] || WORKER_BOARD_TOKEN={val}')
 if isinstance(d.get("roles"), list) and d["roles"]:
     val = shlex.quote(",".join(d["roles"]))
     print(f'export WORKER_ROLES={val}' if override else f'export WORKER_ROLES="${{WORKER_ROLES:-{val}}}"')
@@ -138,7 +147,7 @@ import json, os, re, shutil
 from pathlib import Path
 from urllib.request import urlopen
 
-meta = {}
+meta = {"supports_install_v1": True}
 meta["cgroup_version"] = 2 if Path("/sys/fs/cgroup/cgroup.controllers").is_file() else 1
 try:
     init_py = Path(os.environ.get("REPO_DIR", ".")).joinpath("board/__init__.py")
@@ -227,9 +236,18 @@ print("AVMC_DEFER_REASON=" + shlex.quote(str(d.get("defer_reason") or "")))' <<<
 }
 refresh_telemetry
 
+run_board_cli() {
+  if [[ -n "${WORKER_BOARD_TOKEN:-}" ]]; then
+    AGENT_BOARD_TOKEN="$WORKER_BOARD_TOKEN" "$REAL_BOARD_CLI" "$@"
+  else
+    "$REAL_BOARD_CLI" "$@"
+  fi
+}
+
+BASE_PATH="$PATH"
 # 0. Zero-token auto-enrollment when no board token/URL is configured yet
 AUTO_ENROLL="${AGENT_BOARD_AUTO_ENROLL:-1}"
-if [[ "$FORCE_ENROLL" -eq 1 ]] || { [[ "$AUTO_ENROLL" != "0" ]] && [[ -z "${AGENT_BOARD_DB:-}" ]] && [[ -z "${AGENT_BOARD_URL:-}" || -z "${AGENT_BOARD_TOKEN:-}" ]]; }; then
+if [[ "$FORCE_ENROLL" -eq 1 ]] || { [[ "$AUTO_ENROLL" != "0" ]] && [[ -z "${AGENT_BOARD_DB:-}" ]] && [[ -z "${AGENT_BOARD_URL:-}" || -z "${WORKER_BOARD_TOKEN:-}" ]]; }; then
   ENROLL_ARGS=(--worker-id "$WORKER_ID" --hostname "$HOST_SHORT" --harness "$WORKER_HARNESS" \
     --roles "$WORKER_ROLES" --fallbacks "$WORKER_FALLBACKS" --mem-avail-mb "$MEM_MB" \
     --meta-json "$WORKER_META_JSON" --config "$CFG_FILE")
@@ -238,12 +256,12 @@ if [[ "$FORCE_ENROLL" -eq 1 ]] || { [[ "$AUTO_ENROLL" != "0" ]] && [[ -z "${AGEN
   ENROLL_GLOBAL=()
   if [[ -n "${AGENT_BOARD_URL:-}" ]]; then ENROLL_GLOBAL=(--url "$AGENT_BOARD_URL"); fi
   if [[ "$FORCE_ENROLL" -eq 1 ]]; then
-    if ! "$BOARD_CLI" "${ENROLL_GLOBAL[@]}" enroll "${ENROLL_ARGS[@]}" --wait "$ENROLL_WAIT_SEC"; then
+    if ! run_board_cli "${ENROLL_GLOBAL[@]}" enroll "${ENROLL_ARGS[@]}" --wait "$ENROLL_WAIT_SEC"; then
       exit 1
     fi
     load_worker_json 1
   else
-    ENROLL_OUT="$("$BOARD_CLI" "${ENROLL_GLOBAL[@]}" --json enroll "${ENROLL_ARGS[@]}" --once 2>/dev/null || echo '{}')"
+    ENROLL_OUT="$(run_board_cli "${ENROLL_GLOBAL[@]}" --json enroll "${ENROLL_ARGS[@]}" --once 2>/dev/null || echo '{}')"
     ENROLL_STATUS="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("status",""))' <<< "$ENROLL_OUT" 2>/dev/null || echo "")"
     if [[ "$ENROLL_STATUS" == "approved" ]]; then
       echo "[$(date -Iseconds)] Worker '${WORKER_ID}' enrolled via board approval. Reloading config."
@@ -264,9 +282,9 @@ fi
 
 send_heartbeat() {
   local st="$1"; shift
-  "$BOARD_CLI" --json worker-heartbeat \
+  run_board_cli --json worker-heartbeat \
     --worker-id "$WORKER_ID" --hostname "$HOST_SHORT" --harness "$WORKER_HARNESS" \
-    --roles "$WORKER_ROLES" --fallbacks "$WORKER_FALLBACKS" \
+    --roles "$WORKER_ROLES" --fallbacks "$WORKER_FALLBACKS" --supports-install-v1 \
     --status "$st" --mem-avail-mb "${MEM_MB:-$(get_mem_avail_mb)}" --meta-json "$WORKER_META_JSON" "$@" 2>/dev/null || echo "{}"
 }
 
@@ -331,7 +349,7 @@ while (( CARDS_PROCESSED < WORKER_MAX_CARDS_PER_RUN )); do
   fi
 
   # 3. Atomic claim
-  CLAIM_JSON="$("$BOARD_CLI" --json next --roles "$CLAIM_ROLES" --harness "$WORKER_HARNESS" --worker-id "$WORKER_ID" ${REVIEW_FLAG[@]+"${REVIEW_FLAG[@]}"} 2>/dev/null || echo "{}")"
+  CLAIM_JSON="$(run_board_cli --json next --roles "$CLAIM_ROLES" --harness "$WORKER_HARNESS" --worker-id "$WORKER_ID" --supports-install-v1 ${REVIEW_FLAG[@]+"${REVIEW_FLAG[@]}"} 2>/dev/null || echo "{}")"
   CARD_ID=""
   eval "$("$PYTHON_BIN" -c '
 import json, shlex, sys
@@ -370,6 +388,8 @@ fields = {
     "CARD_THINKING_LEVEL": tl,
     "EFFECTIVE_MODEL_TIER": d.get("effective_model_tier") or (mt if mt in ("fast", "standard", "deep") else ""),
     "EFFECTIVE_THINKING_LEVEL": d.get("effective_thinking_level") or (tl if tl in ("low", "medium", "high") else ""),
+    "CARD_HAS_INSTALL": "1" if (d.get("install_request") or d.get("install_request_json")) else "0",
+    "CARD_ADMIN_GRANTED": "1" if d.get("admin_granted") is True else "0",
     "EXTRA_CONTEXT": "\n".join(lines),
 }
 for k, v in fields.items():
@@ -383,89 +403,63 @@ echo "[$(date -Iseconds)] Claimed ${CARD_ID} as ${CLAIM_KIND} (run=${RUN_ID}, ro
 
 send_heartbeat running --task-id "$CARD_ID" --last-action "Claimed ${CARD_ID} (${CLAIM_KIND}): ${CARD_TITLE}" >/dev/null || true
 
+PATH="$BASE_PATH"
+CARD_INSTALL_COMPLETED=0
 setup_card_worktree
 
-# 4. Build prompt (check repo-local .agent-board/prompts/<role>.md if TARGET_REPO_DIR is set)
-PROMPT_FILE="$(mktemp)"
+# 4. Prepare per-run scratch dir (outside /tmp for PrivateTmp=yes), prompt & run log
+prepare_run_scratch
 RUN_LOG="$LOG_DIR/run_${CARD_ID}_$(date +%Y%m%d_%H%M%S).log"
 HB_PID=""
 
 cleanup() {
   stop_heartbeat
   teardown_card_worktree
-  if [[ -n "${PROMPT_FILE:-}" ]]; then rm -f "$PROMPT_FILE"; fi
+  teardown_run_scratch
 }
 trap cleanup EXIT
 
-ROLE_PROMPT=""
-if [[ -n "${TARGET_REPO_DIR:-}" && -f "${TARGET_REPO_DIR}/.agent-board/prompts/${CARD_ROLE}.md" ]]; then
-  ROLE_PROMPT="$(cat "${TARGET_REPO_DIR}/.agent-board/prompts/${CARD_ROLE}.md")"
-fi
-
-BUDGET_LINE="Model & Thinking Budget: tier=${EFFECTIVE_MODEL_TIER:-standard}, thinking=${EFFECTIVE_THINKING_LEVEL:-medium}"
-if [[ -n "${CARD_WORK_DIR:-}" ]]; then
-  BUDGET_LINE="${BUDGET_LINE}
-Worktree: ${CARD_WORK_DIR} (branch: ${WT_BRANCH})"
-fi
-
-PAIR_NOTE=""
-if [[ "$CARD_TIER" == "pair" ]]; then
-  PAIR_NOTE="This is a pair-tier card: you cannot complete it yourself. When the work is done, hand it off; a different agent will review it and must agree before it counts as done."
-  if [[ "$CARD_ROUND" != "0" ]]; then
-    PAIR_NOTE="${PAIR_NOTE} A reviewer has already asked for changes (round ${CARD_ROUND}). Read the latest [Changes requested] comment with 'show' and address every point before handing off again."
+# 4b. Pre-LLM deterministic S13 install phase (never delegated to the LLM)
+if [[ "$CLAIM_KIND" != "review" && "${CARD_HAS_INSTALL:-0}" == "1" ]]; then
+  CLAIM_FILE="${RUN_SCRATCH_DIR}/claim.json"
+  printf '%s' "$CLAIM_JSON" > "$CLAIM_FILE"
+  chmod 600 "$CLAIM_FILE"
+  set +e
+  AGENT_BOARD_TOKEN="$WORKER_BOARD_TOKEN" "$PYTHON_BIN" "$REPO_DIR/scripts/worker-install-exec.py" \
+    --claim-file "$CLAIM_FILE" --board-url "${AGENT_BOARD_URL:-}" \
+    --worker-id "$WORKER_ID" --run-id "$RUN_ID" >> "$RUN_LOG" 2>&1
+  INSTALL_RC=$?
+  set -e
+  rm -f "$CLAIM_FILE"
+  if [[ "$INSTALL_RC" -ne 0 ]]; then
+    INST_FINAL="$(run_board_cli --json show "$CARD_ID" 2>/dev/null || echo "{}")"
+    INST_STATUS="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("task",{}).get("status",""))' <<< "$INST_FINAL" 2>/dev/null || echo "")"
+    if [[ "$INST_STATUS" == "running" ]]; then
+      if [[ "$INSTALL_RC" -eq 30 ]]; then
+        run_board_cli block "$CARD_ID" ${RUN_ID:+--run-id "$RUN_ID"} --kind needs_input \
+          --reason "install_security_failed: pre-LLM installer exited ${INSTALL_RC} (S13)." >/dev/null 2>&1 || true
+      else
+        run_board_cli block "$CARD_ID" ${RUN_ID:+--run-id "$RUN_ID"} --kind capability \
+          --reason "install_failed: pre-LLM installer exited ${INSTALL_RC} (S13)." >/dev/null 2>&1 || true
+      fi
+      INST_STATUS="blocked"
+    fi
+    echo "[$(date -Iseconds)] Pre-LLM install failed (exit=${INSTALL_RC}) for ${CARD_ID}; skipping LLM -> ${INST_STATUS:-blocked}."
+    MEM_MB="$(get_mem_avail_mb)"
+    send_heartbeat idle --last-action "Install failed ${CARD_ID} (exit=${INSTALL_RC}) -> ${INST_STATUS:-blocked}" >/dev/null || true
+    teardown_run_scratch
+    teardown_card_worktree
+    CARDS_PROCESSED=$((CARDS_PROCESSED + 1))
+    continue
+  fi
+  CARD_INSTALL_COMPLETED=1
+  TOOLS_BIN="${AGENT_BOARD_TOOLS_DIR:-$HOME/.local/share/agent-board/tools}/bin"
+  if [[ -d "$TOOLS_BIN" && ":${PATH}:" != *":${TOOLS_BIN}:"* ]]; then
+    export PATH="${PATH}:${TOOLS_BIN}"
   fi
 fi
 
-if [[ "$CLAIM_KIND" == "review" ]]; then
-cat > "$PROMPT_FILE" << EOF
-You are autonomous worker '${WORKER_ID}' (harness='${WORKER_HARNESS}', host='${HOST_SHORT}').
-You are the REVIEWER for pair-tier task ${CARD_ID} (run_id=${RUN_ID}, role=${CARD_ROLE}).
-Title: ${CARD_TITLE}
-${BUDGET_LINE}
-A different agent ('${CARD_BUILDER}') built it and handed it off. The card is only done if you independently agree it is.
-
-Protocol:
-1. Read the task, its acceptance criteria and the builder's handoff (observation, verification method, artifacts):
-   ${BOARD_CLI} show ${CARD_ID}
-2. Check the work yourself. Check out the branch or PR, run the tests, read the diff, and compare it with the acceptance criteria. Do not take the handoff's word for it, and do not rewrite the builder's work.
-3. Close out with ONE of:
-   - Agree it is done:
-     ${BOARD_CLI} review ${CARD_ID} --run-id ${RUN_ID} --worker-id ${WORKER_ID} --harness ${WORKER_HARNESS} --approve --notes "<what you checked and why it meets the acceptance criteria>"
-   - Ask for changes (be specific, so the builder can act on every point):
-     ${BOARD_CLI} review ${CARD_ID} --run-id ${RUN_ID} --worker-id ${WORKER_ID} --harness ${WORKER_HARNESS} --changes --notes "<each change needed, and how you will check it>"
-   - You cannot review it (missing access, outside your skills):
-     ${BOARD_CLI} review ${CARD_ID} --run-id ${RUN_ID} --worker-id ${WORKER_ID} --harness ${WORKER_HARNESS} --release --notes "<why>"
-
-${ROLE_PROMPT}
-EOF
-else
-cat > "$PROMPT_FILE" << EOF
-You are autonomous worker '${WORKER_ID}' (harness='${WORKER_HARNESS}', host='${HOST_SHORT}').
-You have claimed task ${CARD_ID} (run_id=${RUN_ID}, role=${CARD_ROLE}, tier=${CARD_TIER}):
-Title: ${CARD_TITLE}
-${BUDGET_LINE}
-
-Protocol:
-1. Inspect full task details and comments:
-   ${BOARD_CLI} show ${CARD_ID}
-2. Execute the work safely in an isolated git branch/worktree (never force-push or commit secrets).
-3. Write concise, human-readable Markdown updates (never raw JSON dumps). When creating follow-up cards, structure the body with:
-   - \`## Summary\` (what & why)
-   - \`## Details / Constraints\` (key files, limits, links)
-   - \`## Decision / Action Needed\` (specific review or approval needed, if any)
-${PAIR_NOTE}
-${EXTRA_CONTEXT}
-4. Close out the task before exiting using ONE of:
-   - Complete (silent and notify tasks only):
-     ${BOARD_CLI} complete ${CARD_ID} --run-id ${RUN_ID} --evidence "<concise summary or PR URL>"
-   - Handoff for review (required for gate and pair tasks; you cannot approve your own work):
-     ${BOARD_CLI} handoff ${CARD_ID} --run-id ${RUN_ID} --observation "<what was found/changed>" --conclusion "<1-2 sentence recommendation/decision needed>" --verification-method "<tests/checks run>" --caveats "<risks/open questions>" --artifacts "<PR/file links>"
-   - Block if unable to proceed:
-     ${BOARD_CLI} block ${CARD_ID} --run-id ${RUN_ID} --kind <dependency|needs_input|capability> --reason "<clear blocker and what input is needed>"
-
-${ROLE_PROMPT}
-EOF
-fi
+build_worker_prompt
 
 # 5. Start background task lease heartbeat loop (closed fds + lock fd 200 so children never hold flock)
 (
@@ -474,7 +468,7 @@ fi
     sleep "$HEARTBEAT_SEC" &
     SLEEP_PID=$!
     wait "$SLEEP_PID" 2>/dev/null || exit 0
-    "$BOARD_CLI" heartbeat "$CARD_ID" ${RUN_ID:+--run-id "$RUN_ID"} >/dev/null 2>&1 || true
+    run_board_cli heartbeat "$CARD_ID" ${RUN_ID:+--run-id "$RUN_ID"} >/dev/null 2>&1 || true
     MEM_MB="$(get_mem_avail_mb)"
     send_heartbeat running --task-id "$CARD_ID" >/dev/null || true
   done
@@ -499,22 +493,21 @@ fi
 
 export PROMPT_FILE CARD_ID RUN_ID CARD_ROLE CARD_PRIORITY CARD_TIER RUN_LOG BOARD_CLI
 export CARD_MODEL_TIER CARD_THINKING_LEVEL EFFECTIVE_MODEL_TIER EFFECTIVE_THINKING_LEVEL CARD_PARENT_ID CARD_BRANCH CARD_WORK_DIR
+ADAPTER_WORK_DIR="$(pwd)"
+if [[ -n "${CARD_WORK_DIR:-}" && -d "$CARD_WORK_DIR" ]]; then
+  ADAPTER_WORK_DIR="$CARD_WORK_DIR"
+elif [[ -n "${TARGET_REPO_DIR:-}" && -d "$TARGET_REPO_DIR" ]]; then
+  ADAPTER_WORK_DIR="$TARGET_REPO_DIR"
+fi
 set +e
-(
-  if [[ -n "${CARD_WORK_DIR:-}" && -d "$CARD_WORK_DIR" ]]; then
-    cd "$CARD_WORK_DIR" || exit 1
-  elif [[ -n "${TARGET_REPO_DIR:-}" && -d "$TARGET_REPO_DIR" ]]; then
-    cd "$TARGET_REPO_DIR" || exit 1
-  fi
-  exec bash "$ADAPTER"
-) 200>&-
+run_adapter_sandboxed "$ADAPTER" "$ADAPTER_WORK_DIR" 200>&-
 ADAPTER_EXIT=$?
 set -e
 
 stop_heartbeat
 
 # 7. Dead-man's switch: inspect final task status on the board
-FINAL_JSON="$("$BOARD_CLI" --json show "$CARD_ID" 2>/dev/null || echo "{}")"
+FINAL_JSON="$(run_board_cli --json show "$CARD_ID" 2>/dev/null || echo "{}")"
 FINAL_STATUS="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("task",{}).get("status",""))' <<< "$FINAL_JSON" 2>/dev/null || echo "")"
 FINAL_REVIEWER="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("task",{}).get("reviewer_worker") or "")' <<< "$FINAL_JSON" 2>/dev/null || echo "")"
 if [[ "$CLAIM_KIND" == "review" ]]; then
@@ -525,7 +518,7 @@ if [[ "$CLAIM_KIND" == "review" ]]; then
       REVIEW_RELEASE_MSG="Worker '${WORKER_ID}' (${WORKER_HARNESS}) exited (code ${ADAPTER_EXIT}) without a verdict."
     fi
     echo "[$(date -Iseconds)] Dead-man's switch: review of ${CARD_ID} left without a verdict (exit=${ADAPTER_EXIT}); releasing it."
-    "$BOARD_CLI" review "$CARD_ID" ${RUN_ID:+--run-id "$RUN_ID"} --worker-id "$WORKER_ID" --harness "$WORKER_HARNESS" --release \
+    run_board_cli review "$CARD_ID" ${RUN_ID:+--run-id "$RUN_ID"} --worker-id "$WORKER_ID" --harness "$WORKER_HARNESS" --release \
       --notes "$REVIEW_RELEASE_MSG" >/dev/null 2>&1 || true
     FINAL_STATUS="review (released)"
   fi
@@ -565,7 +558,7 @@ PYEOF
     esac
     DEADMAN_REASON="${DEADMAN_REASON}"$'\n\n'"Diagnostics: run log was empty (${DIAG_HINT}, adapter=${ADAPTER:-unknown}, harness=${WORKER_HARNESS})."
   fi
-  "$BOARD_CLI" block "$CARD_ID" ${RUN_ID:+--run-id "$RUN_ID"} \
+  run_board_cli block "$CARD_ID" ${RUN_ID:+--run-id "$RUN_ID"} \
     --kind transient \
     --reason "$DEADMAN_REASON" >/dev/null 2>&1 || true
   FINAL_STATUS="blocked"
@@ -574,10 +567,7 @@ fi
 MEM_MB="$(get_mem_avail_mb)"
 send_heartbeat idle --last-action "Finished ${CARD_ID} -> ${FINAL_STATUS:-unknown}" >/dev/null || true
 
-  if [[ -n "${PROMPT_FILE:-}" ]]; then
-    rm -f "$PROMPT_FILE"
-    PROMPT_FILE=""
-  fi
+  teardown_run_scratch
   teardown_card_worktree
   CARDS_PROCESSED=$((CARDS_PROCESSED + 1))
 done
