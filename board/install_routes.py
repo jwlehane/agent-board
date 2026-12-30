@@ -18,7 +18,7 @@ from http import HTTPStatus
 from typing import Any, Dict, List, Optional
 from urllib.parse import unquote
 
-from board import auth_guards, installs as installs_mod
+from board import admin_cards as admin_cards_mod, auth_guards, installs as installs_mod
 from board.security import record_audit_event
 from board.tokens import authorized_for_task_action
 
@@ -315,36 +315,91 @@ def _require_bound_worker(handler: Any, ident: Dict[str, Any], body: Dict[str, A
     return bound
 
 
+def _auth_runs_list(handler: Any, qs: Dict[str, Any], parts: List[str], ident: Optional[Dict[str, Any]]) -> Optional[tuple]:
+    eff_ident = ident or handler._require_auth(allow_local_ui=True)
+    if not eff_ident:
+        return None
+    task_filter = unquote(parts[2]) if len(parts) == 4 else (str(qs.get("task_id") or "").strip() or None)
+    if task_filter:
+        detail = handler.server.store.get_task_detail(task_filter)
+        if not authorized_for_task_action(eff_ident, detail["task"], "read", resolve_lane=handler.server.store.resolve_lane):
+            raise _err("Token not authorized for this task's role.", 403)
+    elif not eff_ident.get("admin") and not eff_ident.get("advisor"):
+        handler._send_json(HTTPStatus.FORBIDDEN, {"error": "Admin or advisor token required."})
+        return None
+    return task_filter, (_parse_pos_int(qs.get("days", 7), "days") if "days" in qs else 7), (_parse_pos_int(qs.get("limit", 100), "limit") if "limit" in qs else 100)
+
+
+def _handle_s14_post(handler: Any, task_id: str, verb: str, ident: Dict[str, Any], actor: str, cip: str, board_id: str) -> bool:
+    body = handler._read_json()
+    if verb in ("approve-admin", "decline-admin"):
+        label = "Approving S14 admin access" if verb == "approve-admin" else "Declining S14 admin access"
+        if not _require_owner_token(handler, ident, label):
+            return True
+        if verb == "approve-admin":
+            res = handler.server.store.approve_admin(task_id, approver=actor, note=str(body.get("note") or ""), expected_hash=str(body.get("expected_hash") or ""), board_id=board_id)
+            record_audit_event(handler.server.store, action="admin.approved", actor=actor, target=task_id, client_ip=cip, detail={"hash": res.get("admin_approval_hash", ""), "epoch": res.get("admin_approval_epoch", 0)})
+        else:
+            res = handler.server.store.decline_admin(task_id, approver=actor, reason=str(body.get("reason") or body.get("note") or ""))
+            record_audit_event(handler.server.store, action="admin.declined", actor=actor, target=task_id, client_ip=cip, detail={"status": res.get("status", "")})
+        handler._send_json(HTTPStatus.OK, res)
+        return True
+    is_adm, bound = bool(ident.get("admin")), auth_guards.get_bound_worker_id(ident)
+    if not is_adm:
+        bound = _require_bound_worker(handler, ident, body)
+        if not bound:
+            return True
+        if not authorized_for_task_action(ident, handler.server.store.get_task_detail(task_id)["task"], "heartbeat", resolve_lane=handler.server.store.resolve_lane):
+            raise _err("Token not authorized for this task's role.", 403)
+    run_id, raw_exit, av = _parse_pos_int(body.get("run_id"), "run_id"), body.get("exit_code", 0), body.get("audit_verified")
+    if isinstance(raw_exit, bool) or (av is not None and not isinstance(av, bool)):
+        raise _err("Invalid 'exit_code' or 'audit_verified' type.", 400)
+    try:
+        exit_code = int(raw_exit)
+    except (TypeError, ValueError) as exc:
+        raise _err("'exit_code' must be an integer.", 400) from exc
+    handler._send_json(HTTPStatus.OK, handler.server.store.record_admin_receipt(
+        task_id, run_id=run_id, worker_id=str(body.get("worker_id") or bound or actor).strip(), bound_worker_id=bound,
+        is_admin=is_adm, outcome=str(body.get("outcome") or "ok"), exit_code=exit_code,
+        command_summary=str(body.get("command_summary") or ""), audit_ref=str(body.get("audit_ref") or ""), audit_verified=av,
+    ))
+    return True
+
+
 def handle_install_route(handler: Any, method: str, path: str, qs: Dict[str, Any], ident: Optional[Dict[str, Any]] = None) -> bool:
-    """Handle S13 install-gate HTTP endpoints. Returns True if matched."""
+    """Handle S13 install-gate and S14 admin-gate HTTP endpoints. Returns True if matched."""
     parts = path.strip("/").split("/")
     if method == "GET":
-        if path == "/api/install-runs" or (len(parts) == 4 and parts[:2] == ["api", "tasks"] and parts[3] == "install-runs"):
-            eff_ident = ident or handler._require_auth(allow_local_ui=True)
-            if not eff_ident:
+        if path == "/api/noc/n15":
+            eff = ident or handler._require_auth(allow_local_ui=True)
+            if not eff:
                 return True
-            task_filter = unquote(parts[2]) if len(parts) == 4 else (str(qs.get("task_id") or "").strip() or None)
-            if task_filter:
-                detail = handler.server.store.get_task_detail(task_filter)
-                if not authorized_for_task_action(eff_ident, detail["task"], "read", resolve_lane=handler.server.store.resolve_lane):
-                    raise _err("Token not authorized for this task's role.", 403)
-            elif not eff_ident.get("admin") and not eff_ident.get("advisor"):
-                handler._send_json(HTTPStatus.FORBIDDEN, {"error": "Admin or advisor token required to list all install runs."})
+            if not eff.get("admin") and not eff.get("advisor"):
+                handler._send_json(HTTPStatus.FORBIDDEN, {"error": "Admin or advisor token required for NOC check N15."})
                 return True
-            days = _parse_pos_int(qs.get("days", 7), "days") if "days" in qs else 7
-            limit = _parse_pos_int(qs.get("limit", 100), "limit") if "limit" in qs else 100
-            handler._send_json(HTTPStatus.OK, handler.server.store.list_install_runs(task_id=task_filter, days=days, limit=limit))
+            handler._send_json(HTTPStatus.OK, handler.server.store.get_noc_n15(days=_parse_pos_int(qs.get("days", 7), "days") if "days" in qs else 7, grace_sec=_parse_pos_int(qs.get("grace_sec", 60), "grace_sec") if "grace_sec" in qs else 60))
+            return True
+        is_admin_list = path == "/api/admin-runs" or (len(parts) == 4 and parts[:2] == ["api", "tasks"] and parts[3] == "admin-runs")
+        is_inst_list = path == "/api/install-runs" or (len(parts) == 4 and parts[:2] == ["api", "tasks"] and parts[3] == "install-runs")
+        if is_admin_list or is_inst_list:
+            parsed = _auth_runs_list(handler, qs, parts, ident)
+            if parsed is not None:
+                task_filter, days, limit = parsed
+                fn = handler.server.store.list_admin_runs if is_admin_list else handler.server.store.list_install_runs
+                handler._send_json(HTTPStatus.OK, fn(task_id=task_filter, days=days, limit=limit))
             return True
         return False
 
     if method != "POST" or len(parts) != 4 or parts[:2] != ["api", "tasks"] or ident is None:
         return False
     task_id, verb = unquote(parts[2]), parts[3]
+    actor = str(ident.get("label") or ident.get("prefix") or ident.get("harness") or "owner")
+    cip, board_id = handler._client_ip(), str(getattr(handler.server, "board_id", "") or "")
+    if verb in ("approve-admin", "decline-admin", "admin-receipt"):
+        return _handle_s14_post(handler, task_id, verb, ident, actor, cip, board_id)
     if verb not in ("approve-install", "decline-install", "install-consume", "install-receipt"):
         return False
     body = handler._read_json()
-    actor = str(ident.get("label") or ident.get("prefix") or ident.get("harness") or "owner")
-    cip, board_id = handler._client_ip(), str(getattr(handler.server, "board_id", "") or "")
     if verb == "approve-install":
         if not _require_owner_token(handler, ident, "Approving a software install"):
             return True

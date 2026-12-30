@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
-from board import __version__, auth_guards, installs as installs_mod, profiles as profiles_mod
+from board import __version__, admin_cards as admin_cards_mod, auth_guards, installs as installs_mod, profiles as profiles_mod
 from board.admin_routes import handle_admin_route
 from board.install_routes import handle_install_route
 from board.discovery import (
@@ -476,7 +476,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {"tasks": tasks})
                 return
 
-            if path in ("/api/install-runs",) or (path.startswith("/api/tasks/") and path.endswith("/install-runs")):
+            if path in ("/api/install-runs", "/api/admin-runs", "/api/noc/n15") or (path.startswith("/api/tasks/") and (path.endswith("/install-runs") or path.endswith("/admin-runs"))):
                 if handle_install_route(self, "GET", path, qs, None):
                     return
             if path.startswith("/api/tasks/"):
@@ -812,19 +812,14 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     branch_name=str(body.get("branch_name") or ""),
                     workspace=str(body.get("workspace") or ""),
                     remote_ref=str(body.get("remote_ref") or ""),
-                    **installs_mod.extract_create_task_kwargs(body, ident),
+                    **admin_cards_mod.extract_create_task_kwargs(body, ident),
                 )
                 self._send_json(HTTPStatus.CREATED, {"task": task, "warnings": task.get("warnings", [])})
                 return
 
             if path == "/api/tasks/next":
                 req_roles = body.get("roles")
-                if isinstance(req_roles, list) and req_roles:
-                    roles = [str(r) for r in req_roles]
-                elif body.get("role"):
-                    roles = [str(body["role"])]
-                else:
-                    roles = ["*"] if is_admin else list(ident.get("roles") or ["general"])
+                roles = [str(r) for r in req_roles] if (isinstance(req_roles, list) and req_roles) else ([str(body["role"])] if body.get("role") else (["*"] if is_admin else list(ident.get("roles") or ["general"])))
                 for r in roles:
                     if r != "*" and not authorized_for_role(ident, r, resolve_lane=self.server.store.resolve_lane):
                         raise BoardError(f"Token not authorized to claim role '{r}'.", 403)
@@ -842,7 +837,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {"task": card})
                 return
 
-            if path in ("/api/install-runs",) or (path.startswith("/api/tasks/") and path.endswith("/install-runs")):
+            if path in ("/api/install-runs", "/api/admin-runs", "/api/noc/n15") or (path.startswith("/api/tasks/") and (path.endswith("/install-runs") or path.endswith("/admin-runs"))):
                 if handle_install_route(self, "GET", path, qs, None):
                     return
             if path.startswith("/api/tasks/"):
@@ -1351,7 +1346,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     has_depends_on=("depends_on" in body),
                     author=author,
                     is_human=is_human(ident),
-                    **installs_mod.extract_update_task_kwargs(body, ident),
+                    **admin_cards_mod.extract_update_task_kwargs(body, ident),
                 )
                 self._send_json(HTTPStatus.OK, res)
                 return

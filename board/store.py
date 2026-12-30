@@ -29,7 +29,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from board import deliverables as deliverables_mod, installs as installs_mod, profiles as profiles_mod, today as today_mod
+from board import admin_cards as admin_cards_mod, deliverables as deliverables_mod, installs as installs_mod, profiles as profiles_mod, today as today_mod
 from board.catalog_store import CatalogStoreMixin
 from board.initiatives import (
     build_initiative_progress_conn,
@@ -137,7 +137,7 @@ class BoardError(Exception):
         self.status_code = status_code
 
 
-class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersStoreMixin, MaintenanceStoreMixin, profiles_mod.ProfilesStoreMixin, InstallsStoreMixin):
+class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersStoreMixin, MaintenanceStoreMixin, profiles_mod.ProfilesStoreMixin, InstallsStoreMixin, admin_cards_mod.AdminCardsStoreMixin):
     def __init__(self, db_path: Path | str | None = None, archive_days: Optional[int] = None):
         self.db_path = Path(db_path) if db_path else default_db_path()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -396,9 +396,11 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
         enrich_dependencies_conn(conn, tasks)
         enriched = enrich_subtasks_conn(conn, tasks)
         for t in enriched:
+            bid = installs_mod.resolve_board_id(self)
             deliverables_mod.enrich_deliverables(t)
             profiles_mod.enrich_task_profile_fields(t)
-            installs_mod.enrich_task_install_fields(t, board_id=installs_mod.resolve_board_id(self))
+            installs_mod.enrich_task_install_fields(t, board_id=bid)
+            admin_cards_mod.enrich_task_admin_fields(t, board_id=bid)
             t["in_initiative"] = is_in_initiative(t)
         return enriched
 
@@ -426,6 +428,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
         origin: str = "human", required_capabilities: Any = None, min_size: str = "",
         allow_metered: bool = False, max_cost_usd: Any = None,
         install_request: Any = None, install_requested_by: str = "", install_requested_origin: str = "",
+        needs_admin: Any = False, admin_requested_by: str = "", admin_requested_origin: str = "",
     ) -> Dict[str, Any]:
         """Create a ready card.
 
@@ -507,6 +510,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                     ev_payload["parent_id"] = clean_parent_id
                 self._log_event(conn, task_id, "created", ev_payload)
                 installs_mod.apply_create_install_conn(conn, task_id, inst, now)
+                admin_cards_mod.apply_create_admin_conn(conn, task_id, needs_admin=needs_admin, admin_requested_by=admin_requested_by, admin_requested_origin=admin_requested_origin, now=now)
                 if depends_on:
                     set_dependencies_conn(conn, task_id, depends_on)
                 conn.execute("COMMIT")
@@ -514,17 +518,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                 task_dict = self._enrich_tasks(conn, [dict(row)], now=now)[0]
                 task_dict["warnings"] = warnings
                 if tier == "gate" and not task_dict.get("approved_by"):
-                    emit_event(
-                        "task.gate_pending",
-                        {
-                            "task_id": task_id,
-                            "title": title,
-                            "role": resolved_role,
-                            "tier": "gate",
-                            "priority": priority,
-                            "created_by": created_by,
-                        },
-                    )
+                    emit_event("task.gate_pending", {"task_id": task_id, "title": title, "role": resolved_role, "tier": "gate", "priority": priority, "created_by": created_by})
                 return task_dict
             except Exception:
                 conn.execute("ROLLBACK")
@@ -715,6 +709,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
         filters = (
             "AND (tier != 'gate' OR approved_by IS NOT NULL) "
             "AND (install_request_json IS NULL OR (install_approved_by IS NOT NULL AND install_approval_hash IS NOT NULL)) "
+            "AND (COALESCE(needs_admin, 0) = 0 OR (admin_approval_state = 'approved' AND admin_approved_by IS NOT NULL AND admin_approval_hash IS NOT NULL)) "
             "AND (COALESCE(assigned_harness, '') = '' OR lower(assigned_harness) = ?) "
             "AND (COALESCE(assigned_worker, '') = '' OR lower(assigned_worker) = ?) "
             "AND NOT EXISTS (SELECT 1 FROM task_dependencies d JOIN tasks up ON up.id=d.depends_on_id "
@@ -755,11 +750,12 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                         "SELECT * FROM tasks WHERE status='ready' AND lower(COALESCE(assigned_worker, '')) = ? "
                         "AND (tier != 'gate' OR approved_by IS NOT NULL) "
                         "AND (install_request_json IS NULL OR (install_approved_by IS NOT NULL AND install_approval_hash IS NOT NULL)) "
+                        "AND (COALESCE(needs_admin, 0) = 0 OR (admin_approval_state = 'approved' AND admin_approved_by IS NOT NULL AND admin_approval_hash IS NOT NULL)) "
                         "AND (COALESCE(assigned_harness, '') = '' OR lower(assigned_harness) = ?) "
                         "AND NOT EXISTS (SELECT 1 FROM task_dependencies d JOIN tasks up ON up.id=d.depends_on_id "
                         "WHERE d.task_id=tasks.id AND up.status NOT IN ('done','archived')) ORDER BY priority DESC, created_at ASC"
                     )
-                    chosen = installs_mod.pick_claimable_task_conn(
+                    chosen = admin_cards_mod.pick_claimable_task_conn(
                         conn, conn.execute(direct_sql, (claimer_worker, claimer_harness)).fetchall(), worker_id or harness,
                         is_direct_pin=True, bound_worker_id=bound_worker_id, supports_install_v1=supports_install_v1,
                         allowed_roles=role_order, board_id=installs_mod.resolve_board_id(self), now=now,
@@ -767,7 +763,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                 for rname in ([] if chosen else resolved_order):
                     sql = ("SELECT * FROM tasks WHERE status='ready' " if rname == "*" else "SELECT * FROM tasks WHERE status='ready' AND role=? ") + filters + order
                     q_params = (claimer_harness, claimer_worker) if rname == "*" else (rname, claimer_harness, claimer_worker)
-                    chosen = installs_mod.pick_claimable_task_conn(
+                    chosen = admin_cards_mod.pick_claimable_task_conn(
                         conn, conn.execute(sql, q_params).fetchall(), worker_id or harness,
                         is_direct_pin=False, claim_lane=rname, bound_worker_id=bound_worker_id,
                         supports_install_v1=supports_install_v1, allowed_roles=role_order,
@@ -805,29 +801,12 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                     "claim_principal=? WHERE id=?",
                     (harness, worker_id or harness, now, now, lease_exp, now, now, token_principal(principal) or None, tid),
                 )
-                self._log_event(
-                    conn,
-                    tid,
-                    "claimed",
-                    {
-                        "harness": harness,
-                        "worker_id": worker_id,
-                        "role": chosen["role"],
-                        "assigned_harness": chosen["assigned_harness"],
-                        "assigned_worker": chosen["assigned_worker"],
-                    },
-                    run_id,
-                )
+                self._log_event(conn, tid, "claimed", {"harness": harness, "worker_id": worker_id, "role": chosen["role"], "assigned_harness": chosen["assigned_harness"], "assigned_worker": chosen["assigned_worker"]}, run_id)
+                admin_grant = admin_cards_mod.grant_and_record_admin_on_claim_conn(conn, chosen, worker_id=worker_id or harness, run_id=run_id, board_id=installs_mod.resolve_board_id(self), now=now)
                 conn.execute("COMMIT")
-
-                task_dict = self._enrich_tasks(
-                    conn, [dict(conn.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone())], now=now
-                )[0]
-                task_dict["dead_ends"] = [
-                    dict(r) for r in conn.execute("SELECT * FROM dead_ends WHERE task_id=? ORDER BY id DESC", (tid,)).fetchall()
-                ]
-                task_dict["run_id"] = run_id
-                task_dict["claim_kind"] = "build"
+                task_dict = self._enrich_tasks(conn, [dict(conn.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone())], now=now)[0]
+                task_dict["dead_ends"] = [dict(r) for r in conn.execute("SELECT * FROM dead_ends WHERE task_id=? ORDER BY id DESC", (tid,)).fetchall()]
+                task_dict.update({"run_id": run_id, "claim_kind": "build", **admin_grant})
                 return task_dict
             except Exception:
                 conn.execute("ROLLBACK")
@@ -1331,6 +1310,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                         (task_id, author or "admin", f"[Requeued] {note}", now),
                     )
                 installs_mod.invalidate_install_approval_conn(conn, task_id, reason="requeued", now=now)
+                admin_cards_mod.invalidate_admin_approval_conn(conn, task_id, reason="requeued", now=now)
                 self._log_event(conn, task_id, "requeued", {"author": author, "note": note[:200]})
                 conn.execute("COMMIT")
                 if row["status"] == "blocked":
@@ -1525,6 +1505,8 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                     conn, str(row["role"]), assigned_harness, assigned_worker
                 )
                 profiles_mod.assert_worker_assignment_allowed_conn(conn, canon_w, row)
+                if canon_h != row["assigned_harness"] or canon_w != row["assigned_worker"]:
+                    admin_cards_mod.invalidate_admin_approval_conn(conn, task_id, reason="reassigned", now=now)
                 conn.execute(
                     "UPDATE tasks SET assigned_harness=?, assigned_worker=?, updated_at=? WHERE id=?",
                     (canon_h, canon_w, now, task_id),
@@ -1791,6 +1773,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
 
                 try:
                     snapshots["health"] = [dict(r) for r in conn.execute("SELECT * FROM health_checks ORDER BY name").fetchall()]
+                    snapshots["admin_n15"] = admin_cards_mod.evaluate_noc_n15_conn(conn, now=now_ts)
                 except (sqlite3.Error, ValueError, TypeError) as exc:
                     snapshots["health"] = {"error": str(exc)}
             finally:

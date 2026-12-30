@@ -351,6 +351,8 @@ while (( CARDS_PROCESSED < WORKER_MAX_CARDS_PER_RUN )); do
   # 3. Atomic claim
   CLAIM_JSON="$(run_board_cli --json next --roles "$CLAIM_ROLES" --harness "$WORKER_HARNESS" --worker-id "$WORKER_ID" --supports-install-v1 ${REVIEW_FLAG[@]+"${REVIEW_FLAG[@]}"} 2>/dev/null || echo "{}")"
   CARD_ID=""
+  CARD_ADMIN_GRANTED="0"
+  CARD_ADMIN_POLICY_SOURCE="none"
   eval "$("$PYTHON_BIN" -c '
 import json, shlex, sys
 try:
@@ -389,7 +391,8 @@ fields = {
     "EFFECTIVE_MODEL_TIER": d.get("effective_model_tier") or (mt if mt in ("fast", "standard", "deep") else ""),
     "EFFECTIVE_THINKING_LEVEL": d.get("effective_thinking_level") or (tl if tl in ("low", "medium", "high") else ""),
     "CARD_HAS_INSTALL": "1" if (d.get("install_request") or d.get("install_request_json")) else "0",
-    "CARD_ADMIN_GRANTED": "1" if d.get("admin_granted") is True else "0",
+    "CARD_ADMIN_GRANTED": "1" if (d.get("admin_granted") is True and (d.get("claim_kind") or "build") != "review") else "0",
+    "CARD_ADMIN_POLICY_SOURCE": d.get("admin_policy_source") or "none",
     "EXTRA_CONTEXT": "\n".join(lines),
 }
 for k, v in fields.items():
@@ -499,12 +502,17 @@ if [[ -n "${CARD_WORK_DIR:-}" && -d "$CARD_WORK_DIR" ]]; then
 elif [[ -n "${TARGET_REPO_DIR:-}" && -d "$TARGET_REPO_DIR" ]]; then
   ADAPTER_WORK_DIR="$TARGET_REPO_DIR"
 fi
+ADMIN_RUN_START_TS="$(date +%s)"
 set +e
 run_adapter_sandboxed "$ADAPTER" "$ADAPTER_WORK_DIR" 200>&-
 ADAPTER_EXIT=$?
 set -e
 
 stop_heartbeat
+
+if [[ "$CLAIM_KIND" != "review" && "${CARD_ADMIN_GRANTED:-0}" == "1" ]]; then
+  submit_admin_receipt "$ADAPTER_EXIT" "$ADMIN_RUN_START_TS" || true
+fi
 
 # 7. Dead-man's switch: inspect final task status on the board
 FINAL_JSON="$(run_board_cli --json show "$CARD_ID" 2>/dev/null || echo "{}")"

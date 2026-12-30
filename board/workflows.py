@@ -234,10 +234,15 @@ def update_task_conn(
     has_install_request: bool = False,
     install_requested_by: str = "",
     install_requested_origin: str = "",
+    needs_admin: Any = None,
+    has_needs_admin: bool = False,
+    admin_requested_by: str = "",
+    admin_requested_origin: str = "",
     author: str = "human",
     is_human: bool = False,
 ) -> Dict[str, Any]:
     """Update editable fields, lane routing, and dependencies with gate-approval safety."""
+    from board import admin_cards as admin_cards_mod
     from board import installs as installs_mod
     from board import profiles as profiles_mod
     from board.auth_guards import check_tier_downgrade
@@ -372,6 +377,14 @@ def update_task_conn(
         if new_h != cur_h or new_w != cur_w:
             changes.append(f"assignment -> {store.describe_assignment(new_h, new_w)}")
 
+    admin_st = admin_cards_mod.compute_admin_patch_conn(
+        conn, row, task_id, has_needs_admin=has_needs_admin, needs_admin=needs_admin,
+        admin_requested_by=admin_requested_by, admin_requested_origin=admin_requested_origin,
+        hashed_field_changed=(hashed_field_changed or new_h != cur_h or new_w != cur_w),
+        author=author, is_human=is_human, now=now,
+    )
+    changes.extend(admin_st["changes"])
+
     # Security guard: moving into gate tier or mutating gated instructions as a non-human
     # clears prior human approval so nothing slips past a gate unreviewed.
     new_approved_by = row["approved_by"]
@@ -386,8 +399,8 @@ def update_task_conn(
         dep_ids = set_dependencies_conn(conn, task_id, depends_on)
         changes.append(f"depends_on -> {', '.join(dep_ids) if dep_ids else '(none)'}")
 
-    extra_sets: List[str] = list(inst_st["sql_parts"])
-    extra_vals: List[Any] = list(inst_st["sql_vals"])
+    extra_sets: List[str] = list(inst_st["sql_parts"]) + list(admin_st["sql_parts"])
+    extra_vals: List[Any] = list(inst_st["sql_vals"]) + list(admin_st["sql_vals"])
     if workspace is not None and "workspace" in row_keys:
         ws_clean = workspace.strip()[:64]
         if ws_clean != str(row["workspace"] or ""):
