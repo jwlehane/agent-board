@@ -58,6 +58,11 @@ Worktree: ${CARD_WORK_DIR} (branch: ${WT_BRANCH})"
     install_note="Note: Approved pre-LLM software installs for this card have already completed; any isolated user-space tools are appended at the end of PATH."
   fi
 
+  local admin_note=""
+  if [[ "${CLAIM_KIND:-build}" != "review" && "${CARD_ADMIN_GRANTED:-0}" == "1" ]]; then
+    admin_note="Note: S14 admin access is granted for this card (${CARD_ADMIN_POLICY_SOURCE:-approved}). Every privileged command is recorded to the root-owned audit log (N15)."
+  fi
+
   local pair_note=""
   if [[ "$CARD_TIER" == "pair" ]]; then
     pair_note="This is a pair-tier card: you cannot complete it yourself. When the work is done, hand it off; a different agent will review it and must agree before it counts as done."
@@ -107,6 +112,7 @@ You are autonomous worker '${WORKER_ID}' (harness='${WORKER_HARNESS}', host='${H
 You have claimed task ${CARD_ID} (run_id=${RUN_ID}, role=${CARD_ROLE}, tier=${CARD_TIER}).
 ${budget_line}
 ${install_note}
+${admin_note}
 
 ${s12_rules}
 
@@ -153,8 +159,8 @@ run_adapter_sandboxed() {
   uid_num="$(id -u)"
   dbus_sock="${XDG_RUNTIME_DIR:-/run/user/${uid_num}}/bus"
 
-  if [[ "${CARD_ADMIN_GRANTED:-0}" == "1" ]]; then
-    echo "[$(date -Iseconds)] S14 admin granted for ${CARD_ID:-unknown}; bypassing NoNewPrivileges (token still scrubbed)."
+  if [[ "${CLAIM_KIND:-build}" != "review" && "${CARD_ADMIN_GRANTED:-0}" == "1" ]]; then
+    echo "[$(date -Iseconds)] S14 admin granted for ${CARD_ID:-unknown} (${CARD_ADMIN_POLICY_SOURCE:-approved}); bypassing NoNewPrivileges (token still scrubbed)."
     (
       unset AGENT_BOARD_TOKEN WORKER_BOARD_TOKEN
       export BOARD_CLI="$RUN_BOARD_CLI"
@@ -234,4 +240,79 @@ PYEOF
     cd "$work_dir" || exit 1
     exec bash "$adapter_path"
   )
+}
+
+submit_admin_receipt() {
+  local adapter_exit="${1:-0}"
+  local start_ts="${2:-0}"
+  local outcome="ok"
+  if [[ "$adapter_exit" -eq 124 ]]; then
+    outcome="timeout"
+  elif [[ "$adapter_exit" -ne 0 ]]; then
+    outcome="failed"
+  fi
+  AGENT_BOARD_TOKEN="${WORKER_BOARD_TOKEN:-}" \
+  REPO_DIR="$REPO_DIR" \
+  BOARD_URL="${AGENT_BOARD_URL:-}" \
+  BOARD_DB="${AGENT_BOARD_DB:-}" \
+  CARD_ID="${CARD_ID:-}" \
+  RUN_ID="${RUN_ID:-}" \
+  WORKER_ID="${WORKER_ID:-}" \
+  ADAPTER_EXIT="$adapter_exit" \
+  RECEIPT_OUTCOME="$outcome" \
+  ADMIN_START_TS="$start_ts" \
+  "$PYTHON_BIN" - << 'PYEOF' 2>/dev/null || true
+import json, os, sys
+from pathlib import Path
+from urllib.request import Request, urlopen
+
+repo_dir = os.environ.get("REPO_DIR", "")
+if repo_dir and repo_dir not in sys.path:
+    sys.path.insert(0, repo_dir)
+
+from board.admin_cards import collect_admin_audit_summary
+
+sudo_dir = os.environ.get("WORKER_SUDO_IO_DIR", "").strip()
+audit_log = os.environ.get("WORKER_AUDITD_LOG", "").strip()
+start_ts = int(os.environ.get("ADMIN_START_TS") or 0)
+summary = collect_admin_audit_summary(
+    sudo_io_dir=Path(sudo_dir) if sudo_dir else None,
+    auditd_log=Path(audit_log) if audit_log else None,
+    since_ts=start_ts,
+)
+task_id = os.environ.get("CARD_ID", "").strip()
+run_id = int(os.environ.get("RUN_ID") or 0)
+worker_id = os.environ.get("WORKER_ID", "").strip()
+if not task_id or run_id < 1:
+    sys.exit(0)
+payload = {
+    "run_id": run_id,
+    "worker_id": worker_id,
+    "outcome": os.environ.get("RECEIPT_OUTCOME", "ok"),
+    "exit_code": int(os.environ.get("ADAPTER_EXIT") or 0),
+    "command_summary": summary.get("command_summary") or "",
+    "audit_ref": summary.get("audit_ref") or "",
+    "audit_verified": bool(summary.get("verified")),
+}
+board_url = os.environ.get("BOARD_URL", "").strip().rstrip("/")
+board_db = os.environ.get("BOARD_DB", "").strip()
+token = os.environ.get("AGENT_BOARD_TOKEN", "").strip()
+if board_url:
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = Request(
+        f"{board_url}/api/tasks/{task_id}/admin-receipt",
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    with urlopen(req, timeout=10) as resp:
+        resp.read()
+elif board_db:
+    from board.store import BoardStore
+    BoardStore(board_db).record_admin_receipt(
+        task_id, is_admin=True, **payload
+    )
+PYEOF
 }

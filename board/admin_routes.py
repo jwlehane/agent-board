@@ -8,7 +8,7 @@ from http import HTTPStatus
 from typing import Any, Dict, List, Optional
 from urllib.parse import unquote
 
-from board import profiles as profiles_mod
+from board import admin_cards as admin_cards_mod, profiles as profiles_mod
 from board.security import list_audit_events, record_audit_event
 from board.store import BoardError
 from board.tokens import (
@@ -114,6 +114,21 @@ def _handle_get(handler: Any, path: str, qs: Dict[str, Any], ident: Dict[str, An
         return True
 
     return False
+
+
+def _require_owner_for_admin_policy(handler: Any, ident: Dict[str, Any], body: Optional[Dict[str, Any]] = None, existing_profile: Optional[Dict[str, Any]] = None) -> bool:
+    needs_owner = False
+    if isinstance(body, dict) and ("admin_policy" in body or "admin_policy_json" in body):
+        needs_owner = True
+    if existing_profile is not None and bool(existing_profile.get("admin_policy")):
+        needs_owner = True
+    if needs_owner and not admin_cards_mod.is_owner_admin_approver(ident, handler.headers.get("Authorization")):
+        handler._send_json(HTTPStatus.FORBIDDEN, {
+            "error": "Modifying or deleting worker admin_policy requires a cryptographic owner abt_* token with human=true and admin=true.",
+            "needs_owner_token": True,
+        })
+        return False
+    return True
 
 
 def _handle_post(
@@ -273,6 +288,8 @@ def _handle_post(
         if not handler._require_admin(ident):
             return True
         body = handler._read_json()
+        if not _require_owner_for_admin_policy(handler, ident, body):
+            return True
         wid = str(body.get("worker_id") or body.get("id") or "").strip()
         profile = handler.server.store.upsert_worker_profile(
             wid, is_human=is_human(ident), actor=actor, **profiles_mod.parse_profile_payload(body)
@@ -426,6 +443,8 @@ def _handle_patch(handler: Any, path: str, parts: List[str], ident: Dict[str, An
         if not handler._require_admin(ident):
             return True
         body = handler._read_json()
+        if not _require_owner_for_admin_policy(handler, ident, body):
+            return True
         profile = handler.server.store.upsert_worker_profile(
             prof_wid, is_human=is_human(ident), actor=actor, **profiles_mod.parse_profile_payload(body)
         )
@@ -448,6 +467,9 @@ def _handle_delete(handler: Any, path: str, parts: List[str], ident: Dict[str, A
     )
     if prof_wid:
         if not handler._require_admin(ident):
+            return True
+        existing_prof = handler.server.store.get_worker_profile(prof_wid)
+        if not _require_owner_for_admin_policy(handler, ident, None, existing_profile=existing_prof):
             return True
         res = handler.server.store.delete_worker_profile(prof_wid, is_human=is_human(ident))
         record_audit_event(

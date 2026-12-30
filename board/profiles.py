@@ -164,16 +164,9 @@ def normalize_origin(val: Any) -> str:
 
 
 def normalize_admin_policy(val: Any) -> Dict[str, Any]:
-    if val is None or val == "":
-        return {}
-    if isinstance(val, str):
-        try:
-            val = json.loads(val)
-        except ValueError as exc:
-            raise _err("admin_policy must be a valid JSON object.", 400) from exc
-    if not isinstance(val, dict):
-        raise _err("admin_policy must be a JSON object.", 400)
-    return val
+    from board import admin_cards as admin_cards_mod
+
+    return admin_cards_mod.normalize_admin_policy(val)
 
 
 def normalize_locked_fields(val: Any) -> List[str]:
@@ -296,11 +289,11 @@ def upsert_worker_profile_conn(
         if (locked_by_human is not _UNSET or lock_fields) and not preserve_locked:
             raise _err("Only a human can change locked_by_human fields.", 403)
         for field in HUMAN_ONLY_ENABLE_FIELDS:
-            if field in incoming and bool(incoming[field]) and incoming[field] != base[field]:
+            if field in incoming and incoming[field] != base[field] and (field == "admin_policy" or bool(incoming[field])):
                 if preserve_locked:
                     incoming.pop(field)
                 else:
-                    raise _err("Only a human can enable allow_installs, allow_sudo_installs, or admin_policy.", 403)
+                    raise _err("Only a human can enable allow_installs, allow_sudo_installs, or modify admin_policy.", 403)
         blocked: List[str] = []
         for field, val in list(incoming.items()):
             if field in existing_locks and val != base[field]:
@@ -315,6 +308,8 @@ def upsert_worker_profile_conn(
             new_locks = set(normalize_locked_fields(locked_by_human))
         if lock_fields:
             new_locks.update(incoming.keys())
+        if "admin_policy" in incoming and bool(incoming["admin_policy"]):
+            new_locks.add("admin_policy")
 
     merged = {**base, **incoming, "locked_by_human": sorted(new_locks)}
     created_at = int(existing["created_at"]) if existing and existing.get("created_at") else now
@@ -547,6 +542,8 @@ def parse_profile_payload(body: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(body, dict):
         raise _err("Request body must be a JSON object.", 400)
     out = {k: body[k] for k in (*PROFILE_LOCKABLE_FIELDS, "locked_by_human") if k in body}
+    if "admin_policy" not in out and "admin_policy_json" in body:
+        out["admin_policy"] = body["admin_policy_json"]
     if "lock_fields" in body:
         out["lock_fields"] = _parse_bool_flag(body.get("lock_fields"), "lock_fields")
     return out

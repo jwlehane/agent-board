@@ -196,8 +196,12 @@ def _awaits_install_approval(card: Dict[str, Any]) -> bool:
     return card.get("status") == "ready" and bool(card.get("install_needs_approval"))
 
 
+def _awaits_admin_approval(card: Dict[str, Any]) -> bool:
+    return card.get("status") == "ready" and bool(card.get("admin_needs_approval"))
+
+
 def approval_items(cards: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Gate and S13 install cards a person must approve: to start, install, or accept the result."""
+    """Gate, S13 install, and S14 admin cards a person must approve."""
     out = []
     for c in cards:
         wait = int(c.get("in_status_sec") or 0)
@@ -211,6 +215,22 @@ def approval_items(cards: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                     f"{prefix}No agent can run this install until the owner approves. Waiting {_dur(wait)} in {c.get('role')}.",
                     "Approve or decline the software install",
                     key=f"install:{c['id']}",
+                    task_ids=[c["id"]],
+                    lane=str(c.get("role") or ""),
+                    priority=c.get("priority") or 0,
+                    wait_sec=wait,
+                )
+            )
+        if _awaits_admin_approval(c):
+            prefix = "An agent asked. " if c.get("admin_requested_origin") == "agent" else ""
+            out.append(
+                _item(
+                    "approve_admin",
+                    "approval",
+                    str(c.get("title") or c.get("id")),
+                    f"{prefix}No agent can run this card with admin until the owner approves. Waiting {_dur(wait)} in {c.get('role')}.",
+                    "Approve or decline admin access for this card",
+                    key=f"admin:{c['id']}",
                     task_ids=[c["id"]],
                     lane=str(c.get("role") or ""),
                     priority=c.get("priority") or 0,
@@ -357,7 +377,7 @@ def uncovered_items(
     groups: Dict[tuple, List[Dict[str, Any]]] = {}
     for c in cards:
         if c.get("status") == "ready":
-            if _awaits_start_approval(c) or _awaits_install_approval(c) or int(c.get("in_status_sec") or 0) < grace_sec:
+            if _awaits_start_approval(c) or _awaits_install_approval(c) or _awaits_admin_approval(c) or int(c.get("in_status_sec") or 0) < grace_sec:
                 continue
             key = _coverage_key(c, workers, claims)
         elif (
@@ -448,6 +468,7 @@ def stale_items(cards: List[Dict[str, Any]], skip_ids: set) -> List[Dict[str, An
         and c["id"] not in skip_ids
         and not _awaits_start_approval(c)
         and not _awaits_install_approval(c)
+        and not _awaits_admin_approval(c)
     ]
     out: List[Dict[str, Any]] = []
     specs = (
@@ -509,6 +530,19 @@ def build(
     items: List[Dict[str, Any]] = []
     items += blind_items(snapshots)
     items += health_items(snapshots.get("health"), now_ts)
+    n15 = snapshots.get("admin_n15")
+    if isinstance(n15, dict) and n15.get("ok") is False:
+        items.append(
+            _item(
+                "admin_audit_alert",
+                "health",
+                "Admin audit check (N15) flagged issues",
+                str(n15.get("summary") or "Missing or unverified admin audit receipt.")[:240],
+                str(n15.get("recommended_action") or "Inspect root-owned admin logs."),
+                key="noc:n15",
+                priority=4,
+            )
+        )
 
     cards = snapshots.get("cards")
     if isinstance(cards, list):
@@ -530,7 +564,7 @@ def build(
             if it["tier"] == "approval":
                 it["can_approve"] = (
                     is_owner_install_approver(identity)
-                    if it["kind"] == "approve_install"
+                    if it["kind"] in ("approve_install", "approve_admin")
                     else bool(can_approve_role(identity, it.get("lane"), resolve_lane=resolve_lane))
                 )
 
