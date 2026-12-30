@@ -13,7 +13,7 @@ from board.tokens import authorized_for_role
 
 def _make_role_checker(store: Any, ident: Dict[str, Any]):
     def _check(role: str) -> bool:
-        return authorized_for_role(ident, role) or authorized_for_role(ident, store.resolve_lane(role))
+        return authorized_for_role(ident, role, resolve_lane=store.resolve_lane)
 
     return _check
 

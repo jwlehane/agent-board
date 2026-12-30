@@ -9,7 +9,7 @@ from urllib.parse import quote, unquote
 
 from board.federation import DEFAULT_VISIBLE_ITEMS, MAX_VISIBLE_ITEMS, FederationManager, annotate_local_today
 from board.security import record_audit_event
-from board.tokens import is_advisor, is_human, list_tokens, reads_all_lanes
+from board.tokens import allowed_roles_for_read, is_advisor, is_human, list_tokens
 from board.webhooks import get_board_context
 
 
@@ -34,11 +34,17 @@ def _merge_workspaces(local_ws: Any, remote_boards: List[Dict[str, Any]]) -> Lis
     return items
 
 
-def _call_local_today(store: Any, *, allowed_roles: Optional[List[str]], visible: int, active_tokens: Any, workspace: str) -> Dict[str, Any]:
+def _call_local_today(
+    store: Any, *, allowed_roles: Optional[List[str]], visible: int, active_tokens: Any, workspace: str,
+    identity: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     try:
-        return store.today(allowed_roles=allowed_roles, visible=visible, active_tokens=active_tokens, workspace=workspace)
+        return store.today(allowed_roles=allowed_roles, visible=visible, active_tokens=active_tokens, workspace=workspace, identity=identity)
     except TypeError:
-        return store.today(allowed_roles=allowed_roles, visible=visible, active_tokens=active_tokens)
+        try:
+            return store.today(allowed_roles=allowed_roles, visible=visible, active_tokens=active_tokens, workspace=workspace)
+        except TypeError:
+            return store.today(allowed_roles=allowed_roles, visible=visible, active_tokens=active_tokens)
 
 
 def handle_federation_route(handler: Any, method: str, path: str, qs: Dict[str, List[str]], ident: Dict[str, Any]) -> bool:
@@ -55,7 +61,7 @@ def handle_federation_route(handler: Any, method: str, path: str, qs: Dict[str, 
     is_admin_user = bool(ident.get("admin")) and not is_advisor(ident)
 
     if path == "/api/workspaces" and method == "GET":
-        allowed = None if reads_all_lanes(ident) else list(ident.get("roles") or [])
+        allowed = allowed_roles_for_read(ident, expand_roles=store.expand_role_aliases)
         local_ws = store.list_workspaces(allowed_roles=allowed)
         handler._send_json(HTTPStatus.OK, {"workspaces": _merge_workspaces(local_ws, mgr.list_boards()) if is_admin_user else local_ws})
         return True
@@ -64,8 +70,11 @@ def handle_federation_route(handler: Any, method: str, path: str, qs: Dict[str, 
         raw_vis = _qs_first(qs, "visible", "")
         visible = _parse_int(raw_vis, "visible", minimum=1, maximum=MAX_VISIBLE_ITEMS) if raw_vis != "" else DEFAULT_VISIBLE_ITEMS
         workspace = _qs_first(qs, "workspace", "").strip()
-        allowed = None if reads_all_lanes(ident) else list(ident.get("roles") or [])
-        local_today = _call_local_today(store, allowed_roles=allowed, visible=visible, active_tokens=list_tokens(handler.server.tokens_path), workspace=workspace)
+        allowed = allowed_roles_for_read(ident, expand_roles=store.expand_role_aliases)
+        local_today = _call_local_today(
+            store, allowed_roles=allowed, visible=visible, active_tokens=list_tokens(handler.server.tokens_path),
+            workspace=workspace, identity=ident,
+        )
         kwargs = {
             "local_today": local_today,
             "local_board_id": str(getattr(handler.server, "board_id", "") or "local"),

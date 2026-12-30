@@ -1716,8 +1716,8 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
             if not allowed_roles:
                 scoped_out = True
             else:
-                role_clause = f" AND role IN ({','.join('?' for _ in allowed_roles)})"
-                role_params = list(allowed_roles)
+                role_clause = f" AND LOWER(role) IN ({','.join('?' for _ in allowed_roles)})"
+                role_params = [str(r).strip().lower() for r in allowed_roles]
         if ws_clean:
             role_clause += " AND LOWER(COALESCE(workspace, '')) = LOWER(?)"
             role_params.append(ws_clean)
@@ -1787,4 +1787,4 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                     snapshots["health"] = {"error": str(exc)}
             finally:
                 conn.close()
-        return today_mod.build(snapshots, now=now_ts, visible=visible, workspace=ws_clean, identity=identity)
+        return today_mod.build(snapshots, now=now_ts, visible=visible, workspace=ws_clean, identity=identity, resolve_lane=self.resolve_lane)

@@ -35,7 +35,7 @@ A source that could not be read becomes a visible item, never a silent zero:
 from __future__ import annotations
 
 import time
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from board.tokens import can_approve_role
 
@@ -475,6 +475,7 @@ def build(
     grace_sec: int = UNCOVERED_GRACE_SEC,
     workspace: str = "",
     identity: Optional[Dict[str, Any]] = None,
+    resolve_lane: Optional[Callable[[str], str]] = None,
 ) -> Dict[str, Any]:
     """Rank every source into one list. Returns the payload for ``GET /api/today``.
 
@@ -505,7 +506,7 @@ def build(
     if identity is not None:
         for it in items:
             if it["tier"] == "approval":
-                it["can_approve"] = bool(can_approve_role(identity, it.get("lane")))
+                it["can_approve"] = bool(can_approve_role(identity, it.get("lane"), resolve_lane=resolve_lane))
 
     items.sort(key=lambda i: (-i["score"], i["key"]))
     for rank, it in enumerate(items, 1):
