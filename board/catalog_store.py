@@ -145,15 +145,12 @@ class CatalogStoreMixin:
                     if self._worker_online(w, now)
                 ]
                 online_ids = {str(w["id"]).lower() for w in online_rows}
+                from board import profiles as profiles_mod
+
                 online_entries = [
-                    {
-                        "id": str(w["id"]),
-                        "lanes": wl,
-                        "wildcard": "*" in wl,
-                        "kind": "worker",
-                    }
+                    {"id": str(w["id"]), "lanes": wl, "wildcard": "*" in wl, "kind": "worker"}
                     for w in online_rows
-                    for wl in (self._worker_lanes(w),)
+                    for wl in (profiles_mod.effective_worker_lanes_conn(conn, w),)
                 ]
                 for tok_entry in self._active_token_entries(active_tokens, now):
                     if tok_entry["id"].lower() not in online_ids:

@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from board import deliverables as deliverables_mod
+from board import profiles as profiles_mod
 from board import today as today_mod
 from board.catalog_store import CatalogStoreMixin
 from board.initiatives import (
@@ -78,7 +79,7 @@ REVIEW_VERDICTS = {
     "reject": "changes",
     "release": "release",
 }
-VALID_BLOCK_KINDS = frozenset({"dependency", "needs_input", "capability", "transient", "stale"})
+VALID_BLOCK_KINDS = frozenset({"dependency", "needs_input", "capability", "transient", "stale", "exhausted"})
 VALID_AGENT_TYPES = frozenset({"cli", "gui", "cloud"})
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 DEFAULT_LEASE_SEC = 900  # 15 minutes; extended by worker heartbeats
@@ -137,7 +138,7 @@ class BoardError(Exception):
         self.status_code = status_code
 
 
-class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersStoreMixin, MaintenanceStoreMixin):
+class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersStoreMixin, MaintenanceStoreMixin, profiles_mod.ProfilesStoreMixin):
     def __init__(self, db_path: Path | str | None = None, archive_days: Optional[int] = None):
         self.db_path = Path(db_path) if db_path else default_db_path()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -397,6 +398,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
         enriched = enrich_subtasks_conn(conn, tasks)
         for t in enriched:
             deliverables_mod.enrich_deliverables(t)
+            profiles_mod.enrich_task_profile_fields(t)
             t["in_initiative"] = is_in_initiative(t)
         return enriched
 
@@ -420,9 +422,9 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
         parent_id: Optional[str] = None,
         model_tier: str = "auto",
         thinking_level: str = "auto",
-        branch_name: str = "",
-        workspace: str = "",
-        remote_ref: str = "",
+        branch_name: str = "", workspace: str = "", remote_ref: str = "",
+        origin: str = "human", required_capabilities: Any = None, min_size: str = "",
+        allow_metered: bool = False, max_cost_usd: Any = None,
     ) -> Dict[str, Any]:
         """Create a ready card.
 
@@ -469,45 +471,28 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                 warnings.extend(assign_warnings)
                 canon_rt, rt_warnings = self._resolve_reviewer_type_conn(conn, resolved_role, tier, reviewer_type)
                 warnings.extend(rt_warnings)
+                p1 = profiles_mod.prepare_create_task_conn(
+                    conn, task_id=task_id, role=resolved_role, parent_id=clean_parent_id, assigned_worker=canon_w,
+                    origin=origin, required_capabilities=required_capabilities, min_size=min_size,
+                    allow_metered=allow_metered, max_cost_usd=max_cost_usd,
+                )
                 conn.execute(
                     "INSERT INTO tasks(id, parent_id, title, body, status, role, tier, priority, repo, branch_name, "
                     "acceptance, created_by, assigned_harness, assigned_worker, reviewer_type, model_tier, "
-                    "thinking_level, workspace, remote_ref, created_at, updated_at, status_changed_at) "
-                    "VALUES (?, ?, ?, ?, 'ready', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        task_id,
-                        clean_parent_id,
-                        title,
-                        body or "",
-                        resolved_role,
-                        tier,
-                        priority,
-                        repo or "",
-                        clean_branch,
-                        acceptance or "",
-                        created_by,
-                        canon_h,
-                        canon_w,
-                        canon_rt or None,
-                        clean_mt,
-                        clean_tl,
-                        clean_ws,
-                        clean_rr,
-                        now,
-                        now,
-                        now,
-                    ),
+                    "thinking_level, workspace, remote_ref, origin, root_id, generation, required_capabilities_json, "
+                    "min_size, allow_metered, max_cost_usd, created_at, updated_at, status_changed_at) "
+                    "VALUES (?, ?, ?, ?, 'ready', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (task_id, clean_parent_id, title, body or "", resolved_role, tier, priority, repo or "",
+                     clean_branch, acceptance or "", created_by, canon_h, canon_w, canon_rt or None, clean_mt,
+                     clean_tl, clean_ws, clean_rr, p1["origin"], p1["root_id"], p1["generation"],
+                     p1["required_capabilities_json"], p1["min_size"], p1["allow_metered"], p1["max_cost_usd"],
+                     now, now, now),
                 )
                 ev_payload: Dict[str, Any] = {
-                    "role": resolved_role,
-                    "tier": tier,
-                    "priority": priority,
-                    "by": created_by,
-                    "assigned_harness": canon_h,
-                    "assigned_worker": canon_w,
-                    "reviewer_type": canon_rt,
-                    "model_tier": clean_mt,
-                    "thinking_level": clean_tl,
+                    "role": resolved_role, "tier": tier, "priority": priority, "by": created_by,
+                    "assigned_harness": canon_h, "assigned_worker": canon_w, "reviewer_type": canon_rt,
+                    "model_tier": clean_mt, "thinking_level": clean_tl,
+                    "origin": p1["origin"], "root_id": p1["root_id"], "generation": p1["generation"],
                 }
                 if clean_ws:
                     ev_payload["workspace"] = clean_ws
@@ -730,7 +715,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
             "ORDER BY priority DESC, "
             "CASE WHEN COALESCE(assigned_worker, '') != '' THEN 0 "
             "WHEN COALESCE(assigned_harness, '') != '' THEN 1 ELSE 2 END ASC, "
-            "created_at ASC LIMIT 1"
+            "created_at ASC"
         )
 
         with self._lock:
@@ -759,16 +744,25 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                         "AND (COALESCE(assigned_harness, '') = '' OR lower(assigned_harness) = ?) "
                         "AND NOT EXISTS (SELECT 1 FROM task_dependencies d JOIN tasks up ON up.id=d.depends_on_id "
                         "WHERE d.task_id=tasks.id AND up.status NOT IN ('done','archived')) "
-                        "ORDER BY priority DESC, created_at ASC LIMIT 1"
+                        "ORDER BY priority DESC, created_at ASC"
                     )
-                    chosen = conn.execute(direct_sql, (claimer_worker, claimer_harness)).fetchone()
+                    chosen = profiles_mod.pick_eligible_task_conn(
+                        conn, conn.execute(direct_sql, (claimer_worker, claimer_harness)).fetchall(),
+                        worker_id or harness, is_direct_pin=True,
+                    )
                 for rname in ([] if chosen else resolved_order):
                     if rname == "*":
                         sql = "SELECT * FROM tasks WHERE status='ready' " + filters + order
-                        chosen = conn.execute(sql, (claimer_harness, claimer_worker)).fetchone()
+                        chosen = profiles_mod.pick_eligible_task_conn(
+                            conn, conn.execute(sql, (claimer_harness, claimer_worker)).fetchall(),
+                            worker_id or harness, is_direct_pin=False, claim_lane=rname,
+                        )
                     else:
                         sql = "SELECT * FROM tasks WHERE status='ready' AND role=? " + filters + order
-                        chosen = conn.execute(sql, (rname, claimer_harness, claimer_worker)).fetchone()
+                        chosen = profiles_mod.pick_eligible_task_conn(
+                            conn, conn.execute(sql, (rname, claimer_harness, claimer_worker)).fetchall(),
+                            worker_id or harness, is_direct_pin=False, claim_lane=rname,
+                        )
                     if include_reviews:
                         review_pick = self._next_review_conn(conn, rname, claimer_worker, claimer_harness, principal, now)
                         if review_pick is not None and (chosen is None or review_pick["priority"] >= chosen["priority"]):
@@ -1111,7 +1105,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                 if run_id is not None:
                     conn.execute(
                         "UPDATE runs SET ended_at=?, outcome='review', notes=? WHERE id=? AND task_id=?",
-                        (now, conclusion.strip()[:300], int(run_id), task_id),
+                        (now, conclusion.strip()[:4000], int(run_id), task_id),
                     )
                 else:
                     conn.execute(
@@ -1192,7 +1186,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                 if run_id is not None:
                     conn.execute(
                         "UPDATE runs SET ended_at=COALESCE(ended_at, ?), outcome='completed', notes=? WHERE id=? AND task_id=?",
-                        (now, evidence[:300], int(run_id), task_id),
+                        (now, evidence[:4000], int(run_id), task_id),
                     )
                 else:
                     conn.execute(
@@ -1275,7 +1269,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                 if run_id is not None:
                     conn.execute(
                         "UPDATE runs SET ended_at=?, outcome='blocked', notes=? WHERE id=? AND task_id=?",
-                        (now, f"{kind}: {reason}"[:300], int(run_id), task_id),
+                        (now, f"{kind}: {reason}"[:4000], int(run_id), task_id),
                     )
                 else:
                     conn.execute(
@@ -1518,6 +1512,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                 canon_h, canon_w, warnings = self._resolve_assignment_conn(
                     conn, str(row["role"]), assigned_harness, assigned_worker
                 )
+                profiles_mod.assert_worker_assignment_allowed_conn(conn, canon_w, row)
                 conn.execute(
                     "UPDATE tasks SET assigned_harness=?, assigned_worker=?, updated_at=? WHERE id=?",
                     (canon_h, canon_w, now, task_id),
@@ -1631,10 +1626,10 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                         task_id = "t_" + secrets.token_hex(5)
                         conn.execute(
                             "INSERT INTO tasks(id, title, body, status, role, tier, priority, repo, acceptance, created_by, "
-                            "assigned_harness, created_at, updated_at, status_changed_at, import_key) "
-                            "VALUES (?, ?, ?, 'ready', ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?)",
+                            "assigned_harness, root_id, created_at, updated_at, status_changed_at, import_key) "
+                            "VALUES (?, ?, ?, 'ready', ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?)",
                             (task_id, c["title"], c.get("body") or "", target, tier, priority, c.get("acceptance") or "",
-                             created_by, canon_h, now, now, now, key),
+                             created_by, canon_h, task_id, now, now, now, key),
                         )
                         self._log_event(
                             conn, task_id, "created",
@@ -1755,7 +1750,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                         {
                             "id": str(w["id"]),
                             "harness": str(w["harness"] or ""),
-                            "lanes": self._worker_lanes(w),
+                            "lanes": profiles_mod.effective_worker_lanes_conn(conn, w),
                             "online": self._worker_online(w, now_ts),
                             "paused": bool(w["paused"]),
                         }

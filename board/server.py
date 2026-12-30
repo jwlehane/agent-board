@@ -39,6 +39,7 @@ from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
 from board import __version__
+from board import profiles as profiles_mod
 from board.admin_routes import handle_admin_route
 from board.discovery import (
     DEFAULT_DISCOVERY_PORT,
@@ -522,7 +523,8 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {"join_codes": self.server.enrollment.list_join_codes()})
                 return
 
-            if path in ("/api/audit", "/api/lanes", "/api/harnesses", "/api/tokens", "/api/invites", "/api/schedules"):
+            if (path in ("/api/audit", "/api/lanes", "/api/harnesses", "/api/tokens", "/api/invites", "/api/schedules", "/api/worker-profiles")
+                    or path.startswith("/api/worker-profiles/") or (path.startswith("/api/workers/") and path.endswith("/profile"))):
                 ident = self._require_auth(allow_local_ui=True)
                 if not ident:
                     return
@@ -598,6 +600,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
             subtasks=subtasks,
             synthesis=synthesis,
             created_by=str(body.get("created_by") or author),
+            origin=profiles_mod.origin_from_identity(ident),
         )
         self._send_json(HTTPStatus.CREATED, res)
 
@@ -806,6 +809,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     branch_name=str(body.get("branch_name") or ""),
                     workspace=str(body.get("workspace") or ""),
                     remote_ref=str(body.get("remote_ref") or ""),
+                    **profiles_mod.extract_create_task_phase1_kwargs(body, ident),
                 )
                 self._send_json(HTTPStatus.CREATED, {"task": task, "warnings": task.get("warnings", [])})
                 return
@@ -1333,6 +1337,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     has_depends_on=("depends_on" in body),
                     author=author,
                     is_human=is_human(ident),
+                    **profiles_mod.extract_update_task_phase1_kwargs(body),
                 )
                 self._send_json(HTTPStatus.OK, res)
                 return

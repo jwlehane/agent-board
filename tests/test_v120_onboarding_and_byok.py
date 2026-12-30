@@ -68,13 +68,14 @@ class TestOnboardingAndByokV120(unittest.TestCase):
         self.assertIn("dot", ids)
         self.assertIn("gemini-cli", ids)
         self.assertIn("instinct", ids)
-        self.assertEqual(MIGRATIONS[-1][0], 17)
+        self.assertIn(17, [v for v, _, _ in MIGRATIONS])
+        self.assertGreaterEqual(MIGRATIONS[-1][0], 17)
         mig_path = REPO_ROOT / "board" / "migrations.py"
         self.assertLess(len(mig_path.read_text(encoding="utf-8").splitlines()), 500)
 
         # Verify v17 seeds dot and gemini-cli idempotently on an existing DB
         res = run_migrations(self.db_path)
-        self.assertEqual(res["current_version"], 17)
+        self.assertGreaterEqual(res["current_version"], 17)
         conn = self.store._connect()
         try:
             rows = {r["id"] for r in conn.execute("SELECT id FROM harnesses").fetchall()}

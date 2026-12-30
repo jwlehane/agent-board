@@ -8,6 +8,8 @@ import sqlite3
 import time
 from typing import Any, Dict, List, Optional
 
+from board import profiles as profiles_mod
+
 
 class WorkersStoreMixin:
     """Mixin providing worker heartbeats, remote config, and standup digests for BoardStore."""
@@ -153,7 +155,7 @@ class WorkersStoreMixin:
                     )
                 conn.execute("COMMIT")
                 row = conn.execute("SELECT * FROM workers WHERE id=?", (worker_id,)).fetchone()
-                out = self._format_worker(row, now)
+                out = self._format_worker(row, now, profile=profiles_mod.get_worker_profile_conn(conn, worker_id))
                 out["harness_adapter"] = adapter_name
                 out["harness_default_cmd"] = default_cmd_val
                 return out
@@ -163,16 +165,19 @@ class WorkersStoreMixin:
             finally:
                 conn.close()
 
-    def _format_worker(self, row: sqlite3.Row, now: int) -> Dict[str, Any]:
+    def _format_worker(
+        self, row: sqlite3.Row, now: int, profile: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
         from board.store import WORKER_OFFLINE_SEC
 
+        keys = set(row.keys())
         last_seen = int(row["last_seen_at"] or 0)
         started_at = int(row["started_at"] or last_seen)
         age_s = max(0, now - last_seen)
         online = age_s <= WORKER_OFFLINE_SEC
         raw_status = row["status"] or "idle"
         display_status = "offline" if not online else ("paused" if (row["paused"] and raw_status != "running") else raw_status)
-        meta_raw = row["meta_json"] if "meta_json" in row.keys() else "{}"
+        meta_raw = row["meta_json"] if "meta_json" in keys else "{}"
         try:
             meta_obj = json.loads(meta_raw or "{}")
             if not isinstance(meta_obj, dict):
@@ -183,7 +188,7 @@ class WorkersStoreMixin:
             "id": row["id"],
             "hostname": row["hostname"],
             "harness": row["harness"],
-            "agent_type": row["agent_type"] if "agent_type" in row.keys() else "cli",
+            "agent_type": row["agent_type"] if "agent_type" in keys else "cli",
             "roles": json.loads(row["roles_json"] or '["general"]'),
             "fallbacks": json.loads(row["fallbacks_json"] or "[]"),
             "status": display_status,
@@ -200,6 +205,13 @@ class WorkersStoreMixin:
             "last_seen_age_sec": age_s,
             "config_updated_at": row["config_updated_at"],
             "meta": meta_obj,
+            "pull_mode": (row["pull_mode"] or "auto") if "pull_mode" in keys else "auto",
+            "next_look_at": row["next_look_at"] if "next_look_at" in keys else None,
+            "defer_reason": (row["defer_reason"] or "") if "defer_reason" in keys else "",
+            "auth_state": (row["auth_state"] or "ok") if "auth_state" in keys else "ok",
+            "bench_until": row["bench_until"] if "bench_until" in keys else None,
+            "bench_count": int(row["bench_count"] or 0) if "bench_count" in keys else 0,
+            "profile": profile,
         }
 
     def list_workers(self) -> List[Dict[str, Any]]:
@@ -208,7 +220,8 @@ class WorkersStoreMixin:
             conn = self._connect()
             try:
                 rows = conn.execute("SELECT * FROM workers ORDER BY last_seen_at DESC").fetchall()
-                return [self._format_worker(r, now) for r in rows]
+                pmap = {p["worker_id"].lower(): p for p in profiles_mod.list_worker_profiles_conn(conn)}
+                return [self._format_worker(r, now, profile=pmap.get(str(r["id"]).lower())) for r in rows]
             finally:
                 conn.close()
 
@@ -221,7 +234,9 @@ class WorkersStoreMixin:
             conn = self._connect()
             try:
                 row = conn.execute("SELECT * FROM workers WHERE id=?", (wid,)).fetchone()
-                return self._format_worker(row, now) if row else None
+                if not row:
+                    return None
+                return self._format_worker(row, now, profile=profiles_mod.get_worker_profile_conn(conn, wid))
             finally:
                 conn.close()
 
@@ -251,7 +266,7 @@ class WorkersStoreMixin:
                 )
                 conn.execute("COMMIT")
                 updated = conn.execute("SELECT * FROM workers WHERE id=?", (worker_id,)).fetchone()
-                return self._format_worker(updated, now)
+                return self._format_worker(updated, now, profile=profiles_mod.get_worker_profile_conn(conn, worker_id))
             except Exception:
                 conn.execute("ROLLBACK")
                 raise

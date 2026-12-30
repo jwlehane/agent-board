@@ -395,6 +395,7 @@ class ScheduleManager:
             assigned_worker=sched["assigned_worker"],
             model_tier=sched.get("model_tier", "auto"),
             thinking_level=sched.get("thinking_level", "auto"),
+            origin="orchestrator",
             **extra_kw,
         )
 

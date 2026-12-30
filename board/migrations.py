@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from board.catalog_store import BUILTIN_HARNESSES
+from board.schema_v18 import apply_migration_v18
 
 DEFAULT_SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
 _MIGRATION_LOCK = threading.Lock()
@@ -370,6 +371,7 @@ MIGRATIONS: List[Tuple[int, str, Callable[..., None]]] = [
     (15, "swarm_playbooks", _m15_swarm_playbooks),
     (16, "workspaces_and_federation", _m16_workspaces_and_federation),
     (17, "seed_v120_onboarding_harnesses", _m17_seed_v120_harnesses),
+    (18, "phase1_worker_profiles_origin_installs_admin", apply_migration_v18),
 ]
 
 
