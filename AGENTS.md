@@ -38,5 +38,5 @@ See `LINT_BUDGET.md` for current line counts and refactor ceilings.
 - Direct `assigned_worker` claims cross lane boundaries in `claim_next()` so reassigned cards are never stranded.
 - Creating an unapproved `gate`-tier task emits `task.gate_pending` so webhook listeners can notify immediately.
 - `sweep_stale_tasks()` skips `[PINNED]` cards and marks expired cards `block_kind='stale'` (never `needs_input`).
-- `adapters/agy.sh` runs under a bounded `timeout` (default `1500s`) below typical systemd `TimeoutSec=1800` so the dead-man's switch records diagnostics reliably.
+- All 8 `adapters/*.sh` (via `scripts/adapter-timeout.sh`) run under a bounded `timeout` (default `1500s`, exit code `124`; `0` disables) below typical systemd `TimeoutSec=1800` so the heartbeat loop never extends leases forever and the dead-man's switch records diagnostics reliably.
 - Pull-based worker runs drain up to `WORKER_MAX_CARDS_PER_RUN` (default `1` for backwards compatibility; set `max_cards_per_run` in `worker.json` e.g. `3` to drain backlogs) while re-checking RAM, admission, and remote pause between cards.

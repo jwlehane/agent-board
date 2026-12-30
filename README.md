@@ -482,6 +482,7 @@ Pass `--url` and `--token` (or set `AGENT_BOARD_URL` and `AGENT_BOARD_TOKEN`) to
 | `AGENT_BOARD_NO_UPDATE_CHECK` | *(unset)* | Set to `1`, `true`, or `yes` to skip the daily GitHub release check |
 | `AGENT_BOARD_LOG_DIR` | `~/.local/state/agent-board/logs` | Folder for worker run logs (respects `XDG_STATE_HOME`) |
 | `MIN_MEM_MB` / `HEARTBEAT_SEC` | `512` / `240` | Minimum free RAM (MiB) before claiming work, and heartbeat interval (seconds) |
+| `ADAPTER_TIMEOUT_SEC` / `*_TIMEOUT_SEC` / `ADAPTER_KILL_AFTER_SEC` | `1500` / `30` | Bounded execution timeout (seconds, exit code `124`; `0` disables) and `SIGKILL` grace period for all 8 adapters (`scripts/adapter-timeout.sh`). Also configurable via `"adapter_timeout_sec"` in `worker.json` |
 | `AGY_SKIP_PERMISSIONS` / `CLAUDE_SKIP_PERMISSIONS` / `GROK_SKIP_PERMISSIONS` | `0` | Set to `1` in sandboxed workers to bypass interactive permission prompts |
 | `AGY_SERVER_MODE` | `auto` | Optional Antigravity CLI server mode for `adapters/agy.sh`: `isolated` (`--no-server`), `shared` (`--server`), or `auto` (unset; no flag). Rejected flags retry cleanly without the flag |
 | `AGY_MODEL` / `AGY_EFFORT` / `AGY_ALLOW_EFFORT` / `GROK_MODEL` / `GROK_EFFORT` | *(unset)* | Optional model and effort flags (`auto`, `low`, `medium`, `high`) for `agy.sh` and `grok.sh`. In `agy.sh`, `CARD_THINKING_LEVEL` only appends `--effort` when a model is set or `AGY_ALLOW_EFFORT=1`, and rejected `--effort` flags retry once without `--effort` |

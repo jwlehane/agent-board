@@ -2,8 +2,13 @@
 # adapters/grok.sh — Harness adapter for Grok CLI (`grok`).
 # Expected env: PROMPT_FILE, CARD_ID, CARD_PRIORITY, CARD_TIER, RUN_LOG,
 #               GROK_SKIP_PERMISSIONS (0|1), GROK_MODEL / GROK_MODEL_{FAST,STANDARD,DEEP} (optional),
-#               GROK_EFFORT (optional: auto|low|medium|high|...), CARD_THINKING_LEVEL, EFFECTIVE_THINKING_LEVEL
+#               GROK_EFFORT (optional: auto|low|medium|high|...), CARD_THINKING_LEVEL, EFFECTIVE_THINKING_LEVEL,
+#               GROK_TIMEOUT_SEC / ADAPTER_TIMEOUT_SEC (optional, default 1500, 0=off)
 set -euo pipefail
+
+ADAPTER_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")" && pwd)"
+source "$ADAPTER_DIR/../scripts/adapter-timeout.sh"
+resolve_adapter_timeout "grok"
 
 GROK_BIN="$(command -v grok || echo "$HOME/.local/bin/grok")"
 PROMPT="$(cat "$PROMPT_FILE")"
@@ -43,21 +48,5 @@ if [[ "${GROK_SKIP_PERMISSIONS:-0}" == "1" ]]; then
   EXTRA_FLAGS+=("${GROK_AUTO_FLAG:---full-auto}")
 fi
 
-GROK_TIMEOUT_SEC="${GROK_TIMEOUT_SEC:-1500}"
-RUN_CMD=("$GROK_BIN" "${EXTRA_FLAGS[@]}" -p "$PROMPT")
-if command -v timeout >/dev/null 2>&1 && [[ "$GROK_TIMEOUT_SEC" =~ ^[0-9]+$ ]] && (( GROK_TIMEOUT_SEC > 0 )); then
-  RUN_CMD=(timeout --signal=TERM --kill-after=30 "$GROK_TIMEOUT_SEC" "${RUN_CMD[@]}")
-fi
-
-{
-  echo "[$(date -Iseconds)] grok-adapter start card=${CARD_ID:-unknown} bin=${GROK_BIN} timeout=${GROK_TIMEOUT_SEC}s flags=${EXTRA_FLAGS[*]:-none}"
-  set +e
-  "${RUN_CMD[@]}" 2>&1
-  rc=$?
-  set -e
-  if [[ "$rc" -eq 124 ]]; then
-    echo "[$(date -Iseconds)] grok-adapter TIMEOUT after ${GROK_TIMEOUT_SEC}s (exit=124)"
-  fi
-  echo "[$(date -Iseconds)] grok-adapter exit=${rc}"
-  exit "$rc"
-} 2>&1 | tee -a "$RUN_LOG"
+run_adapter_cmd "grok" "$GROK_BIN" "${EXTRA_FLAGS[*]:-none}" "$ADAPTER_EFF_TIMEOUT_SEC" -- \
+  "$GROK_BIN" "${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}" -p "$PROMPT"

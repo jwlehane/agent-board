@@ -42,7 +42,15 @@ The built-in CLI adapters (`agy.sh`, `claude.sh`, `codex.sh`, `aider.sh`, `openc
    - `OPENCODE_MODEL_FAST`, `OPENCODE_MODEL_STANDARD`, `OPENCODE_MODEL_DEEP`
    - `GROK_MODEL_FAST`, `GROK_MODEL_STANDARD`, `GROK_MODEL_DEEP`
 
-`adapters/agy.sh` and `adapters/grok.sh` also map `EFFECTIVE_THINKING_LEVEL` / `CARD_THINKING_LEVEL` (`low`, `medium`, `high`) to `--effort` (or `$GROK_EFFORT_FLAG`) when `*_EFFORT` is `auto` or unset, and enforce a bounded execution timeout (`AGY_TIMEOUT_SEC` / `GROK_TIMEOUT_SEC`, default `1500`s). In `adapters/agy.sh`:
+## Execution Timeouts (All 8 Adapters)
+
+All 8 built-in adapters (`agy.sh`, `grok.sh`, `claude.sh`, `codex.sh`, `aider.sh`, `opencode.sh`, `muse.sh`, `custom.sh`) wrap execution via `scripts/adapter-timeout.sh` so a hung CLI prompt never holds a lease forever:
+
+- **Precedence:** `<ADAPTER_UPPER>_TIMEOUT_SEC` (e.g., `CLAUDE_TIMEOUT_SEC`, `AGY_TIMEOUT_SEC`) → `ADAPTER_TIMEOUT_SEC` (or `"adapter_timeout_sec"` in `worker.json`) → default `1500`s. Set `0` to disable; empty strings fall through; invalid non-empty values log a warning and fall back to `1500`s.
+- **Signals & exit codes:** Runs inside an isolated process-group supervisor (Python 3 stdlib `start_new_session=True` + `os.killpg`, falling back to `timeout -s TERM -k <grace> <sec>` / `gtimeout` if Python 3 is unavailable). On expiry, sends `SIGTERM` to the entire process group and escalates to `SIGKILL` on the entire process group after `ADAPTER_KILL_AFTER_SEC` (default `30`s, must be `> 0`) if the command or any descendant survives. Normal and escalated timeouts exit **`124`**; early `SIGKILL`/OOM kills remain `137`.
+- `adapters/agy.sh` never retries on exit `124`, `137`, or `143`, even if prior output mentioned unsupported flags.
+
+`adapters/agy.sh` and `adapters/grok.sh` also map `EFFECTIVE_THINKING_LEVEL` / `CARD_THINKING_LEVEL` (`low`, `medium`, `high`) to `--effort` (or `$GROK_EFFORT_FLAG`) when `*_EFFORT` is `auto` or unset. In `adapters/agy.sh`:
 
 - `CARD_THINKING_LEVEL` only appends `--effort` when an explicit model is configured or `AGY_ALLOW_EFFORT=1`; if the CLI rejects `--effort` (older/unsupported model builds), `agy.sh` automatically retries once without `--effort`.
 - Optional `AGY_SERVER_MODE` controls interaction with the persistent Antigravity CLI server (`agy server` / `agy agentview`, CLI v1.6.1+):

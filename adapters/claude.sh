@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 # adapters/claude.sh — Harness adapter for Anthropic Claude Code CLI (`claude`).
 # Expected env: PROMPT_FILE, RUN_LOG, CLAUDE_SKIP_PERMISSIONS (0|1),
-#               CLAUDE_MODEL / CLAUDE_MODEL_{FAST,STANDARD,DEEP} (optional)
+#               CLAUDE_MODEL / CLAUDE_MODEL_{FAST,STANDARD,DEEP} (optional),
+#               CLAUDE_TIMEOUT_SEC / ADAPTER_TIMEOUT_SEC (optional, default 1500, 0=off)
 set -euo pipefail
+
+ADAPTER_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")" && pwd)"
+source "$ADAPTER_DIR/../scripts/adapter-timeout.sh"
+resolve_adapter_timeout "claude"
 
 CLAUDE_BIN="$(command -v claude || echo "$HOME/.local/bin/claude")"
 PROMPT="$(cat "$PROMPT_FILE")"
@@ -23,4 +28,5 @@ if [[ "${CLAUDE_SKIP_PERMISSIONS:-0}" == "1" ]]; then
   EXTRA_FLAGS+=(--dangerously-skip-permissions)
 fi
 
-"$CLAUDE_BIN" "${EXTRA_FLAGS[@]}" -p "$PROMPT" 2>&1 | tee -a "$RUN_LOG"
+run_adapter_cmd "claude" "$CLAUDE_BIN" "${EXTRA_FLAGS[*]:-none}" "$ADAPTER_EFF_TIMEOUT_SEC" -- \
+  "$CLAUDE_BIN" "${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}" -p "$PROMPT"
