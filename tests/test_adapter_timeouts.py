@@ -302,6 +302,33 @@ class TestAdapterTimeouts(unittest.TestCase):
                     time.sleep(0.15)
                     self.assertFalse(_pid_alive(child_pid), f"{adapter_name} left child PID {child_pid} alive")
 
+    def test_sigterm_ignoring_grandchild_killed_and_pipe_unblocked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            prompt_file = root / "prompt.txt"
+            prompt_file.write_text("hi", encoding="utf-8")
+
+            for adapter_name, env_var in (("custom", "CUSTOM_AGENT_CMD"), ("muse", "MUSE_CMD")):
+                with self.subTest(adapter=adapter_name):
+                    pid_file = root / f"{adapter_name}_grandchild.pid"
+                    run_log = root / f"{adapter_name}_grandchild.log"
+                    env = _clean_adapter_env(fake_bin, prompt_file, run_log)
+                    env[env_var] = f'(trap "" TERM; sleep 30) & echo $! > "{pid_file}"; wait'
+                    env["ADAPTER_TIMEOUT_SEC"] = "1"
+                    env["ADAPTER_KILL_AFTER_SEC"] = "1"
+                    res = subprocess.run(
+                        ["bash", str(REPO_DIR / "adapters" / f"{adapter_name}.sh")],
+                        env=env, capture_output=True, text=True, timeout=10, check=False,
+                    )
+                    self.assertEqual(res.returncode, 124, res.stderr)
+                    log_text = run_log.read_text(encoding="utf-8")
+                    self.assertIn("SIGKILL", log_text)
+                    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+                    time.sleep(0.15)
+                    self.assertFalse(_pid_alive(child_pid), f"{adapter_name} left grandchild PID {child_pid} alive")
+
     def test_unset_run_log_passthrough_and_no_command_secret_echo(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
