@@ -37,7 +37,7 @@ from urllib.request import Request, urlopen
 from board import __version__
 from board import backup as backup_mod
 from board import demo as demo_mod
-from board import hygiene_and_reroute as hr_mod
+from board import hygiene_and_reroute as hr_mod, worker_auth as worker_auth_mod
 from board.doctor import run_doctor
 from board.onboarding import clear_demo_or_setup
 from board import public_check
@@ -600,6 +600,8 @@ def _run_enroll(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
 
     if not active:
         target_boards: List[Dict[str, Any]] = []
+        if args.cmd == "worker-recheck":
+            return worker_auth_mod.run_worker_auth_cli(args, HTTPClient(args.url, args.token) if args.url else None, None if args.url else BoardStore(args.db))
         if args.url:
             target_boards.append({"url": args.url.rstrip("/"), "board_name": args.url.rstrip("/"), "enrollment_enabled": True, "source": "manual"})
         else:
@@ -899,6 +901,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_blk.add_argument("--kind", default="needs_input", choices=["dependency", "needs_input", "capability", "transient"])
     sp_blk.add_argument("--reason", required=True)
     sp_blk.add_argument("--log-tail", default="", help="Optional log tail stored redacted in runs.notes (<=20 lines / 1500 chars)")
+    sp_blk.add_argument("--failure-class", default="", help="Optional failure class (e.g. auth_required, timeout, oom)")
+    sp_blk.add_argument("--exit-code", type=int, default=None, help="Optional adapter exit code (78 triggers needs_signin)")
     sp_blk.add_argument("--run-id", type=int, default=None)
 
     sp_rr = sub.add_parser("reroute", help="Atomically reroute a running task to another lane (cap 2; 3rd -> needs_input)")
@@ -1047,6 +1051,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_whb.add_argument("--pull-mode", default=None, help="Pull mode (auto, look_on_wake, manual, maintenance_only, session, scheduled)")
     sp_whb.add_argument("--next-look-at", type=int, default=None, help="Unix timestamp of next scheduled check")
     sp_whb.add_argument("--defer-reason", default=None, help="Admission defer reason ('', low_mem, avmc_pressure)")
+    sp_whb.add_argument("--auth-state", choices=["ok", "needs_signin"], default=None, help="Report local auth state")
     sp_whb.add_argument("--cost-model", default=None, help="Worker cost model (flat, metered)")
     sp_whb.add_argument("--budget-pool-id", default=None, help="Shared budget pool id")
 
@@ -1128,6 +1133,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     add_swarm_subparsers(sub)
     add_playbook_subparsers(sub)
     add_federation_subparsers(sub)
+    worker_auth_mod.add_worker_auth_subparsers(sub)
 
     args = p.parse_args(argv)
     env_url = os.environ.get("AGENT_BOARD_URL") or ""
@@ -1351,6 +1357,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 desk_update_steps=DESK_UPDATE_STEPS,
             )
 
+        if args.cmd == "worker-recheck":
+            return worker_auth_mod.run_worker_auth_cli(args, HTTPClient(args.url, args.token) if args.url else None, None if args.url else BoardStore(args.db))
         if args.url:
             client = HTTPClient(args.url, args.token)
             if args.cmd == "list":
@@ -1485,7 +1493,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 _print_out(
                     client._req(
                         "POST", f"/api/tasks/{quote(args.task_id, safe='')}/block",
-                        {"kind": args.kind, "reason": args.reason, "run_id": args.run_id, "log_tail": args.log_tail},
+                        {"kind": args.kind, "reason": args.reason, "run_id": args.run_id, "log_tail": args.log_tail, "failure_class": args.failure_class, "exit_code": args.exit_code},
                     ), args.as_json,
                 )
             elif args.cmd == "reroute":
@@ -1560,7 +1568,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 }
                 for attr, key in (
                     ("pull_mode", "pull_mode"), ("next_look_at", "next_look_at"),
-                    ("defer_reason", "defer_reason"), ("cost_model", "cost_model"),
+                    ("defer_reason", "defer_reason"), ("auth_state", "auth_state"), ("cost_model", "cost_model"),
                     ("budget_pool_id", "budget_pool_id"),
                 ):
                     if getattr(args, attr, None) is not None:
@@ -1749,7 +1757,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     args.as_json,
                 )
             elif args.cmd == "block":
-                _print_out(store.block_task(args.task_id, "local-cli", args.kind, args.reason, args.run_id, log_tail=args.log_tail), args.as_json)
+                _print_out(store.block_task(args.task_id, "local-cli", args.kind, args.reason, args.run_id, log_tail=args.log_tail, failure_class=args.failure_class, exit_code=args.exit_code), args.as_json)
             elif args.cmd == "reroute":
                 _print_out(
                     store.reroute_task(
@@ -1820,7 +1828,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     meta_obj = dict(meta_obj or {})
                     meta_obj["supports_install_v1"] = True
                 hb_kw: Dict[str, Any] = {"agent_type": args.agent_type, "meta": meta_obj}
-                for attr in ("pull_mode", "next_look_at", "defer_reason", "cost_model", "budget_pool_id"):
+                for attr in ("pull_mode", "next_look_at", "defer_reason", "auth_state", "cost_model", "budget_pool_id"):
                     if getattr(args, attr, None) is not None:
                         hb_kw[attr] = getattr(args, attr)
                 _print_out(

@@ -8,10 +8,13 @@ set -euo pipefail
 
 ADAPTER_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")" && pwd)"
 source "$ADAPTER_DIR/../scripts/adapter-timeout.sh"
+source "$ADAPTER_DIR/../scripts/adapter-auth.sh"
 resolve_adapter_timeout "agy"
 AGY_TIMEOUT_SEC="$ADAPTER_EFF_TIMEOUT_SEC"
 
 AGY_BIN="$(command -v agy-headless || command -v agy || echo "$HOME/.local/bin/agy")"
+if [[ "${1:-}" == "--auth-check" ]]; then adapter_check_auth "agy" "$AGY_BIN"; exit $?; fi
+adapter_preflight_auth "agy" "$AGY_BIN" || exit $?
 PROMPT="$(cat "$PROMPT_FILE")"
 
 BASE_FLAGS=()
@@ -81,7 +84,7 @@ run_agy_main() {
   echo "[$(date -Iseconds)] agy-adapter start card=${CARD_ID:-unknown} bin=${AGY_BIN} timeout=$(adapter_timeout_label "$AGY_TIMEOUT_SEC") server_mode=${SERVER_MODE} flags=${RUN_FLAGS[*]:-none}"
   run_agy "${RUN_FLAGS[@]}" || rc=$?
   for _attempt in 1 2; do
-    case "$rc" in 0|124|137|143) break ;; esac
+    case "$rc" in 0|78|124|137|143) break ;; esac
     if [[ "$use_srv" == "1" ]] && grep -qiE -- '--(no-)?server.*(not supported|unsupported|unknown|incompatible|cannot be used)|unknown (flag|option).*--(no-)?server' "$TMP_OUT"; then
       echo "[$(date -Iseconds)] agy-adapter WARN: ${SERVER_FLAG} rejected (exit=${rc}); retrying without ${SERVER_FLAG}"
       use_srv=0

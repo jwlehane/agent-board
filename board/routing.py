@@ -537,7 +537,7 @@ def extract_heartbeat_kwargs(body: Dict[str, Any]) -> Dict[str, Any]:
         meta = {**(meta or {}), "supports_install_v1": True}
     out = extract_worker_config_kwargs(body)
     out["meta"] = meta
-    for key in ("cost_model", "budget_pool_id", "board_access"):
-        if body.get(key) is not None:
+    for key in ("cost_model", "budget_pool_id", "board_access", "auth_state"):
+        if body.get(key) not in (None, ""):
             out[key] = str(body[key])
     return out

@@ -29,7 +29,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from board import admin_cards as admin_cards_mod, deliverables as deliverables_mod, hygiene_and_reroute as hr_mod, installs as installs_mod, profiles as profiles_mod, routing as routing_mod, today as today_mod
+from board import admin_cards as admin_cards_mod, deliverables as deliverables_mod, hygiene_and_reroute as hr_mod, installs as installs_mod, profiles as profiles_mod, routing as routing_mod, today as today_mod, worker_auth as worker_auth_mod
 from board.catalog_store import CatalogStoreMixin
 from board.initiatives import (
     build_initiative_progress_conn,
@@ -792,7 +792,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                 run_id = int(cur.lastrowid)
                 conn.execute(
                     "UPDATE tasks SET status='running', harness=?, worker_id=?, started_at=?, heartbeat_at=?, "
-                    "lease_expires_at=?, updated_at=?, status_changed_at=?, block_kind=NULL, block_reason=NULL, "
+                    "lease_expires_at=?, updated_at=?, status_changed_at=?, block_kind=NULL, block_reason=NULL, failure_class=NULL, "
                     "claim_principal=? WHERE id=?",
                     (harness, worker_id or harness, now, now, lease_exp, now, now, token_principal(principal) or None, tid),
                 )
@@ -1221,12 +1221,15 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
     def block_task(
         self, task_id: str, author: str, kind: str = "needs_input", reason: str = "",
         run_id: Optional[int] = None, *, worker_id: str = "", log_tail: str = "",
+        failure_class: str = "", exit_code: Optional[int] = None,
     ) -> Dict[str, Any]:
         kind = (kind or "needs_input").strip().lower()
         if kind not in VALID_BLOCK_KINDS:
             raise BoardError(f"Invalid block kind '{kind}'. Must be one of: {', '.join(sorted(VALID_BLOCK_KINDS))}.")
+        eff_fc = worker_auth_mod.resolve_failure_class(failure_class, exit_code)
         reason_clean, comment_body, run_notes = hr_mod.prepare_block_texts(kind, reason, log_tail)
         now = int(time.time())
+        auth_ev = None
         with self._lock:
             conn = self._connect()
             try:
@@ -1239,10 +1242,10 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                 if run_id is not None or worker_id:
                     self._verify_run_ownership_conn(conn, row, run_id=run_id, worker_id=worker_id)
                 conn.execute(
-                    "UPDATE tasks SET status='blocked', block_kind=?, block_reason=?, lease_expires_at=NULL, "
+                    "UPDATE tasks SET status='blocked', block_kind=?, block_reason=?, failure_class=?, lease_expires_at=NULL, "
                     "reviewer_worker=NULL, reviewer_harness=NULL, reviewer_principal=NULL, review_lease_expires_at=NULL, "
                     "updated_at=?, status_changed_at=? WHERE id=?",
-                    (kind, reason_clean, now, now, task_id),
+                    (kind, reason_clean, eff_fc or None, now, now, task_id),
                 )
                 conn.execute("INSERT INTO comments(task_id, author, body, created_at) VALUES (?, ?, ?, ?)", (task_id, author or "agent", comment_body, now))
                 if run_id is not None:
@@ -1251,10 +1254,16 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                     conn.execute("UPDATE runs SET ended_at=?, outcome='blocked', notes=? WHERE task_id=? AND ended_at IS NULL", (now, run_notes, task_id))
                 else:
                     conn.execute("UPDATE runs SET ended_at=?, outcome='superseded' WHERE task_id=? AND ended_at IS NULL", (now, task_id))
-                self._log_event(conn, task_id, "blocked", {"kind": kind, "reason": reason_clean[:200], "author": author}, run_id)
+                auth_ev = worker_auth_mod.maybe_mark_auth_required_conn(conn, row, eff_fc, worker_id=worker_id, reason=reason_clean, now=now)
+                self._log_event(conn, task_id, "blocked", {"kind": kind, "reason": reason_clean[:200], "author": author, "failure_class": eff_fc or None}, run_id)
                 conn.execute("COMMIT")
-                emit_event("task.blocked", {"task_id": task_id, "title": row["title"], "role": row["role"], "author": author, "kind": kind, "reason": reason_clean})
-                return {"ok": True, "task_id": task_id, "status": "blocked", "block_kind": kind, "block_reason": reason_clean}
+                emit_event("task.blocked", {"task_id": task_id, "title": row["title"], "role": row["role"], "author": author, "kind": kind, "reason": reason_clean, "failure_class": eff_fc or None})
+                if auth_ev is not None:
+                    emit_event(auth_ev[0], auth_ev[1])
+                res = {"ok": True, "task_id": task_id, "status": "blocked", "block_kind": kind, "block_reason": reason_clean, "failure_class": eff_fc or None}
+                if eff_fc == "auth_required":
+                    res["worker_auth_state"] = "needs_signin"
+                return res
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
@@ -1293,7 +1302,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                 if not row:
                     raise BoardError(f"Task '{task_id}' not found.", 404)
                 conn.execute(
-                    "UPDATE tasks SET status='ready', block_kind=NULL, block_reason=NULL, lease_expires_at=NULL, "
+                    "UPDATE tasks SET status='ready', block_kind=NULL, block_reason=NULL, failure_class=NULL, lease_expires_at=NULL, "
                     "reviewer_worker=NULL, reviewer_harness=NULL, reviewer_principal=NULL, review_lease_expires_at=NULL, "
                     "updated_at=?, status_changed_at=? WHERE id=?",
                     (now, now, task_id),

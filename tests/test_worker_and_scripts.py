@@ -33,6 +33,8 @@ class TestWorkerAndScripts(unittest.TestCase):
             REPO_DIR / "scripts/agent-board-mcp",
             REPO_DIR / "scripts/agent-worker.sh",
             REPO_DIR / "scripts/adapter-timeout.sh",
+            REPO_DIR / "scripts/adapter-auth.sh",
+            REPO_DIR / "scripts/worker-auth-telemetry.sh",
             REPO_DIR / "scripts/worker-worktree.sh",
             REPO_DIR / "scripts/worker-sandbox.sh",
             *sorted((REPO_DIR / "adapters").glob("*.sh")),
@@ -287,6 +289,7 @@ class TestWorkerAndScripts(unittest.TestCase):
             base_env["CARD_PRIORITY"] = "4"
             base_env["CARD_TIER"] = "notify"
             base_env["RUN_LOG"] = str(run_log)
+            base_env["ADAPTER_AUTH_CHECK"] = "0"
 
             r1 = subprocess.run(["bash", str(REPO_DIR / "adapters/agy.sh")], env=base_env, capture_output=True, text=True, check=False)
             self.assertEqual(r1.returncode, 0, r1.stderr)
@@ -391,6 +394,7 @@ printf "%s\\n" "$@" > "{args_log}"
                 PROMPT_FILE=str(prompt_file),
                 CARD_ID="t_srv",
                 RUN_LOG=str(run_log),
+                ADAPTER_AUTH_CHECK="0",
             )
 
             # isolated -> --no-server

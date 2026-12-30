@@ -361,6 +361,8 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 "reason": {"type": "string"},
                 "run_id": {"type": "integer"},
                 "log_tail": {"type": "string", "description": "Optional tail stored redacted in runs.notes (<=20 lines / 1500 chars)."},
+                "failure_class": {"type": "string", "description": "Optional failure classification (e.g. auth_required, timeout, oom)."},
+                "exit_code": {"type": "integer", "description": "Optional adapter exit code (78 marks worker needs_signin)."},
             },
             "required": ["task_id", "reason"],
         },
@@ -711,7 +713,8 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
         return store.block_task(
             task_id=str(args["task_id"]), author=author, kind=str(args.get("kind") or "needs_input"),
             reason=str(args["reason"]), run_id=_mcp_int(args["run_id"], 0, "run_id") if args.get("run_id") not in (None, "") else None,
-            log_tail=str(args.get("log_tail") or ""),
+            log_tail=str(args.get("log_tail") or ""), failure_class=str(args.get("failure_class") or ""),
+            exit_code=_mcp_int(args["exit_code"], 0, "exit_code") if args.get("exit_code") not in (None, "") else None,
         )
 
     if name == "board_archive":

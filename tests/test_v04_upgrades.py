@@ -428,11 +428,12 @@ class TestV04WorkerResilienceAndAvmc(unittest.TestCase):
                 self.assertIn("avmc admission", r_defer.stdout)
                 self.assertEqual(store.get_task_detail(t1["id"])["task"]["status"], "ready")
 
-                # Worker heartbeat recorded avmc meta telemetry
+                # Worker heartbeat recorded avmc meta telemetry and defer_reason
                 w = store.list_workers()[0]
                 self.assertEqual(w["meta"]["avmc_tier"], "compact")
                 self.assertEqual(w["meta"]["avmc_open_issues"], 1)
                 self.assertIn("cgroup_version", w["meta"])
+                self.assertEqual(w["defer_reason"], "avmc_pressure")
 
                 # 2. avmc healthy -> worker claims, writes log with secret, exits 1 -> deadman redacts secret
                 mock_status["payload"] = {
@@ -456,13 +457,20 @@ class TestV04WorkerResilienceAndAvmc(unittest.TestCase):
                     check=False,
                 )
                 self.assertEqual(r_crash.returncode, 0, r_crash.stderr)
-                detail = store.get_task_detail(t1["id"])["task"]
+                detail_obj = store.get_task_detail(t1["id"])
+                detail = detail_obj["task"]
                 self.assertEqual(detail["status"], "blocked")
                 self.assertEqual(detail["block_kind"], "transient")
-                self.assertIn("Fatal crash line 42", detail["block_reason"])
+                self.assertNotIn("\n", detail["block_reason"])
+                self.assertNotIn("Fatal crash line 42", detail["block_reason"])
                 self.assertNotIn("abt_supersecret12345678", detail["block_reason"])
                 self.assertNotIn("secretbearer999", detail["block_reason"])
-                self.assertIn("[REDACTED]", detail["block_reason"])
+                run_notes = detail_obj["runs"][0]["notes"]
+                self.assertIn("Fatal crash line 42", run_notes)
+                self.assertNotIn("abt_supersecret12345678", run_notes)
+                self.assertNotIn("secretbearer999", run_notes)
+                self.assertIn("[REDACTED]", run_notes)
+                self.assertEqual(store.list_workers()[0]["defer_reason"], "")
             finally:
                 srv.shutdown()
                 srv.server_close()
