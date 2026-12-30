@@ -37,6 +37,7 @@ from urllib.request import Request, urlopen
 from board import __version__
 from board import backup as backup_mod
 from board import demo as demo_mod
+from board import hygiene_and_reroute as hr_mod
 from board.doctor import run_doctor
 from board.onboarding import clear_demo_or_setup
 from board import public_check
@@ -754,6 +755,8 @@ def _lane_payload(args: argparse.Namespace) -> Dict[str, Any]:
             out[attr] = val
     if getattr(args, "aliases", None) is not None:
         out["aliases"] = [a.strip() for a in args.aliases.split(",") if a.strip()]
+    if getattr(args, "alias_transform", None) is not None:
+        out["alias_transforms"] = hr_mod.parse_cli_alias_transforms(args.alias_transform)
     return out
 
 
@@ -895,7 +898,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_blk.add_argument("task_id")
     sp_blk.add_argument("--kind", default="needs_input", choices=["dependency", "needs_input", "capability", "transient"])
     sp_blk.add_argument("--reason", required=True)
+    sp_blk.add_argument("--log-tail", default="", help="Optional log tail stored redacted in runs.notes (<=20 lines / 1500 chars)")
     sp_blk.add_argument("--run-id", type=int, default=None)
+
+    sp_rr = sub.add_parser("reroute", help="Atomically reroute a running task to another lane (cap 2; 3rd -> needs_input)")
+    sp_rr.add_argument("task_id")
+    sp_rr.add_argument("--run-id", type=int, required=True)
+    sp_rr.add_argument("--to", "--target-role", dest="target_role", required=True, help="Target lane name or alias")
+    sp_rr.add_argument("--reason", required=True)
+    sp_rr.add_argument("--observation", default="")
+    sp_rr.add_argument("--worker-id", default="")
 
     sp_unblk = sub.add_parser("unblock", help="Return blocked/review task to ready")
     sp_unblk.add_argument("task_id")
@@ -1047,6 +1059,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         lp.add_argument("--display-name", default=None)
         lp.add_argument("--description", default=None)
         lp.add_argument("--aliases", default=None, help="Comma-separated aliases")
+        lp.add_argument("--alias-transform", action="append", default=None, help="Legacy alias transform alias=harness (repeatable)")
         lp.add_argument("--color", default=None, help="Hex colour, e.g. #38bdf8")
         lp.add_argument("--default-tier", default=None, choices=["silent", "notify", "pair", "gate"])
     l_rm = lane_sub.add_parser("remove")
@@ -1471,12 +1484,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             elif args.cmd == "block":
                 _print_out(
                     client._req(
-                        "POST",
-                        f"/api/tasks/{quote(args.task_id, safe='')}/block",
-                        {"kind": args.kind, "reason": args.reason, "run_id": args.run_id},
-                    ),
-                    args.as_json,
+                        "POST", f"/api/tasks/{quote(args.task_id, safe='')}/block",
+                        {"kind": args.kind, "reason": args.reason, "run_id": args.run_id, "log_tail": args.log_tail},
+                    ), args.as_json,
                 )
+            elif args.cmd == "reroute":
+                rr_p: Dict[str, Any] = {"run_id": args.run_id, "target_role": args.target_role, "reason": args.reason, "observation": args.observation}
+                if args.worker_id:
+                    rr_p["worker_id"] = args.worker_id
+                _print_out(client._req("POST", f"/api/tasks/{quote(args.task_id, safe='')}/reroute", rr_p), args.as_json)
             elif args.cmd == "unblock":
                 _print_out(client._req("POST", f"/api/tasks/{quote(args.task_id, safe='')}/unblock", {"note": args.note}), args.as_json)
             elif args.cmd == "approve":
@@ -1733,7 +1749,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                     args.as_json,
                 )
             elif args.cmd == "block":
-                _print_out(store.block_task(args.task_id, "local-cli", args.kind, args.reason, args.run_id), args.as_json)
+                _print_out(store.block_task(args.task_id, "local-cli", args.kind, args.reason, args.run_id, log_tail=args.log_tail), args.as_json)
+            elif args.cmd == "reroute":
+                _print_out(
+                    store.reroute_task(
+                        args.task_id, run_id=args.run_id, target_role=args.target_role,
+                        reason=args.reason, observation=args.observation, author=args.worker_id or "local-cli", worker_id=args.worker_id,
+                    ), args.as_json,
+                )
             elif args.cmd == "unblock":
                 _print_out(store.unblock_or_requeue(args.task_id, "local-cli", args.note), args.as_json)
             elif args.cmd == "approve":

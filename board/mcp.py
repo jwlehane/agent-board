@@ -223,6 +223,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 "display_name": {"type": "string"},
                 "description": {"type": "string"},
                 "aliases": {"type": "array", "items": {"type": "string"}},
+                "alias_transforms": {"type": "object", "description": "Optional alias -> {assigned_harness} rules."},
                 "default_tier": {"type": "string", "enum": ["silent", "notify", "pair", "gate"], "default": "notify"},
             },
             "required": ["name"],
@@ -358,6 +359,8 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 "task_id": {"type": "string"},
                 "kind": {"type": "string", "enum": ["dependency", "needs_input", "capability", "transient"], "default": "needs_input"},
                 "reason": {"type": "string"},
+                "run_id": {"type": "integer"},
+                "log_tail": {"type": "string", "description": "Optional tail stored redacted in runs.notes (<=20 lines / 1500 chars)."},
             },
             "required": ["task_id", "reason"],
         },
@@ -622,11 +625,9 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
             raise BoardError("Defining lanes requires an admin token.", 403)
         aliases = args.get("aliases")
         return store.create_lane(
-            name=str(args.get("name") or ""),
-            display_name=str(args.get("display_name") or ""),
-            description=str(args.get("description") or ""),
-            aliases=aliases if isinstance(aliases, (list, str)) else None,
-            default_tier=str(args.get("default_tier") or "notify"),
+            name=str(args.get("name") or ""), display_name=str(args.get("display_name") or ""),
+            description=str(args.get("description") or ""), aliases=aliases if isinstance(aliases, (list, str)) else None,
+            default_tier=str(args.get("default_tier") or "notify"), alias_transforms=args.get("alias_transforms"),
         )
 
     if name == "board_define_agent_type":
@@ -708,10 +709,9 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
         if not authorized_for_task_action(identity, detail["task"], "block", resolve_lane=store.resolve_lane):
             raise BoardError("Token not authorized for this task's role.", 403)
         return store.block_task(
-            task_id=str(args["task_id"]),
-            author=author,
-            kind=str(args.get("kind") or "needs_input"),
-            reason=str(args["reason"]),
+            task_id=str(args["task_id"]), author=author, kind=str(args.get("kind") or "needs_input"),
+            reason=str(args["reason"]), run_id=_mcp_int(args["run_id"], 0, "run_id") if args.get("run_id") not in (None, "") else None,
+            log_tail=str(args.get("log_tail") or ""),
         )
 
     if name == "board_archive":

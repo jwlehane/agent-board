@@ -645,7 +645,7 @@ def authorized_for_task_action(
         return can_approve_role(identity, role, resolve_lane=resolve_lane)
     if action in ("read", "comment"):
         return authorized_to_read(identity, role, resolve_lane=resolve_lane, task=task, now=now)
-    kind = "any" if action == "heartbeat" else ("build" if action in ("dead-end", "handoff", "complete", "block") else ("review" if action == "review" else None))
+    kind = "any" if action == "heartbeat" else ("build" if action in ("dead-end", "handoff", "complete", "block", "reroute") else ("review" if action == "review" else None))
     return authorized_for_role(identity, role, resolve_lane=resolve_lane, task=(task if kind else None), claim_kind=(kind or "any"), now=now)
 
 

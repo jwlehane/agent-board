@@ -937,11 +937,18 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                         )
                     elif verb == "block":
                         res = self.server.store.block_task(
-                            task_id=task_id,
-                            author=author,
-                            kind=str(body.get("kind") or "needs_input"),
-                            reason=str(body.get("reason") or ""),
-                            run_id=run_id,
+                            task_id=task_id, author=author, kind=str(body.get("kind") or "needs_input"),
+                            reason=str(body.get("reason") or ""), run_id=run_id,
+                            worker_id=auth_guards.assert_bound_worker_id(ident, body.get("worker_id")),
+                            log_tail=str(body.get("log_tail") or ""),
+                        )
+                    elif verb == "reroute":
+                        res = self.server.store.reroute_task(
+                            task_id=task_id, run_id=run_id,
+                            target_role=str(body.get("target_role") or body.get("role") or ""),
+                            reason=str(body.get("reason") or ""), observation=str(body.get("observation") or ""),
+                            author=author, worker_id=auth_guards.assert_bound_worker_id(ident, body.get("worker_id")),
+                            harness=harness,
                         )
                     elif verb == "unblock":
                         res = self.server.store.unblock_or_requeue(task_id, author=author, note=str(body.get("note") or ""))

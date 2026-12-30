@@ -461,6 +461,15 @@ printf "%s\\n" "$@" > "{args_log}"
             "".join(["jlc", "-", "google", "book"]),
             "".join(["google", "book"]),
             "".join(["jlc", "/", "secrets"]),
+            "".join(["chrome", "box"]),
+            "".join(["pep", "py"]),
+            "".join(["fail", "den"]),
+            "".join(["ben", "vy"]),
+            "".join(["tail2e", "7f78"]),
+            "".join(["bea", "nie"]),
+            "".join(["bra", "gi"]),
+            "".join(["jlc", "-", "machinery"]),
+            "".join(["jlc", "-", "live"]),
         ]
         files_to_scan = [
             p
@@ -468,7 +477,7 @@ printf "%s\\n" "$@" > "{args_log}"
             if p.is_file()
             and ".git" not in p.parts
             and "__pycache__" not in p.parts
-            and p.suffix in {".py", ".sh", ".sql", ".html", ".md", ".yml", ".yaml", ""}
+            and p.suffix in {".py", ".sh", ".sql", ".html", ".md", ".yml", ".yaml", ".js", ".css", ".json", ".webmanifest", ""}
         ]
         self.assertGreater(len(files_to_scan), 15)
         for path in files_to_scan:

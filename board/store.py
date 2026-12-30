@@ -29,7 +29,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from board import admin_cards as admin_cards_mod, deliverables as deliverables_mod, installs as installs_mod, profiles as profiles_mod, routing as routing_mod, today as today_mod
+from board import admin_cards as admin_cards_mod, deliverables as deliverables_mod, hygiene_and_reroute as hr_mod, installs as installs_mod, profiles as profiles_mod, routing as routing_mod, today as today_mod
 from board.catalog_store import CatalogStoreMixin
 from board.initiatives import (
     build_initiative_progress_conn,
@@ -444,9 +444,10 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
         a non-persisted ``warnings`` list (undefined lane, no worker of that type
         online, and so on).
         """
-        title = (title or "").strip()
+        title = hr_mod.strip_url_query_strings(title or "").strip()
         if not title:
             raise BoardError("Task title is required.")
+        body, acceptance, repo = (hr_mod.strip_url_query_strings(x or "") for x in (body, acceptance, repo))
         tier = (tier or "notify").strip().lower()
         if tier not in VALID_TIERS:
             raise BoardError(f"Invalid tier '{tier}'. Must be one of: {', '.join(sorted(VALID_TIERS))}.")
@@ -467,10 +468,10 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                 conn.execute("BEGIN IMMEDIATE")
                 if clean_parent_id and not conn.execute("SELECT 1 FROM tasks WHERE id=?", (clean_parent_id,)).fetchone():
                     raise BoardError(f"Parent task '{clean_parent_id}' not found.", 404)
-                resolved_role = self._resolve_lane_conn(conn, role)
+                resolved_role, alias_tf = hr_mod.resolve_lane_transform_conn(conn, role)
                 warnings = self._check_lane_defined_conn(conn, resolved_role)
                 canon_h, canon_w, assign_warnings = self._resolve_assignment_conn(
-                    conn, resolved_role, assigned_harness, assigned_worker
+                    conn, resolved_role, assigned_harness or alias_tf.get("assigned_harness", ""), assigned_worker
                 )
                 warnings.extend(assign_warnings)
                 canon_rt, rt_warnings = self._resolve_reviewer_type_conn(conn, resolved_role, tier, reviewer_type)
@@ -595,9 +596,9 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                 elif not include_archived:
                     clauses.append("status != 'archived'")
                 if role:
-                    resolved_filter_role = self._resolve_lane_conn(conn, role)
-                    clauses.append("role = ?")
-                    params.append(resolved_filter_role)
+                    fam = [r.lower() for r in hr_mod.expand_role_family_conn(conn, [role])]
+                    clauses.append(f"LOWER(role) IN ({','.join('?' for _ in fam)})")
+                    params.extend(fam)
                 ws_filter = (workspace or "").strip()
                 if ws_filter:
                     clauses.append("LOWER(COALESCE(workspace, '')) = LOWER(?)")
@@ -605,14 +606,8 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                 if allowed_roles is not None and "*" not in allowed_roles:
                     if not allowed_roles:
                         return []
-                    expanded_allowed = list(
-                        dict.fromkeys(
-                            [r for r in allowed_roles]
-                            + [self._resolve_lane_conn(conn, r) for r in allowed_roles]
-                        )
-                    )
-                    placeholders = ",".join("?" for _ in expanded_allowed)
-                    clauses.append(f"role IN ({placeholders})")
+                    expanded_allowed = [r.lower() for r in hr_mod.expand_role_family_conn(conn, allowed_roles)]
+                    clauses.append(f"LOWER(role) IN ({','.join('?' for _ in expanded_allowed)})")
                     params.extend(expanded_allowed)
 
                 where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
@@ -660,9 +655,8 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                     for r in conn.execute("SELECT * FROM dead_ends WHERE task_id=? ORDER BY id DESC", (task_id,)).fetchall()
                 ]
                 expanded_roles = (
-                    None
-                    if (allowed_roles is None or "*" in allowed_roles)
-                    else list(dict.fromkeys(list(allowed_roles) + [self._resolve_lane_conn(conn, r) for r in allowed_roles]))
+                    None if (allowed_roles is None or "*" in allowed_roles)
+                    else hr_mod.expand_role_family_conn(conn, allowed_roles)
                 )
                 return {
                     "task": task_dict,
@@ -732,14 +726,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                     conn.execute("COMMIT")
                     return None
 
-                resolved_order: List[str] = []
-                for rname in role_order:
-                    canon = self._resolve_lane_conn(conn, rname)
-                    if canon not in resolved_order:
-                        resolved_order.append(canon)
-                    if rname != "*" and rname not in resolved_order:
-                        resolved_order.append(rname)
-
+                seen_lanes: set[str] = set()
                 chosen = None
                 review_pick = None
                 # Direct worker assignments cross lane boundaries: if a card is
@@ -759,17 +746,26 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                         is_direct_pin=True, bound_worker_id=bound_worker_id, supports_install_v1=supports_install_v1,
                         allowed_roles=role_order, board_id=installs_mod.resolve_board_id(self), now=now,
                     )
-                for rname in ([] if chosen else resolved_order):
-                    sql = ("SELECT * FROM tasks WHERE status='ready' " if rname == "*" else "SELECT * FROM tasks WHERE status='ready' AND role=? ") + filters + order
-                    q_params = (claimer_harness, claimer_worker) if rname == "*" else (rname, claimer_harness, claimer_worker)
+                for rname in ([] if chosen else role_order):
+                    canon_lane = "*" if rname == "*" else self._resolve_lane_conn(conn, rname)
+                    if canon_lane.lower() in seen_lanes:
+                        continue
+                    seen_lanes.add(canon_lane.lower())
+                    if rname == "*":
+                        sql = "SELECT * FROM tasks WHERE status='ready' " + filters + order
+                        q_params: tuple[Any, ...] = (claimer_harness, claimer_worker)
+                    else:
+                        fam = [m.lower() for m in hr_mod.expand_role_family_conn(conn, [rname])]
+                        sql = f"SELECT * FROM tasks WHERE status='ready' AND LOWER(role) IN ({','.join('?' for _ in fam)}) " + filters + order
+                        q_params = (*fam, claimer_harness, claimer_worker)
                     chosen = admin_cards_mod.pick_claimable_task_conn(
                         conn, routing_mod.filter_claimable_rows_conn(conn, conn.execute(sql, q_params).fetchall(), worker_id or harness, is_mcp=is_mcp, now=now), worker_id or harness,
-                        is_direct_pin=False, claim_lane=rname, bound_worker_id=bound_worker_id,
+                        is_direct_pin=False, claim_lane=canon_lane, bound_worker_id=bound_worker_id,
                         supports_install_v1=supports_install_v1, allowed_roles=role_order,
                         board_id=installs_mod.resolve_board_id(self), now=now,
                     )
                     if include_reviews:
-                        review_pick = self._next_review_conn(conn, rname, claimer_worker, claimer_harness, principal, now)
+                        review_pick = self._next_review_conn(conn, canon_lane, claimer_worker, claimer_harness, principal, now)
                         if review_pick is not None and (chosen is None or review_pick["priority"] >= chosen["priority"]):
                             chosen = None
                             break
@@ -958,7 +954,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                 conn.close()
 
     def add_comment(self, task_id: str, author: str, body: str) -> Dict[str, Any]:
-        body = (body or "").strip()
+        body = hr_mod.strip_url_query_strings(body or "").strip()
         if not body:
             raise BoardError("Comment body is required.")
         now = int(time.time())
@@ -1038,6 +1034,9 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
         """
         if not (observation or "").strip() or not (conclusion or "").strip():
             raise BoardError("Handoff requires both 'observation' and 'conclusion'.")
+        observation, conclusion, logic_chain, caveats, verification_method, artifacts, next_human_action = (
+            hr_mod.strip_url_query_strings(x or "") for x in (observation, conclusion, logic_chain, caveats, verification_method, artifacts, next_human_action)
+        )
         now = int(time.time())
         with self._lock:
             conn = self._connect()
@@ -1125,6 +1124,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
         worker_id: str = "",
     ) -> Dict[str, Any]:
         """Mark a card done. An unapproved gate card is refused for every caller, admin included."""
+        evidence, next_human_action = hr_mod.strip_url_query_strings(evidence or ""), hr_mod.strip_url_query_strings(next_human_action or "")
         now = int(time.time())
         with self._lock:
             conn = self._connect()
@@ -1219,19 +1219,13 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                 conn.close()
 
     def block_task(
-        self,
-        task_id: str,
-        author: str,
-        kind: str = "needs_input",
-        reason: str = "",
-        run_id: Optional[int] = None,
-        *,
-        worker_id: str = "",
+        self, task_id: str, author: str, kind: str = "needs_input", reason: str = "",
+        run_id: Optional[int] = None, *, worker_id: str = "", log_tail: str = "",
     ) -> Dict[str, Any]:
         kind = (kind or "needs_input").strip().lower()
         if kind not in VALID_BLOCK_KINDS:
             raise BoardError(f"Invalid block kind '{kind}'. Must be one of: {', '.join(sorted(VALID_BLOCK_KINDS))}.")
-        reason = (reason or "Blocked").strip()
+        reason_clean, comment_body, run_notes = hr_mod.prepare_block_texts(kind, reason, log_tail)
         now = int(time.time())
         with self._lock:
             conn = self._connect()
@@ -1248,41 +1242,46 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                     "UPDATE tasks SET status='blocked', block_kind=?, block_reason=?, lease_expires_at=NULL, "
                     "reviewer_worker=NULL, reviewer_harness=NULL, reviewer_principal=NULL, review_lease_expires_at=NULL, "
                     "updated_at=?, status_changed_at=? WHERE id=?",
-                    (kind, reason, now, now, task_id),
+                    (kind, reason_clean, now, now, task_id),
                 )
-                conn.execute(
-                    "INSERT INTO comments(task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
-                    (task_id, author or "agent", f"[Blocked: {kind}] {reason}", now),
-                )
+                conn.execute("INSERT INTO comments(task_id, author, body, created_at) VALUES (?, ?, ?, ?)", (task_id, author or "agent", comment_body, now))
                 if run_id is not None:
-                    conn.execute(
-                        "UPDATE runs SET ended_at=?, outcome='blocked', notes=? WHERE id=? AND task_id=?",
-                        (now, f"{kind}: {reason}"[:4000], int(run_id), task_id),
-                    )
+                    conn.execute("UPDATE runs SET ended_at=?, outcome='blocked', notes=? WHERE id=? AND task_id=?", (now, run_notes, int(run_id), task_id))
+                elif log_tail and str(log_tail).strip():
+                    conn.execute("UPDATE runs SET ended_at=?, outcome='blocked', notes=? WHERE task_id=? AND ended_at IS NULL", (now, run_notes, task_id))
                 else:
-                    conn.execute(
-                        "UPDATE runs SET ended_at=?, outcome='superseded' WHERE task_id=? AND ended_at IS NULL",
-                        (now, task_id),
-                    )
-                self._log_event(conn, task_id, "blocked", {"kind": kind, "reason": reason[:200], "author": author}, run_id)
+                    conn.execute("UPDATE runs SET ended_at=?, outcome='superseded' WHERE task_id=? AND ended_at IS NULL", (now, task_id))
+                self._log_event(conn, task_id, "blocked", {"kind": kind, "reason": reason_clean[:200], "author": author}, run_id)
                 conn.execute("COMMIT")
-                emit_event(
-                    "task.blocked",
-                    {
-                        "task_id": task_id,
-                        "title": row["title"],
-                        "role": row["role"],
-                        "author": author,
-                        "kind": kind,
-                        "reason": reason,
-                    },
-                )
-                return {"ok": True, "task_id": task_id, "status": "blocked", "block_kind": kind}
+                emit_event("task.blocked", {"task_id": task_id, "title": row["title"], "role": row["role"], "author": author, "kind": kind, "reason": reason_clean})
+                return {"ok": True, "task_id": task_id, "status": "blocked", "block_kind": kind, "block_reason": reason_clean}
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
             finally:
                 conn.close()
+
+    def reroute_task(
+        self, task_id: str, run_id: Optional[int], target_role: str, reason: str,
+        observation: str = "", *, author: str = "agent", worker_id: str = "", harness: str = "",
+    ) -> Dict[str, Any]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                res, ev = hr_mod.reroute_task_conn(
+                    self, conn, task_id, run_id, target_role, reason, observation,
+                    author=author, worker_id=worker_id, harness=harness,
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+        if ev is not None:
+            emit_event(ev[0], ev[1])
+        return res
 
     def unblock_or_requeue(self, task_id: str, author: str, note: str = "") -> Dict[str, Any]:
         now = int(time.time())
@@ -1661,11 +1660,9 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                 if allowed_roles is not None and "*" not in allowed_roles:
                     if not allowed_roles:
                         return []
-                    expanded = list(
-                        dict.fromkeys([r for r in allowed_roles] + [self._resolve_lane_conn(conn, r) for r in allowed_roles])
-                    )
-                    clauses.append(f"role IN ({','.join('?' for _ in expanded)})")
-                    params.extend(expanded)
+                    expanded = hr_mod.expand_role_family_conn(conn, allowed_roles)
+                    clauses.append(f"LOWER(role) IN ({','.join('?' for _ in expanded)})")
+                    params.extend(r.lower() for r in expanded)
                 sql = (
                     "SELECT MIN(TRIM(workspace)) AS name, "
                     "SUM(CASE WHEN status IN ('ready', 'running', 'review', 'blocked') THEN 1 ELSE 0 END) AS open_count, "

@@ -63,6 +63,10 @@ RUNS_V18_COLUMNS: Sequence[Tuple[str, str]] = (
     ("session_name", "TEXT NOT NULL DEFAULT ''"),
 )
 
+LANES_V18_COLUMNS: Sequence[Tuple[str, str]] = (
+    ("alias_transforms_json", "TEXT NOT NULL DEFAULT '{}'"),
+)
+
 
 def _add_missing_columns(
     conn: sqlite3.Connection,
@@ -182,6 +186,7 @@ def apply_migration_v18(conn: sqlite3.Connection, _schema_path: Path | None = No
     has_tasks = _add_missing_columns(conn, "tasks", TASKS_V18_COLUMNS)
     _add_missing_columns(conn, "workers", WORKERS_V18_COLUMNS)
     _add_missing_columns(conn, "runs", RUNS_V18_COLUMNS)
+    _add_missing_columns(conn, "lanes", LANES_V18_COLUMNS)
     if has_tasks:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_root_id ON tasks(root_id)")
         _backfill_task_root_ids(conn)
