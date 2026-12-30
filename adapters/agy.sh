@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 # adapters/agy.sh — Harness adapter for Google Antigravity CLI (`agy` / `agy-headless`).
-# Expected env: PROMPT_FILE, CARD_ID, CARD_PRIORITY, CARD_TIER, RUN_LOG,
-#               AGY_SKIP_PERMISSIONS (0|1), AGY_MODEL / AGY_MODEL_{FAST,STANDARD,DEEP} (optional),
-#               AGY_EFFORT (optional: auto|low|medium|high|...), AGY_ALLOW_EFFORT (0|1),
-#               AGY_SERVER_MODE (optional: auto|isolated|shared),
-#               CARD_THINKING_LEVEL, EFFECTIVE_THINKING_LEVEL
+# Env: PROMPT_FILE, CARD_ID, CARD_PRIORITY, CARD_TIER, RUN_LOG, AGY_SKIP_PERMISSIONS (0|1),
+#      AGY_MODEL / AGY_MODEL_{FAST,STANDARD,DEEP}, AGY_EFFORT, AGY_ALLOW_EFFORT (0|1),
+#      AGY_SERVER_MODE (auto|isolated|shared), AGY_TIMEOUT_SEC / ADAPTER_TIMEOUT_SEC (default 1500, 0=off),
+#      CARD_THINKING_LEVEL, EFFECTIVE_THINKING_LEVEL
 set -euo pipefail
+
+ADAPTER_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")" && pwd)"
+source "$ADAPTER_DIR/../scripts/adapter-timeout.sh"
+resolve_adapter_timeout "agy"
+AGY_TIMEOUT_SEC="$ADAPTER_EFF_TIMEOUT_SEC"
 
 AGY_BIN="$(command -v agy-headless || command -v agy || echo "$HOME/.local/bin/agy")"
 PROMPT="$(cat "$PROMPT_FILE")"
@@ -19,24 +23,15 @@ if [[ -z "$MODEL" ]]; then
     deep) MODEL="${AGY_MODEL_DEEP:-}" ;;
   esac
 fi
-if [[ -n "$MODEL" ]]; then
-  BASE_FLAGS+=(--model "$MODEL")
-fi
-if [[ "${AGY_SKIP_PERMISSIONS:-0}" == "1" ]]; then
-  BASE_FLAGS+=(--dangerously-skip-permissions)
-fi
+[[ -n "$MODEL" ]] && BASE_FLAGS+=(--model "$MODEL")
+[[ "${AGY_SKIP_PERMISSIONS:-0}" == "1" ]] && BASE_FLAGS+=(--dangerously-skip-permissions)
 
-SERVER_FLAG=""
-SERVER_MODE="${AGY_SERVER_MODE:-auto}"
-SERVER_WARN=""
+SERVER_FLAG="" SERVER_MODE="${AGY_SERVER_MODE:-auto}" SERVER_WARN=""
 case "$SERVER_MODE" in
   ""|auto) ;;
   isolated) SERVER_FLAG="--no-server" ;;
   shared) SERVER_FLAG="--server" ;;
-  *)
-    SERVER_WARN="unknown AGY_SERVER_MODE '${SERVER_MODE}'; treating as auto"
-    SERVER_MODE="auto"
-    ;;
+  *) SERVER_WARN="unknown AGY_SERVER_MODE '${SERVER_MODE}'; treating as auto"; SERVER_MODE="auto" ;;
 esac
 
 EFFORT_VAL=""
@@ -59,41 +54,34 @@ fi
 build_flags() {
   local use_srv="$1" use_eff="$2"
   RUN_FLAGS=("${BASE_FLAGS[@]}")
-  if [[ "$use_srv" == "1" && -n "$SERVER_FLAG" ]]; then
-    RUN_FLAGS+=("$SERVER_FLAG")
-  fi
-  if [[ "$use_eff" == "1" && -n "$EFFORT_VAL" ]]; then
-    RUN_FLAGS+=(--effort "$EFFORT_VAL")
-  fi
+  if [[ "$use_srv" == "1" && -n "$SERVER_FLAG" ]]; then RUN_FLAGS+=("$SERVER_FLAG"); fi
+  if [[ "$use_eff" == "1" && -n "$EFFORT_VAL" ]]; then RUN_FLAGS+=(--effort "$EFFORT_VAL"); fi
 }
 
-AGY_TIMEOUT_SEC="${AGY_TIMEOUT_SEC:-1500}"
 TMP_OUT="$(mktemp)"
 trap 'rm -f "$TMP_OUT"' EXIT
 
 run_agy() {
-  local cmd=("$AGY_BIN" "$@" -p "$PROMPT")
-  if command -v timeout >/dev/null 2>&1 && [[ "$AGY_TIMEOUT_SEC" =~ ^[0-9]+$ ]] && (( AGY_TIMEOUT_SEC > 0 )); then
-    cmd=(timeout --signal=TERM --kill-after=30 "$AGY_TIMEOUT_SEC" "${cmd[@]}")
-  fi
-  local rc=0
-  "${cmd[@]}" 2>&1 | tee "$TMP_OUT"
+  local rc=0 had_e=0
+  case "$-" in *e*) had_e=1 ;; esac
+  set +e
+  run_with_adapter_timeout "agy" "$AGY_TIMEOUT_SEC" -- "$AGY_BIN" "$@" -p "$PROMPT" 2>&1 | tee "$TMP_OUT"
   rc="${PIPESTATUS[0]}"
+  (( had_e )) && set -e
   return "$rc"
 }
 
-{
+run_agy_main() {
   [[ -n "$SERVER_WARN" ]] && echo "[$(date -Iseconds)] agy-adapter WARN: ${SERVER_WARN}"
-  use_srv=1; [[ -z "$SERVER_FLAG" ]] && use_srv=0
-  use_eff=1; [[ -z "$EFFORT_VAL" ]] && use_eff=0
+  [[ -n "$ADAPTER_TIMEOUT_WARN" ]] && echo "[$(date -Iseconds)] agy-adapter WARN: ${ADAPTER_TIMEOUT_WARN}"
+  local use_srv=1 use_eff=1 rc=0
+  [[ -z "$SERVER_FLAG" ]] && use_srv=0
+  [[ -z "$EFFORT_VAL" ]] && use_eff=0
   build_flags "$use_srv" "$use_eff"
-  echo "[$(date -Iseconds)] agy-adapter start card=${CARD_ID:-unknown} bin=${AGY_BIN} timeout=${AGY_TIMEOUT_SEC}s server_mode=${SERVER_MODE} flags=${RUN_FLAGS[*]:-none}"
-  set +e
-  run_agy "${RUN_FLAGS[@]}"
-  rc=$?
-  set -e
+  echo "[$(date -Iseconds)] agy-adapter start card=${CARD_ID:-unknown} bin=${AGY_BIN} timeout=$(adapter_timeout_label "$AGY_TIMEOUT_SEC") server_mode=${SERVER_MODE} flags=${RUN_FLAGS[*]:-none}"
+  run_agy "${RUN_FLAGS[@]}" || rc=$?
   for _attempt in 1 2; do
-    [[ "$rc" -eq 0 ]] && break
+    case "$rc" in 0|124|137|143) break ;; esac
     if [[ "$use_srv" == "1" ]] && grep -qiE -- '--(no-)?server.*(not supported|unsupported|unknown|incompatible|cannot be used)|unknown (flag|option).*--(no-)?server' "$TMP_OUT"; then
       echo "[$(date -Iseconds)] agy-adapter WARN: ${SERVER_FLAG} rejected (exit=${rc}); retrying without ${SERVER_FLAG}"
       use_srv=0
@@ -104,14 +92,21 @@ run_agy() {
       break
     fi
     build_flags "$use_srv" "$use_eff"
-    set +e
-    run_agy "${RUN_FLAGS[@]}"
-    rc=$?
-    set -e
+    rc=0
+    run_agy "${RUN_FLAGS[@]}" || rc=$?
   done
-  if [[ "$rc" -eq 124 ]]; then
-    echo "[$(date -Iseconds)] agy-adapter TIMEOUT after ${AGY_TIMEOUT_SEC}s (exit=124)"
-  fi
   echo "[$(date -Iseconds)] agy-adapter exit=${rc}"
-  exit "$rc"
-} 2>&1 | tee -a "$RUN_LOG"
+  return "$rc"
+}
+
+RC=0
+set +e
+if [[ -n "${RUN_LOG:-}" ]]; then
+  run_agy_main 2>&1 | tee -a "$RUN_LOG"
+  RC="${PIPESTATUS[0]}"
+else
+  run_agy_main 2>&1
+  RC=$?
+fi
+set -e
+exit "$RC"

@@ -72,6 +72,7 @@ mapping = {
     "worktree": "WORKER_USE_WORKTREE",
     "worktree_root": "WORKER_WORKTREE_ROOT",
     "auto_update": "WORKER_AUTO_UPDATE",
+    "adapter_timeout_sec": "ADAPTER_TIMEOUT_SEC",
 }
 for k, env_k in mapping.items():
     if d.get(k) not in (None, ""):
@@ -79,7 +80,7 @@ for k, env_k in mapping.items():
         if override:
             print(f'export {env_k}={val}')
         else:
-            print(f'export {env_k}="${{{env_k}:-{val}}}"')
+            print(f'[[ -n "${{{env_k}:-}}" ]] || export {env_k}={val}')
 if isinstance(d.get("roles"), list) and d["roles"]:
     val = shlex.quote(",".join(d["roles"]))
     print(f'export WORKER_ROLES={val}' if override else f'export WORKER_ROLES="${{WORKER_ROLES:-{val}}}"')
@@ -518,14 +519,23 @@ FINAL_STATUS="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read()
 FINAL_REVIEWER="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("task",{}).get("reviewer_worker") or "")' <<< "$FINAL_JSON" 2>/dev/null || echo "")"
 if [[ "$CLAIM_KIND" == "review" ]]; then
   if [[ "$FINAL_STATUS" == "review" && "$(printf '%s' "$FINAL_REVIEWER" | tr '[:upper:]' '[:lower:]')" == "$(printf '%s' "$WORKER_ID" | tr '[:upper:]' '[:lower:]')" ]]; then
+    if [[ "$ADAPTER_EXIT" -eq 124 ]]; then
+      REVIEW_RELEASE_MSG="Worker '${WORKER_ID}' (${WORKER_HARNESS}) timed out (exit=124) without a verdict."
+    else
+      REVIEW_RELEASE_MSG="Worker '${WORKER_ID}' (${WORKER_HARNESS}) exited (code ${ADAPTER_EXIT}) without a verdict."
+    fi
     echo "[$(date -Iseconds)] Dead-man's switch: review of ${CARD_ID} left without a verdict (exit=${ADAPTER_EXIT}); releasing it."
     "$BOARD_CLI" review "$CARD_ID" ${RUN_ID:+--run-id "$RUN_ID"} --worker-id "$WORKER_ID" --harness "$WORKER_HARNESS" --release \
-      --notes "Worker '${WORKER_ID}' (${WORKER_HARNESS}) exited (code ${ADAPTER_EXIT}) without a verdict." >/dev/null 2>&1 || true
+      --notes "$REVIEW_RELEASE_MSG" >/dev/null 2>&1 || true
     FINAL_STATUS="review (released)"
   fi
 elif [[ "$FINAL_STATUS" == "running" ]]; then
   echo "[$(date -Iseconds)] Dead-man's switch: ${CARD_ID} still running after exit=${ADAPTER_EXIT}; marking blocked (transient)."
-  DEADMAN_REASON="Worker '${WORKER_ID}' (${WORKER_HARNESS}) exited (code ${ADAPTER_EXIT}) without closing task."
+  if [[ "$ADAPTER_EXIT" -eq 124 ]]; then
+    DEADMAN_REASON="Worker '${WORKER_ID}' (${WORKER_HARNESS}) timed out (exit=124) without closing task."
+  else
+    DEADMAN_REASON="Worker '${WORKER_ID}' (${WORKER_HARNESS}) exited (code ${ADAPTER_EXIT}) without closing task."
+  fi
   if [[ -s "$RUN_LOG" ]]; then
     REDACTED_TAIL="$("$PYTHON_BIN" - "$RUN_LOG" << 'PYEOF' 2>/dev/null || true
 import re, sys

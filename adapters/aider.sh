@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 # adapters/aider.sh — Harness adapter for Aider CLI (`aider`).
-# Expected env: PROMPT_FILE, RUN_LOG, AIDER_MODEL / AIDER_MODEL_{FAST,STANDARD,DEEP} (optional)
+# Expected env: PROMPT_FILE, RUN_LOG, AIDER_MODEL / AIDER_MODEL_{FAST,STANDARD,DEEP} (optional),
+#               AIDER_TIMEOUT_SEC / ADAPTER_TIMEOUT_SEC (optional, default 1500, 0=off)
 set -euo pipefail
+
+ADAPTER_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")" && pwd)"
+source "$ADAPTER_DIR/../scripts/adapter-timeout.sh"
+resolve_adapter_timeout "aider"
 
 AIDER_BIN="$(command -v aider || echo "aider")"
 PROMPT="$(cat "$PROMPT_FILE")"
@@ -19,4 +24,5 @@ if [[ -n "$MODEL" ]]; then
   EXTRA_FLAGS+=(--model "$MODEL")
 fi
 
-"$AIDER_BIN" "${EXTRA_FLAGS[@]}" --message "$PROMPT" --yes-always 2>&1 | tee -a "$RUN_LOG"
+run_adapter_cmd "aider" "$AIDER_BIN" "${EXTRA_FLAGS[*]:-none}" "$ADAPTER_EFF_TIMEOUT_SEC" -- \
+  "$AIDER_BIN" "${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}" --message "$PROMPT" --yes-always

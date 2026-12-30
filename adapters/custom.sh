@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # adapters/custom.sh — Generic harness adapter for any CLI agent or script.
 # Set CUSTOM_AGENT_CMD in worker.json or env (receives PROMPT_FILE and CARD_ID in env).
+# Timeout: CUSTOM_TIMEOUT_SEC / ADAPTER_TIMEOUT_SEC (optional, default 1500, 0=off).
 set -euo pipefail
 
 if [[ -z "${CUSTOM_AGENT_CMD:-}" ]]; then
@@ -8,4 +9,8 @@ if [[ -z "${CUSTOM_AGENT_CMD:-}" ]]; then
   exit 2
 fi
 
-bash -c "$CUSTOM_AGENT_CMD" 2>&1 | tee -a "$RUN_LOG"
+ADAPTER_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")" && pwd)"
+source "$ADAPTER_DIR/../scripts/adapter-timeout.sh"
+resolve_adapter_timeout "custom"
+
+run_adapter_cmd "custom" "CUSTOM_AGENT_CMD" "none" "$ADAPTER_EFF_TIMEOUT_SEC" -- bash -c "$CUSTOM_AGENT_CMD"

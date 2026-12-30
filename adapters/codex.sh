@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 # adapters/codex.sh — Harness adapter for OpenAI Codex CLI (`codex`).
-# Expected env: PROMPT_FILE, RUN_LOG, CODEX_MODEL / CODEX_MODEL_{FAST,STANDARD,DEEP} (optional)
+# Expected env: PROMPT_FILE, RUN_LOG, CODEX_MODEL / CODEX_MODEL_{FAST,STANDARD,DEEP} (optional),
+#               CODEX_TIMEOUT_SEC / ADAPTER_TIMEOUT_SEC (optional, default 1500, 0=off)
 set -euo pipefail
+
+ADAPTER_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")" && pwd)"
+source "$ADAPTER_DIR/../scripts/adapter-timeout.sh"
+resolve_adapter_timeout "codex"
 
 CODEX_BIN="$(command -v codex || echo "codex")"
 PROMPT="$(cat "$PROMPT_FILE")"
@@ -19,4 +24,5 @@ if [[ -n "$MODEL" ]]; then
   EXTRA_FLAGS+=(--model "$MODEL")
 fi
 
-"$CODEX_BIN" exec "${EXTRA_FLAGS[@]}" "$PROMPT" 2>&1 | tee -a "$RUN_LOG"
+run_adapter_cmd "codex" "$CODEX_BIN" "${EXTRA_FLAGS[*]:-none}" "$ADAPTER_EFF_TIMEOUT_SEC" -- \
+  "$CODEX_BIN" exec "${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}" "$PROMPT"

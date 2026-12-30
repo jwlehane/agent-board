@@ -32,6 +32,8 @@ class TestWorkerAndScripts(unittest.TestCase):
             REPO_DIR / "scripts/agent-board",
             REPO_DIR / "scripts/agent-board-mcp",
             REPO_DIR / "scripts/agent-worker.sh",
+            REPO_DIR / "scripts/adapter-timeout.sh",
+            REPO_DIR / "scripts/worker-worktree.sh",
             *sorted((REPO_DIR / "adapters").glob("*.sh")),
         ]
         self.assertFalse((REPO_DIR / "adapters/gemini.sh").exists(), "Deprecated gemini.sh should be removed")

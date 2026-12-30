@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 # adapters/opencode.sh — Harness adapter for OpenCode CLI (`opencode`).
-# Expected env: PROMPT_FILE, RUN_LOG, OPENCODE_MODEL / OPENCODE_MODEL_{FAST,STANDARD,DEEP} (optional)
+# Expected env: PROMPT_FILE, RUN_LOG, OPENCODE_MODEL / OPENCODE_MODEL_{FAST,STANDARD,DEEP} (optional),
+#               OPENCODE_TIMEOUT_SEC / ADAPTER_TIMEOUT_SEC (optional, default 1500, 0=off)
 set -euo pipefail
+
+ADAPTER_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")" && pwd)"
+source "$ADAPTER_DIR/../scripts/adapter-timeout.sh"
+resolve_adapter_timeout "opencode"
 
 OPENCODE_BIN="$(command -v opencode || echo "opencode")"
 PROMPT="$(cat "$PROMPT_FILE")"
@@ -19,4 +24,5 @@ if [[ -n "$MODEL" ]]; then
   EXTRA_FLAGS+=(--model "$MODEL")
 fi
 
-"$OPENCODE_BIN" run "${EXTRA_FLAGS[@]}" "$PROMPT" 2>&1 | tee -a "$RUN_LOG"
+run_adapter_cmd "opencode" "$OPENCODE_BIN" "${EXTRA_FLAGS[*]:-none}" "$ADAPTER_EFF_TIMEOUT_SEC" -- \
+  "$OPENCODE_BIN" run "${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}" "$PROMPT"
