@@ -336,7 +336,7 @@ class TestV010SwarmsSecurityWorktree(unittest.TestCase):
                 # Card A: clean completion removes worktree and persists branch_name.
                 card_a = store.create_task("Clean worktree card", role="general", priority=3)
                 capture_file = root / "card_a_ctx.txt"
-                env_a = dict(base_env, CUSTOM_AGENT_CMD=f'printf "%s\\n%s\\n" "$(pwd)" "$(git rev-parse --abbrev-ref HEAD)" > "{capture_file}"; "$BOARD_CLI" complete "$CARD_ID" --run-id "$RUN_ID" --evidence "clean ok"')
+                env_a = dict(base_env, CUSTOM_AGENT_CMD=f'printf "%s\\n%s\\n" "$(pwd -P)" "$(git rev-parse --abbrev-ref HEAD)" > "{capture_file}"; "$BOARD_CLI" complete "$CARD_ID" --run-id "$RUN_ID" --evidence "clean ok"')
                 r_a = subprocess.run(["bash", str(REPO_DIR / "scripts/agent-worker.sh"), "--worktree"], env=env_a, capture_output=True, text=True, check=False)
                 self.assertEqual(r_a.returncode, 0, r_a.stderr)
                 captured_pwd, captured_branch = capture_file.read_text(encoding="utf-8").splitlines()

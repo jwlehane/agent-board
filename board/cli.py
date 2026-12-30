@@ -37,7 +37,7 @@ from urllib.request import Request, urlopen
 from board import __version__
 from board import backup as backup_mod
 from board import demo as demo_mod
-from board import hygiene_and_reroute as hr_mod, worker_auth as worker_auth_mod
+from board import hygiene_and_reroute as hr_mod, sessions as sessions_mod, worker_auth as worker_auth_mod
 from board.doctor import run_doctor
 from board.onboarding import clear_demo_or_setup
 from board import public_check
@@ -602,6 +602,8 @@ def _run_enroll(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         target_boards: List[Dict[str, Any]] = []
         if args.cmd == "worker-recheck":
             return worker_auth_mod.run_worker_auth_cli(args, HTTPClient(args.url, args.token) if args.url else None, None if args.url else BoardStore(args.db))
+        if args.cmd in ("run-show", "run-session"):
+            return sessions_mod.run_session_cli(args, HTTPClient(args.url, args.token) if args.url else None, None if args.url else BoardStore(args.db))
         if args.url:
             target_boards.append({"url": args.url.rstrip("/"), "board_name": args.url.rstrip("/"), "enrollment_enabled": True, "source": "manual"})
         else:
@@ -842,17 +844,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_next.add_argument("--roles", default="", help="Comma-separated ordered roles/fallbacks")
     sp_next.add_argument("--harness", default=cfg.get("harness", "cli"))
     sp_next.add_argument("--worker-id", default=cfg.get("worker_id", ""))
-    sp_next.add_argument(
-        "--reviews",
-        action="store_true",
-        help="Also take pair-tier cards another agent built, to review (claim_kind=review)",
-    )
-    sp_next.add_argument(
-        "--supports-install-v1",
-        action="store_true",
-        help="Advertise S13 pre-LLM install-v1 support when claiming cards",
-    )
+    sp_next.add_argument("--reviews", action="store_true", help="Also take pair-tier cards another agent built, to review (claim_kind=review)")
+    sp_next.add_argument("--supports-install-v1", action="store_true", help="Advertise S13 pre-LLM install-v1 support when claiming cards")
     sp_next.add_argument("--manual", action="store_true", help="Explicitly claim as a human-triggered run (allows pull_mode=manual)")
+    sp_next.add_argument("--session-name", default="", help="Optional §18 readable session name recorded on runs.session_name")
 
     sp_rev = sub.add_parser("review", help="Give a reviewer's verdict on a pair-tier card another agent built")
     sp_rev.add_argument("task_id")
@@ -868,6 +863,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_hb = sub.add_parser("heartbeat", help="Extend claim lease on a running task")
     sp_hb.add_argument("task_id")
     sp_hb.add_argument("--run-id", type=int, default=None)
+    sp_hb.add_argument("--session-name", default="", help="Optional §18 readable session name to store on the run")
 
     sp_cmt = sub.add_parser("comment", help="Add a comment to a task")
     sp_cmt.add_argument("task_id")
@@ -1132,8 +1128,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     add_notify_subparser(sub)
     add_swarm_subparsers(sub)
     add_playbook_subparsers(sub)
-    add_federation_subparsers(sub)
-    worker_auth_mod.add_worker_auth_subparsers(sub)
+    add_federation_subparsers(sub); worker_auth_mod.add_worker_auth_subparsers(sub); sessions_mod.add_session_subparsers(sub)
 
     args = p.parse_args(argv)
     env_url = os.environ.get("AGENT_BOARD_URL") or ""
@@ -1359,6 +1354,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         if args.cmd == "worker-recheck":
             return worker_auth_mod.run_worker_auth_cli(args, HTTPClient(args.url, args.token) if args.url else None, None if args.url else BoardStore(args.db))
+        if args.cmd in ("run-show", "run-session"):
+            return sessions_mod.run_session_cli(args, HTTPClient(args.url, args.token) if args.url else None, None if args.url else BoardStore(args.db))
         if args.url:
             client = HTTPClient(args.url, args.token)
             if args.cmd == "list":
@@ -1437,14 +1434,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                     payload["reviews"] = True
                 if args.supports_install_v1:
                     payload["supports_install_v1"] = True
-                if args.manual:
-                    payload["manual"] = True
-                if role_list:
-                    payload["roles"] = role_list
+                if args.manual: payload["manual"] = True
+                if args.session_name: payload["session_name"] = args.session_name
+                if role_list: payload["roles"] = role_list
                 res = client._req("POST", "/api/tasks/next", payload)
                 _print_out(res.get("task") or {}, args.as_json)
             elif args.cmd == "heartbeat":
-                _print_out(client._req("POST", f"/api/tasks/{quote(args.task_id, safe='')}/heartbeat", {"run_id": args.run_id}), args.as_json)
+                hb_p = {"run_id": args.run_id, **({"session_name": args.session_name} if args.session_name else {})}
+                _print_out(client._req("POST", f"/api/tasks/{quote(args.task_id, safe='')}/heartbeat", hb_p), args.as_json)
             elif args.cmd == "comment":
                 _print_out(client._req("POST", f"/api/tasks/{quote(args.task_id, safe='')}/comment", {"body": args.body}), args.as_json)
             elif args.cmd == "handoff":
@@ -1705,14 +1702,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             elif args.cmd == "next":
                 roles = [r.strip() for r in args.roles.split(",") if r.strip()] if args.roles else ([args.role] if args.role else ["*"])
                 _print_out(
-                    store.claim_next(
-                        roles, args.harness, args.worker_id, include_reviews=args.reviews,
-                        supports_install_v1=args.supports_install_v1, manual=args.manual,
-                    ) or {},
-                    args.as_json,
-                )
+                    store.claim_next(roles, args.harness, args.worker_id, include_reviews=args.reviews, supports_install_v1=args.supports_install_v1, manual=args.manual, session_name=args.session_name) or {}, args.as_json)
             elif args.cmd == "heartbeat":
-                _print_out(store.heartbeat_task(args.task_id, run_id=args.run_id), args.as_json)
+                _print_out(store.heartbeat_task(args.task_id, run_id=args.run_id, session_name=args.session_name or None), args.as_json)
             elif args.cmd == "comment":
                 _print_out(store.add_comment(args.task_id, "local-cli", args.body), args.as_json)
             elif args.cmd == "handoff":

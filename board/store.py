@@ -29,7 +29,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from board import admin_cards as admin_cards_mod, deliverables as deliverables_mod, hygiene_and_reroute as hr_mod, installs as installs_mod, profiles as profiles_mod, routing as routing_mod, today as today_mod, worker_auth as worker_auth_mod
+from board import admin_cards as admin_cards_mod, deliverables as deliverables_mod, hygiene_and_reroute as hr_mod, installs as installs_mod, profiles as profiles_mod, routing as routing_mod, sessions as sessions_mod, today as today_mod, worker_auth as worker_auth_mod
 from board.catalog_store import CatalogStoreMixin
 from board.initiatives import (
     build_initiative_progress_conn,
@@ -395,6 +395,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
 
         enrich_dependencies_conn(conn, tasks)
         enriched = enrich_subtasks_conn(conn, tasks)
+        sessions_mod.attach_latest_session_names_conn(conn, enriched)
         for t in enriched:
             bid = installs_mod.resolve_board_id(self)
             deliverables_mod.enrich_deliverables(t)
@@ -679,7 +680,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
         lease_sec: int = DEFAULT_LEASE_SEC,
         include_reviews: bool = False, principal: str = "",
         bound_worker_id: Optional[str] = None, supports_install_v1: bool = False,
-        manual: bool = False, is_mcp: bool = False,
+        manual: bool = False, is_mcp: bool = False, session_name: str = "",
     ) -> Optional[Dict[str, Any]]:
         """Atomically claim the highest-priority ready task matching ordered roles.
 
@@ -774,20 +775,18 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                         break
 
                 if review_pick is not None:
-                    return self._claim_review_conn(conn, review_pick, worker_id or harness, harness, principal, lease_exp, now)
+                    return self._claim_review_conn(conn, review_pick, worker_id or harness, harness, principal, lease_exp, now, session_name=session_name)
 
                 if not chosen:
                     conn.execute("COMMIT")
                     return None
 
                 tid = chosen["id"]
-                conn.execute(
-                    "UPDATE runs SET ended_at=?, outcome='superseded' WHERE task_id=? AND ended_at IS NULL",
-                    (now, tid),
-                )
+                eff_session = sessions_mod.resolve_claim_session_name(chosen, worker_id=worker_id or harness, session_name=session_name)
+                conn.execute("UPDATE runs SET ended_at=?, outcome='superseded' WHERE task_id=? AND ended_at IS NULL", (now, tid))
                 cur = conn.execute(
-                    "INSERT INTO runs(task_id, worker_id, harness, started_at, heartbeat_at) VALUES (?, ?, ?, ?, ?)",
-                    (tid, worker_id or harness, harness, now, now),
+                    "INSERT INTO runs(task_id, worker_id, harness, started_at, heartbeat_at, session_name) VALUES (?, ?, ?, ?, ?, ?)",
+                    (tid, worker_id or harness, harness, now, now, eff_session),
                 )
                 run_id = int(cur.lastrowid)
                 conn.execute(
@@ -801,7 +800,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                 conn.execute("COMMIT")
                 task_dict = self._enrich_tasks(conn, [dict(conn.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone())], now=now)[0]
                 task_dict["dead_ends"] = [dict(r) for r in conn.execute("SELECT * FROM dead_ends WHERE task_id=? ORDER BY id DESC", (tid,)).fetchall()]
-                task_dict.update({"run_id": run_id, "claim_kind": "build", **admin_grant})
+                task_dict.update({"run_id": run_id, "claim_kind": "build", "session_name": eff_session, **admin_grant})
                 return task_dict
             except Exception:
                 conn.execute("ROLLBACK")
@@ -899,12 +898,8 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                     )
 
     def heartbeat_task(
-        self,
-        task_id: str,
-        run_id: Optional[int] = None,
-        lease_sec: int = DEFAULT_LEASE_SEC,
-        *,
-        worker_id: str = "",
+        self, task_id: str, run_id: Optional[int] = None, lease_sec: int = DEFAULT_LEASE_SEC,
+        *, worker_id: str = "", session_name: Optional[str] = None,
     ) -> Dict[str, Any]:
         now = int(time.time())
         lease_exp = now + max(60, min(7200, int(lease_sec)))
@@ -916,37 +911,45 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                 row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
                 if not row:
                     raise BoardError(f"Task '{task_id}' not found.", 404)
-                is_review_slot = bool(
-                    row["status"] == "review" and row["tier"] == "pair" and (row["reviewer_worker"] or "").strip()
-                )
-                self._verify_run_ownership_conn(
-                    conn, row, run_id=run_id, worker_id=worker_id, is_review_slot=is_review_slot
-                )
+                is_review_slot = bool(row["status"] == "review" and row["tier"] == "pair" and (row["reviewer_worker"] or "").strip())
+                self._verify_run_ownership_conn(conn, row, run_id=run_id, worker_id=worker_id, is_review_slot=is_review_slot)
                 if is_review_slot:
-                    conn.execute(
-                        "UPDATE tasks SET review_lease_expires_at=?, updated_at=? WHERE id=?",
-                        (lease_exp, now, task_id),
-                    )
-                    if run_id is not None:
-                        conn.execute(
-                            "UPDATE runs SET heartbeat_at=? WHERE id=? AND task_id=? AND ended_at IS NULL",
-                            (now, int(run_id), task_id),
-                        )
+                    conn.execute("UPDATE tasks SET review_lease_expires_at=?, updated_at=? WHERE id=?", (lease_exp, now, task_id))
+                    eff_sn = sessions_mod.update_run_heartbeat_conn(conn, task_id, run_id, now, session_name=session_name)
                     conn.execute("COMMIT")
-                    return {"ok": True, "task_id": task_id, "heartbeat_at": now, "lease_expires_at": lease_exp, "claim_kind": "review"}
+                    return {"ok": True, "task_id": task_id, "heartbeat_at": now, "lease_expires_at": lease_exp, "claim_kind": "review", **({"session_name": eff_sn} if eff_sn else {})}
                 if row["status"] != "running":
                     raise BoardError(f"Task '{task_id}' is '{row['status']}', not 'running'.", 409)
-                conn.execute(
-                    "UPDATE tasks SET heartbeat_at=?, lease_expires_at=?, updated_at=? WHERE id=?",
-                    (now, lease_exp, now, task_id),
-                )
-                if run_id is not None:
-                    conn.execute(
-                        "UPDATE runs SET heartbeat_at=? WHERE id=? AND task_id=? AND ended_at IS NULL",
-                        (now, int(run_id), task_id),
-                    )
+                conn.execute("UPDATE tasks SET heartbeat_at=?, lease_expires_at=?, updated_at=? WHERE id=?", (now, lease_exp, now, task_id))
+                eff_sn = sessions_mod.update_run_heartbeat_conn(conn, task_id, run_id, now, session_name=session_name)
                 conn.execute("COMMIT")
-                return {"ok": True, "task_id": task_id, "heartbeat_at": now, "lease_expires_at": lease_exp}
+                return {"ok": True, "task_id": task_id, "heartbeat_at": now, "lease_expires_at": lease_exp, **({"session_name": eff_sn} if eff_sn else {})}
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def get_run(self, run_id: int) -> Dict[str, Any]:
+        with self._lock:
+            conn = self._connect()
+            try: return sessions_mod.get_run_conn(conn, run_id)
+            finally: conn.close()
+
+    def list_task_runs(self, task_id: str, limit: int = 20) -> List[Dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            try: return sessions_mod.list_task_runs_conn(conn, task_id, limit=limit)
+            finally: conn.close()
+
+    def update_run_session_name(self, task_id: str, run_id: int, session_name: str, *, worker_id: str = "", is_admin: bool = False) -> Dict[str, Any]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                res = sessions_mod.update_run_session_name_conn(conn, self, task_id, run_id, session_name, worker_id=worker_id, is_admin=is_admin)
+                conn.execute("COMMIT")
+                return res
             except Exception:
                 conn.execute("ROLLBACK")
                 raise

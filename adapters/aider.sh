@@ -7,14 +7,16 @@ set -euo pipefail
 ADAPTER_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")" && pwd)"
 source "$ADAPTER_DIR/../scripts/adapter-timeout.sh"
 source "$ADAPTER_DIR/../scripts/adapter-auth.sh"
+source "$ADAPTER_DIR/../scripts/adapter-session.sh"
 resolve_adapter_timeout "aider"
 
 AIDER_BIN="$(command -v aider || echo "aider")"
 if [[ "${1:-}" == "--auth-check" ]]; then adapter_check_auth "aider" "$AIDER_BIN"; exit $?; fi
 adapter_preflight_auth "aider" "$AIDER_BIN" || exit $?
-PROMPT="$(cat "$PROMPT_FILE")"
+adapter_prepare_session "aider" "$AIDER_BIN"
+trap 'adapter_cleanup_session' EXIT
 
-EXTRA_FLAGS=()
+EXTRA_FLAGS=("${ADAPTER_SESSION_FLAGS[@]+"${ADAPTER_SESSION_FLAGS[@]}"}")
 MODEL="${AIDER_MODEL:-}"
 if [[ -z "$MODEL" ]]; then
   case "${EFFECTIVE_MODEL_TIER:-}" in

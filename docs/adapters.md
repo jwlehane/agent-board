@@ -19,6 +19,24 @@ When `scripts/agent-worker.sh` claims a task, it exports:
 | `CARD_MODEL_TIER` / `EFFECTIVE_MODEL_TIER` | Card's configured `model_tier` (`auto`, `fast`, `standard`, `deep`) and resolved tier (`fast`, `standard`, `deep`) |
 | `CARD_THINKING_LEVEL` / `EFFECTIVE_THINKING_LEVEL` | Card's configured `thinking_level` (`auto`, `low`, `medium`, `high`) and resolved effort (`low`, `medium`, `high`) |
 | `CARD_PARENT_ID` / `CARD_BRANCH` / `CARD_WORK_DIR` | Parent swarm task ID, git branch name, and active worktree directory when `--worktree` is enabled |
+| `SESSION_NAME` / `SESSION_DIR_SLUG` | Readable §18 plain-text session name (S9-sanitized) and safe single-segment working folder basename |
+
+## Readable Session Names (§18)
+
+`scripts/agent-worker.sh` builds `SESSION_NAME` (via `board/sessions.py` and `scripts/adapter-session.sh`) for every claimed run and persists it to `runs.session_name`:
+
+- **Standard (one run per card):** `<card_id> · <first 40 chars of title> · <worker_id> · <lane>`
+- **Child card (`parent_id` present):** `<parent_id> › <card_id> · <short title> · <worker_id>`
+- **Standing long-lived session (`WORKER_SESSION_MODE=standing`):** `<worker_id> · <lane> · standing` (plus ` · <card_id>` while active)
+
+Plain text only (S9): URLs, markdown links, email addresses, tokens/secrets, ANSI codes, and control characters are stripped before storage or invocation.
+
+**Adapter delivery (`scripts/adapter-session.sh`):**
+
+- **Native CLI flag:** `adapters/claude.sh` passes `--name "$SESSION_NAME"` by default (Claude Code `-n, --name <name>`). Override any harness with `<HARNESS>_SESSION_NAME_FLAG` (e.g., `AGY_SESSION_NAME_FLAG=--title`, or `CLAUDE_SESSION_NAME_FLAG=none` to force fallback mode).
+- **Fallback mode** (`agy`, `codex`, `aider`, `opencode`, `grok`, `muse`, `custom`, or when `<HARNESS>_SESSION_NAME_FLAG=none`): prepends `SESSION_NAME` as line 1 of the prompt and runs inside a temporary symlinked working directory named `SESSION_DIR_SLUG` (cleaned up on exit via `rm -f`, never touching target repository files).
+
+**API & CLI:** `runs.session_name` is included in `GET /api/tasks/<id>`, `GET /api/tasks/<id>/runs`, `GET /api/runs/<id>`, and `agent-board show` / `agent-board run-show`. Active runs can update their name via `POST /api/tasks/<id>/heartbeat`, `PATCH /api/tasks/<id>/runs/<run_id>`, `PATCH /api/runs/<run_id>`, or `agent-board run-session`.
 
 ## Built-in Harnesses & Adapters
 

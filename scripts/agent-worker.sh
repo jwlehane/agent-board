@@ -31,6 +31,7 @@ unset AGENT_BOARD_TOKEN
 source "$REPO_DIR/scripts/worker-worktree.sh"
 source "$REPO_DIR/scripts/worker-sandbox.sh"
 source "$REPO_DIR/scripts/worker-auth-telemetry.sh"
+source "$REPO_DIR/scripts/adapter-session.sh"
 CFG_FILE="${AGENT_BOARD_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/agent-board/worker.json}"
 FORCE_ENROLL=0
 ENROLL_WAIT_SEC="${AGENT_BOARD_ENROLL_WAIT:-300}"
@@ -315,8 +316,12 @@ for k, v in fields.items():
     exit 0
   fi
 
-echo "[$(date -Iseconds)] Claimed ${CARD_ID} as ${CLAIM_KIND} (run=${RUN_ID}, role=${CARD_ROLE}): ${CARD_TITLE}"
+build_worker_session_name
+echo "[$(date -Iseconds)] Claimed ${CARD_ID} as ${CLAIM_KIND} (run=${RUN_ID}, role=${CARD_ROLE}, session=\"${SESSION_NAME}\"): ${CARD_TITLE}"
 
+if [[ -n "${RUN_ID:-}" && -n "${SESSION_NAME:-}" ]]; then
+  run_board_cli_action heartbeat "$CARD_ID" --run-id "$RUN_ID" --session-name "$SESSION_NAME" || true
+fi
 send_heartbeat running --task-id "$CARD_ID" --last-action "Claimed ${CARD_ID} (${CLAIM_KIND}): ${CARD_TITLE}" >/dev/null || true
 
 PATH="$BASE_PATH"
@@ -402,8 +407,10 @@ if [[ -z "${CUSTOM_AGENT_CMD:-}" && -n "$HB_DEFAULT_CMD" ]]; then
   export CUSTOM_AGENT_CMD="$HB_DEFAULT_CMD"
 fi
 
+ADAPTER_SESSION_WORKDIR_ROOT="${RUN_SCRATCH_DIR}/sessions"
 export PROMPT_FILE CARD_ID RUN_ID CARD_ROLE CARD_PRIORITY CARD_TIER RUN_LOG BOARD_CLI
 export CARD_MODEL_TIER CARD_THINKING_LEVEL EFFECTIVE_MODEL_TIER EFFECTIVE_THINKING_LEVEL CARD_PARENT_ID CARD_BRANCH CARD_WORK_DIR
+export SESSION_NAME SESSION_DIR_SLUG ADAPTER_SESSION_WORKDIR_ROOT
 ADAPTER_WORK_DIR="$(pwd)"
 if [[ -n "${CARD_WORK_DIR:-}" && -d "$CARD_WORK_DIR" ]]; then
   ADAPTER_WORK_DIR="$CARD_WORK_DIR"
