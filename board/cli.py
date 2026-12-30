@@ -1029,6 +1029,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_whb.add_argument("--last-action", default="")
     sp_whb.add_argument("--mem-avail-mb", type=int, default=None)
     sp_whb.add_argument("--meta-json", default="", help="Optional JSON object of host guardrail telemetry")
+    sp_whb.add_argument("--supports-install-v1", action="store_true", help="Advertise S13 pre-LLM install-v1 support")
 
     sp_lane = sub.add_parser("lane", help="List or define lanes (lane add/update/remove need admin)")
     lane_sub = sp_lane.add_subparsers(dest="lane_cmd", required=True)
@@ -1538,6 +1539,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                             hb_payload["meta"] = parsed_meta
                     except ValueError:
                         raise BoardError("Invalid JSON for --meta-json.", 400)
+                if args.supports_install_v1:
+                    hb_payload["supports_install_v1"] = True
+                    meta_d = dict(hb_payload.get("meta") or {})
+                    meta_d["supports_install_v1"] = True
+                    hb_payload["meta"] = meta_d
                 res = client._req("POST", "/api/workers/heartbeat", hb_payload)
                 _print_out(res.get("worker"), args.as_json)
             elif args.cmd == "token":
@@ -1770,6 +1776,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                             meta_obj = parsed_meta
                     except ValueError:
                         raise BoardError("Invalid JSON for --meta-json.", 400)
+                if args.supports_install_v1:
+                    meta_obj = dict(meta_obj or {})
+                    meta_obj["supports_install_v1"] = True
                 _print_out(
                     store.worker_heartbeat(
                         args.worker_id,

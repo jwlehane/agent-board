@@ -996,6 +996,9 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                         raise BoardError("Invalid JSON in 'meta_json'.", 400)
                 elif isinstance(body.get("meta_json"), dict):
                     meta_payload = body["meta_json"]
+                if body.get("supports_install_v1") in (True, 1, "1", "true"):
+                    meta_payload = dict(meta_payload or {})
+                    meta_payload["supports_install_v1"] = True
                 worker = self.server.store.worker_heartbeat(
                     worker_id=auth_guards.assert_bound_worker_id(ident, body.get("worker_id"), default=author),
                     hostname=str(body.get("hostname") or "unknown"),

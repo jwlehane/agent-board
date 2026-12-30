@@ -88,8 +88,12 @@ teardown_card_worktree() {
     fi
   fi
 
-  if [[ -n "${BOARD_CLI:-}" && -n "${CARD_ID:-}" && -n "${WT_BRANCH:-}" ]]; then
-    "$BOARD_CLI" edit "$CARD_ID" --branch "$WT_BRANCH" >/dev/null 2>&1 || true
+  if [[ -n "${CARD_ID:-}" && -n "${WT_BRANCH:-}" ]]; then
+    if declare -F run_board_cli >/dev/null 2>&1; then
+      run_board_cli edit "$CARD_ID" --branch "$WT_BRANCH" >/dev/null 2>&1 || true
+    elif [[ -n "${BOARD_CLI:-}" ]]; then
+      "$BOARD_CLI" edit "$CARD_ID" --branch "$WT_BRANCH" >/dev/null 2>&1 || true
+    fi
   fi
 
   CARD_WORK_DIR=""
