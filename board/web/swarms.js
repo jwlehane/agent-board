@@ -130,7 +130,7 @@ export function initSwarms({ api, esc, showToast, fmtAbsTime, refreshAll, openTa
     const effTl = t.effective_thinking_level || tl;
 
     const parentHtml = t.parent_id
-      ? `<div style="display:flex;flex-wrap:wrap;align-items:center;gap:0.4rem;font-size:0.82rem">
+      ? `<div class="td-control-row">
            <strong>Parent:</strong>
            <button type="button" class="pill" data-open-task="${esc(t.parent_id)}" style="cursor:pointer">↑ ${esc(t.parent_id)}</button>
          </div>`
@@ -152,7 +152,7 @@ export function initSwarms({ api, esc, showToast, fmtAbsTime, refreshAll, openTa
       : '<p class="desc" style="margin-top:0.25rem">No subtasks yet.</p>';
 
     return `
-      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:0.45rem;font-size:0.82rem">
+      <div class="td-control-row">
         <strong>Tiers:</strong>
         <span class="pill" title="Effective model tier">model: ${esc(effMt)}</span>
         <span class="pill" title="Effective thinking level">thinking: ${esc(effTl)}</span>
@@ -161,8 +161,8 @@ export function initSwarms({ api, esc, showToast, fmtAbsTime, refreshAll, openTa
         <button type="button" class="btn btn-sm" id="td-save-tiers">Save Tiers</button>
       </div>
       ${parentHtml}
-      <div style="border:1px solid var(--border);border-radius:10px;padding:0.6rem 0.75rem;display:grid;gap:0.35rem">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem;flex-wrap:wrap">
+      <div class="td-subtasks-box">
+        <div class="td-subtasks-head">
           <strong style="font-size:0.82rem">Subtasks (${subtasks.length})</strong>
           <button type="button" class="btn btn-sm btn-primary" id="btn-spawn-swarm">+ Spawn Swarm</button>
         </div>

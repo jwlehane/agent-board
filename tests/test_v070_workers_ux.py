@@ -220,6 +220,47 @@ class TestWorkersJoinCodeAndUx(unittest.TestCase):
                 ["t_abc123", "b_migrated1", "t_legacy1", "b_legacy2", ""],
             )
 
+    def test_task_detail_eng_details_card_bounds_children(self) -> None:
+        cards_css = (REPO_DIR / "board" / "web" / "cards.css").read_text(encoding="utf-8")
+        app_css = (REPO_DIR / "board" / "web" / "app.css").read_text(encoding="utf-8")
+        swarms_js = (REPO_DIR / "board" / "web" / "swarms.js").read_text(encoding="utf-8")
+        app_js = (REPO_DIR / "board" / "web" / "app.js").read_text(encoding="utf-8")
+
+        # .eng-details-body must constrain its single grid track to minmax(0, 1fr)
+        # so wide <select> controls cannot expand the card past its right border
+        # and push the Spawn Swarm button / timing strip / tiers out of bounds.
+        eng_body = re.search(r"\.eng-details-body\s*\{[^}]*\}", cards_css)
+        self.assertIsNotNone(eng_body, ".eng-details-body rule missing from cards.css")
+        self.assertIn("grid-template-columns: minmax(0, 1fr)", eng_body.group(0))
+        self.assertIn("min-inline-size: 0", eng_body.group(0))
+        self.assertIn("max-inline-size: 100%", eng_body.group(0))
+
+        for needle in (
+            ".eng-details-body.grid-2",
+            ".eng-details-body > *",
+            ".td-control-row",
+            ".td-subtasks-box",
+            ".td-subtasks-head",
+        ):
+            self.assertIn(needle, cards_css)
+
+        subtasks_box = re.search(r"\.td-subtasks-box\s*\{[^}]*\}", cards_css)
+        self.assertIsNotNone(subtasks_box, ".td-subtasks-box rule missing from cards.css")
+        self.assertIn("grid-template-columns: minmax(0, 1fr)", subtasks_box.group(0))
+        self.assertIn("min-inline-size: 0", subtasks_box.group(0))
+        self.assertIn("max-inline-size: 100%", subtasks_box.group(0))
+
+        # Initiative strip and secret guard banner grids in task details stay bounded too
+        for sel in (".init-strip", ".init-step", ".init-step-tasks", ".init-rollup", ".secret-guard-banner"):
+            m = re.search(re.escape(sel) + r"\s*\{[^}]*\}", app_css)
+            self.assertIsNotNone(m, f"{sel} rule missing from app.css")
+            self.assertIn("grid-template-columns: minmax(0, 1fr)", m.group(0))
+
+        self.assertIn('class="td-subtasks-box"', swarms_js)
+        self.assertIn('class="td-subtasks-head"', swarms_js)
+        self.assertIn('class="td-control-row"', swarms_js)
+        self.assertIn('class="td-control-row"', app_js)
+
 
 if __name__ == "__main__":
     unittest.main()
