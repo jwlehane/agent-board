@@ -192,13 +192,33 @@ def _awaits_start_approval(card: Dict[str, Any]) -> bool:
     return card.get("tier") == "gate" and card.get("status") == "ready" and not card.get("approved_by")
 
 
+def _awaits_install_approval(card: Dict[str, Any]) -> bool:
+    return card.get("status") == "ready" and bool(card.get("install_needs_approval"))
+
+
 def approval_items(cards: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Gate cards a person must approve: to start, or to accept the result."""
+    """Gate and S13 install cards a person must approve: to start, install, or accept the result."""
     out = []
     for c in cards:
+        wait = int(c.get("in_status_sec") or 0)
+        if _awaits_install_approval(c):
+            prefix = "An agent asked. " if c.get("install_requested_origin") == "agent" else ""
+            out.append(
+                _item(
+                    "approve_install",
+                    "approval",
+                    str(c.get("title") or c.get("id")),
+                    f"{prefix}No agent can run this install until the owner approves. Waiting {_dur(wait)} in {c.get('role')}.",
+                    "Approve or decline the software install",
+                    key=f"install:{c['id']}",
+                    task_ids=[c["id"]],
+                    lane=str(c.get("role") or ""),
+                    priority=c.get("priority") or 0,
+                    wait_sec=wait,
+                )
+            )
         if c.get("tier") != "gate":
             continue
-        wait = int(c.get("in_status_sec") or 0)
         if _awaits_start_approval(c):
             kind = "approve_start"
             why = f"No agent can start it until a person approves. Waiting {_dur(wait)} in {c.get('role')}."
@@ -337,7 +357,7 @@ def uncovered_items(
     groups: Dict[tuple, List[Dict[str, Any]]] = {}
     for c in cards:
         if c.get("status") == "ready":
-            if _awaits_start_approval(c) or int(c.get("in_status_sec") or 0) < grace_sec:
+            if _awaits_start_approval(c) or _awaits_install_approval(c) or int(c.get("in_status_sec") or 0) < grace_sec:
                 continue
             key = _coverage_key(c, workers, claims)
         elif (
@@ -427,6 +447,7 @@ def stale_items(cards: List[Dict[str, Any]], skip_ids: set) -> List[Dict[str, An
         and c.get("stale_level") in ("warn", "danger")
         and c["id"] not in skip_ids
         and not _awaits_start_approval(c)
+        and not _awaits_install_approval(c)
     ]
     out: List[Dict[str, Any]] = []
     specs = (
@@ -504,9 +525,14 @@ def build(
         items += stale_items(cards, grouped)
 
     if identity is not None:
+        from board.installs import is_owner_install_approver
         for it in items:
             if it["tier"] == "approval":
-                it["can_approve"] = bool(can_approve_role(identity, it.get("lane"), resolve_lane=resolve_lane))
+                it["can_approve"] = (
+                    is_owner_install_approver(identity)
+                    if it["kind"] == "approve_install"
+                    else bool(can_approve_role(identity, it.get("lane"), resolve_lane=resolve_lane))
+                )
 
     items.sort(key=lambda i: (-i["score"], i["key"]))
     for rank, it in enumerate(items, 1):

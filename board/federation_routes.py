@@ -141,8 +141,10 @@ def handle_federation_route(handler: Any, method: str, path: str, qs: Dict[str, 
         return True
 
     if method == "POST" and len(parts) == 5 and parts[4] == "dispatch":
+        from board import installs as installs_mod
         bid = unquote(parts[3])
         body = handler._read_json()
+        installs_mod.reject_install_request_in_payload(body, "federation")
         priority = _parse_int(body["priority"], "priority", minimum=0, maximum=5) if body.get("priority") not in (None, "") else 2
         local_task_id = str(body.get("local_task_id") or "")
         res = mgr.dispatch_to_board(

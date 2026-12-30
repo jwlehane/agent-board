@@ -197,7 +197,9 @@ def _handle_post(
     if path == "/api/schedules":
         if not handler._require_admin(ident):
             return True
+        from board import installs as installs_mod
         body = handler._read_json()
+        installs_mod.reject_install_request_in_payload(body, "schedules")
         prio = _parse_int(body["priority"], "priority") if "priority" in body else 1
         skip_open = _parse_bool(body["skip_if_open"], "skip_if_open") if "skip_if_open" in body else True
         enabled = _parse_bool(body["enabled"], "enabled") if "enabled" in body else True
@@ -304,8 +306,10 @@ def _handle_patch(handler: Any, path: str, parts: List[str], ident: Dict[str, An
     if path.startswith("/api/schedules/") and len(parts) == 3:
         if not handler._require_admin(ident):
             return True
+        from board import installs as installs_mod
         sid = unquote(parts[2])
         body = handler._read_json()
+        installs_mod.reject_install_request_in_payload(body, "schedules")
         fields_s: Dict[str, Any] = {}
         for key in (
             "name", "cadence", "role", "tier", "title_template", "body_template",

@@ -230,10 +230,15 @@ def update_task_conn(
     allow_metered: Any = None,
     max_cost_usd: Any = None,
     has_max_cost_usd: bool = False,
+    install_request: Any = None,
+    has_install_request: bool = False,
+    install_requested_by: str = "",
+    install_requested_origin: str = "",
     author: str = "human",
     is_human: bool = False,
 ) -> Dict[str, Any]:
     """Update editable fields, lane routing, and dependencies with gate-approval safety."""
+    from board import installs as installs_mod
     from board import profiles as profiles_mod
     from board.auth_guards import check_tier_downgrade
     from board.store import BoardError, VALID_TIERS
@@ -338,13 +343,32 @@ def update_task_conn(
     cur_h = str(row["assigned_harness"] or "")
     cur_w = str(row["assigned_worker"] or "")
     new_h, new_w = cur_h, cur_w
-    if assigned_harness is not None or assigned_worker is not None or role is not None:
+    row_keys = set(row.keys())
+    content_changed = (
+        (title is not None and new_title != str(row["title"]))
+        or (body is not None and new_body != str(row["body"] or ""))
+        or (acceptance is not None and new_acceptance != str(row["acceptance"] or ""))
+    )
+    hashed_field_changed = (
+        content_changed or new_role != str(row["role"])
+        or new_repo != str(row["repo"] or "") or new_branch != str(row["branch_name"] or "")
+    )
+    inst_st = installs_mod.compute_install_patch_conn(
+        conn, row, task_id, has_install_request=has_install_request, install_request=install_request,
+        install_requested_by=install_requested_by, install_requested_origin=install_requested_origin,
+        assigned_worker=assigned_worker, hashed_field_changed=hashed_field_changed,
+        author=author, is_human=is_human, now=now,
+    )
+    changes.extend(inst_st["changes"])
+    eff_target_worker = inst_st["target_worker"]
+    inst_agent_event = inst_st["agent_event"]
+
+    if assigned_harness is not None or assigned_worker is not None or role is not None or eff_target_worker:
         eff_h = cur_h if assigned_harness is None else assigned_harness
-        eff_w = cur_w if assigned_worker is None else assigned_worker
+        eff_w = eff_target_worker or (cur_w if assigned_worker is None else assigned_worker)
         canon_h, canon_w, assign_warnings = store._resolve_assignment_conn(conn, new_role, eff_h, eff_w)
         warnings.extend(assign_warnings)
-        new_h = canon_h or ""
-        new_w = canon_w or ""
+        new_h, new_w = canon_h or "", canon_w or ""
         if new_h != cur_h or new_w != cur_w:
             changes.append(f"assignment -> {store.describe_assignment(new_h, new_w)}")
 
@@ -352,11 +376,6 @@ def update_task_conn(
     # clears prior human approval so nothing slips past a gate unreviewed.
     new_approved_by = row["approved_by"]
     new_approved_at = row["approved_at"]
-    content_changed = (
-        (title is not None and new_title != str(row["title"]))
-        or (body is not None and new_body != str(row["body"] or ""))
-        or (acceptance is not None and new_acceptance != str(row["acceptance"] or ""))
-    )
     if (new_tier == "gate" and old_tier != "gate") or (new_tier == "gate" and content_changed and not is_human):
         if new_approved_by is not None:
             new_approved_by = None
@@ -367,9 +386,8 @@ def update_task_conn(
         dep_ids = set_dependencies_conn(conn, task_id, depends_on)
         changes.append(f"depends_on -> {', '.join(dep_ids) if dep_ids else '(none)'}")
 
-    row_keys = set(row.keys())
-    extra_sets: List[str] = []
-    extra_vals: List[Any] = []
+    extra_sets: List[str] = list(inst_st["sql_parts"])
+    extra_vals: List[Any] = list(inst_st["sql_vals"])
     if workspace is not None and "workspace" in row_keys:
         ws_clean = workspace.strip()[:64]
         if ws_clean != str(row["workspace"] or ""):
@@ -456,6 +474,8 @@ def update_task_conn(
         ),
     )
 
+    if inst_agent_event:
+        store._log_event(conn, task_id, "install_requested_agent", {"by": inst_st["by"], "target_worker": eff_target_worker})
     if changes:
         summary = "; ".join(changes)
         conn.execute(

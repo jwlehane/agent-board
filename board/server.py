@@ -38,10 +38,9 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
-from board import __version__
-from board import auth_guards
-from board import profiles as profiles_mod
+from board import __version__, auth_guards, installs as installs_mod, profiles as profiles_mod
 from board.admin_routes import handle_admin_route
+from board.install_routes import handle_install_route
 from board.discovery import (
     DEFAULT_DISCOVERY_PORT,
     DiscoveryBeacon,
@@ -49,14 +48,8 @@ from board.discovery import (
     is_private_client,
 )
 from board.mcp import (
-    handle_mcp_jsonrpc,
-    handle_oauth_authorize_post,
-    handle_oauth_token_post,
-    oauth_authorization_server,
-    oauth_protected_resource,
-    register_oauth_client,
-    render_consent_html,
-    resolve_mcp_identity,
+    handle_mcp_jsonrpc, handle_oauth_authorize_post, handle_oauth_token_post, oauth_authorization_server,
+    oauth_protected_resource, register_oauth_client, render_consent_html, resolve_mcp_identity,
 )
 from board.demo import seed_business_demo
 from board.federation import FederationManager
@@ -178,6 +171,7 @@ class AgentBoardServer(ThreadingHTTPServer):
         else:
             seed = f"{self.board_name}:{getattr(store, 'db_path', '')}:{self.server_address[1]}"
             self.board_id = "brd_" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:12]
+        self.store.board_id = self.board_id
         self.enrollment_enabled = bool(enrollment_enabled)
         self.allow_remote_enroll = bool(allow_remote_enroll)
         self.rate_limiter = SlidingRateLimiter()
@@ -482,6 +476,9 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {"tasks": tasks})
                 return
 
+            if path in ("/api/install-runs",) or (path.startswith("/api/tasks/") and path.endswith("/install-runs")):
+                if handle_install_route(self, "GET", path, qs, None):
+                    return
             if path.startswith("/api/tasks/"):
                 parts = path.strip("/").split("/")
                 if len(parts) == 3:
@@ -568,6 +565,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
     def _handle_swarm_post(
         self, ident: Dict[str, Any], body: Dict[str, Any], author: str, parent_id: Optional[str] = None
     ) -> None:
+        installs_mod.reject_install_request_in_payload(body, "swarms")
         pid = parent_id if parent_id is not None else (str(body.get("parent_id") or "").strip() or None)
         resolve_fn = self.server.store.resolve_lane
         if pid:
@@ -776,6 +774,8 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 author_hdr = str(ident.get("label") or ident.get("harness") or "admin")
                 if handle_onboarding_route(self, "POST", path, {}, ident, author=author_hdr):
                     return
+            if handle_install_route(self, "POST", path, {}, ident):
+                return
             if handle_admin_route(self, "POST", path, {}, ident):
                 return
             body = self._read_json()
@@ -812,7 +812,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     branch_name=str(body.get("branch_name") or ""),
                     workspace=str(body.get("workspace") or ""),
                     remote_ref=str(body.get("remote_ref") or ""),
-                    **profiles_mod.extract_create_task_phase1_kwargs(body, ident),
+                    **installs_mod.extract_create_task_kwargs(body, ident),
                 )
                 self._send_json(HTTPStatus.CREATED, {"task": task, "warnings": task.get("warnings", [])})
                 return
@@ -837,10 +837,14 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     lease_sec=lease_sec,
                     include_reviews=include_reviews,
                     principal=str(ident.get("prefix") or ""),
+                    bound_worker_id=auth_guards.get_bound_worker_id(ident), supports_install_v1=installs_mod.parse_supports_install_v1(body, self.headers),
                 )
                 self._send_json(HTTPStatus.OK, {"task": card})
                 return
 
+            if path in ("/api/install-runs",) or (path.startswith("/api/tasks/") and path.endswith("/install-runs")):
+                if handle_install_route(self, "GET", path, qs, None):
+                    return
             if path.startswith("/api/tasks/"):
                 parts = path.strip("/").split("/")
                 if len(parts) == 6 and parts[3] == "comments" and parts[5] == "redact":
@@ -1130,6 +1134,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
             if path == "/api/import/sprint-plan":
                 if not self._require_admin(ident):
                     return
+                installs_mod.reject_install_request_in_payload(body, "importer")
                 markdown = body.get("markdown")
                 if not isinstance(markdown, str) or not markdown.strip():
                     raise BoardError("Send the plan as 'markdown' (a non-empty string).", 400)
@@ -1343,7 +1348,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     has_depends_on=("depends_on" in body),
                     author=author,
                     is_human=is_human(ident),
-                    **profiles_mod.extract_update_task_phase1_kwargs(body),
+                    **installs_mod.extract_update_task_kwargs(body, ident),
                 )
                 self._send_json(HTTPStatus.OK, res)
                 return

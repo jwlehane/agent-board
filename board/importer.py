@@ -111,6 +111,9 @@ def parse_sprint_plan(
     ``tier`` and ``priority`` are None when the plan does not set them.
     """
     text = (markdown or "").replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
+    if re.search(r"^\s*(?:[-*]\s*)?install_request(?:_json)?\s*[:=]", text, flags=re.IGNORECASE | re.MULTILINE):
+        from board.store import BoardError
+        raise BoardError("install_request is not allowed in importer (S13).", 400)
     lines = text.split("\n")
     warnings: List[str] = []
 
