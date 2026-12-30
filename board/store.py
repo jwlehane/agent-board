@@ -29,7 +29,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from board import admin_cards as admin_cards_mod, deliverables as deliverables_mod, installs as installs_mod, profiles as profiles_mod, today as today_mod
+from board import admin_cards as admin_cards_mod, deliverables as deliverables_mod, installs as installs_mod, profiles as profiles_mod, routing as routing_mod, today as today_mod
 from board.catalog_store import CatalogStoreMixin
 from board.initiatives import (
     build_initiative_progress_conn,
@@ -685,6 +685,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
         lease_sec: int = DEFAULT_LEASE_SEC,
         include_reviews: bool = False, principal: str = "",
         bound_worker_id: Optional[str] = None, supports_install_v1: bool = False,
+        manual: bool = False, is_mcp: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """Atomically claim the highest-priority ready task matching ordered roles.
 
@@ -727,11 +728,9 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 self._sweep_expired_leases(conn)
-                if claimer_worker:
-                    w_paused = conn.execute("SELECT paused FROM workers WHERE lower(id)=?", (claimer_worker,)).fetchone()
-                    if w_paused and int(w_paused["paused"] or 0):
-                        conn.execute("COMMIT")
-                        return None
+                if claimer_worker and routing_mod.check_worker_claim_gate_conn(conn, claimer_worker, manual=manual, is_mcp=is_mcp, now=now):
+                    conn.execute("COMMIT")
+                    return None
 
                 resolved_order: List[str] = []
                 for rname in role_order:
@@ -756,7 +755,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                         "WHERE d.task_id=tasks.id AND up.status NOT IN ('done','archived')) ORDER BY priority DESC, created_at ASC"
                     )
                     chosen = admin_cards_mod.pick_claimable_task_conn(
-                        conn, conn.execute(direct_sql, (claimer_worker, claimer_harness)).fetchall(), worker_id or harness,
+                        conn, routing_mod.filter_claimable_rows_conn(conn, conn.execute(direct_sql, (claimer_worker, claimer_harness)).fetchall(), worker_id or harness, is_mcp=is_mcp, now=now), worker_id or harness,
                         is_direct_pin=True, bound_worker_id=bound_worker_id, supports_install_v1=supports_install_v1,
                         allowed_roles=role_order, board_id=installs_mod.resolve_board_id(self), now=now,
                     )
@@ -764,7 +763,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                     sql = ("SELECT * FROM tasks WHERE status='ready' " if rname == "*" else "SELECT * FROM tasks WHERE status='ready' AND role=? ") + filters + order
                     q_params = (claimer_harness, claimer_worker) if rname == "*" else (rname, claimer_harness, claimer_worker)
                     chosen = admin_cards_mod.pick_claimable_task_conn(
-                        conn, conn.execute(sql, q_params).fetchall(), worker_id or harness,
+                        conn, routing_mod.filter_claimable_rows_conn(conn, conn.execute(sql, q_params).fetchall(), worker_id or harness, is_mcp=is_mcp, now=now), worker_id or harness,
                         is_direct_pin=False, claim_lane=rname, bound_worker_id=bound_worker_id,
                         supports_install_v1=supports_install_v1, allowed_roles=role_order,
                         board_id=installs_mod.resolve_board_id(self), now=now,
@@ -1392,7 +1391,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
 
     @staticmethod
     def _worker_online(row: sqlite3.Row, now: int) -> bool:
-        return (now - int(row["last_seen_at"] or 0)) <= WORKER_OFFLINE_SEC
+        return routing_mod.worker_is_online(row, now, WORKER_OFFLINE_SEC)
 
     @staticmethod
     def _worker_lanes(row: sqlite3.Row) -> List[str]:
@@ -1747,7 +1746,9 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                             "harness": str(w["harness"] or ""),
                             "lanes": profiles_mod.effective_worker_lanes_conn(conn, w),
                             "online": self._worker_online(w, now_ts),
-                            "paused": bool(w["paused"]),
+                            "paused": bool(w["paused"]) or not routing_mod.worker_is_covering_conn(conn, w, now_ts, WORKER_OFFLINE_SEC),
+                            "pull_mode": (w["pull_mode"] or "auto") if "pull_mode" in w.keys() else "auto",
+                            "next_look_at": w["next_look_at"] if "next_look_at" in w.keys() else None,
                         }
                         for w in conn.execute("SELECT * FROM workers").fetchall()
                     ]

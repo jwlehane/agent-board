@@ -847,6 +847,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         action="store_true",
         help="Advertise S13 pre-LLM install-v1 support when claiming cards",
     )
+    sp_next.add_argument("--manual", action="store_true", help="Explicitly claim as a human-triggered run (allows pull_mode=manual)")
 
     sp_rev = sub.add_parser("review", help="Give a reviewer's verdict on a pair-tier card another agent built")
     sp_rev.add_argument("task_id")
@@ -1030,6 +1031,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_whb.add_argument("--mem-avail-mb", type=int, default=None)
     sp_whb.add_argument("--meta-json", default="", help="Optional JSON object of host guardrail telemetry")
     sp_whb.add_argument("--supports-install-v1", action="store_true", help="Advertise S13 pre-LLM install-v1 support")
+    sp_whb.add_argument("--agent-type", default="cli", help="Worker agent type (cli, gui, cloud)")
+    sp_whb.add_argument("--pull-mode", default=None, help="Pull mode (auto, look_on_wake, manual, maintenance_only, session, scheduled)")
+    sp_whb.add_argument("--next-look-at", type=int, default=None, help="Unix timestamp of next scheduled check")
+    sp_whb.add_argument("--defer-reason", default=None, help="Admission defer reason ('', low_mem, avmc_pressure)")
+    sp_whb.add_argument("--cost-model", default=None, help="Worker cost model (flat, metered)")
+    sp_whb.add_argument("--budget-pool-id", default=None, help="Shared budget pool id")
 
     sp_lane = sub.add_parser("lane", help="List or define lanes (lane add/update/remove need admin)")
     lane_sub = sp_lane.add_subparsers(dest="lane_cmd", required=True)
@@ -1409,6 +1416,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     payload["reviews"] = True
                 if args.supports_install_v1:
                     payload["supports_install_v1"] = True
+                if args.manual:
+                    payload["manual"] = True
                 if role_list:
                     payload["roles"] = role_list
                 res = client._req("POST", "/api/tasks/next", payload)
@@ -1525,6 +1534,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "worker_id": args.worker_id,
                     "hostname": args.hostname,
                     "harness": args.harness,
+                    "agent_type": args.agent_type,
                     "roles": [r.strip() for r in args.roles.split(",") if r.strip()],
                     "fallbacks": [r.strip() for r in args.fallbacks.split(",") if r.strip()],
                     "status": args.status,
@@ -1532,6 +1542,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "last_action": args.last_action,
                     "mem_avail_mb": args.mem_avail_mb,
                 }
+                for attr, key in (
+                    ("pull_mode", "pull_mode"), ("next_look_at", "next_look_at"),
+                    ("defer_reason", "defer_reason"), ("cost_model", "cost_model"),
+                    ("budget_pool_id", "budget_pool_id"),
+                ):
+                    if getattr(args, attr, None) is not None:
+                        hb_payload[key] = getattr(args, attr)
                 if args.meta_json:
                     try:
                         parsed_meta = json.loads(args.meta_json)
@@ -1666,7 +1683,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 _print_out(
                     store.claim_next(
                         roles, args.harness, args.worker_id, include_reviews=args.reviews,
-                        supports_install_v1=args.supports_install_v1,
+                        supports_install_v1=args.supports_install_v1, manual=args.manual,
                     ) or {},
                     args.as_json,
                 )
@@ -1779,6 +1796,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if args.supports_install_v1:
                     meta_obj = dict(meta_obj or {})
                     meta_obj["supports_install_v1"] = True
+                hb_kw: Dict[str, Any] = {"agent_type": args.agent_type, "meta": meta_obj}
+                for attr in ("pull_mode", "next_look_at", "defer_reason", "cost_model", "budget_pool_id"):
+                    if getattr(args, attr, None) is not None:
+                        hb_kw[attr] = getattr(args, attr)
                 _print_out(
                     store.worker_heartbeat(
                         args.worker_id,
@@ -1790,7 +1811,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         args.task_id,
                         args.last_action,
                         args.mem_avail_mb,
-                        meta=meta_obj,
+                        **hb_kw,
                     ),
                     args.as_json,
                 )

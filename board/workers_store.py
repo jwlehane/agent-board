@@ -8,7 +8,9 @@ import sqlite3
 import time
 from typing import Any, Dict, List, Optional
 
-from board import profiles as profiles_mod
+from board import profiles as profiles_mod, routing as routing_mod
+
+_UNSET: Any = object()
 
 
 class WorkersStoreMixin:
@@ -20,31 +22,8 @@ class WorkersStoreMixin:
         now: int,
         window_sec: int = 86400,
     ) -> List[Dict[str, Any]]:
-        """Project recently used non-advisor agent tokens (MCP / CLI) as active coverage."""
-        out: List[Dict[str, Any]] = []
-        for tok in active_tokens or []:
-            if tok.get("advisor"):
-                continue
-            lu = tok.get("last_used_at")
-            if lu is None or (now - int(lu)) > window_sec:
-                continue
-            h = str(tok.get("harness") or "").strip().lower()
-            if h in ("", "web-ui", "cli", "generic"):
-                continue
-            roles = [str(r).strip().lower() for r in (tok.get("roles") or []) if str(r).strip()]
-            if not roles:
-                continue
-            ident_id = str(tok.get("label") or tok.get("prefix") or "").strip()
-            if not ident_id:
-                continue
-            out.append({
-                "id": ident_id,
-                "harness": h,
-                "lanes": roles,
-                "online": True,
-                "paused": False,
-            })
-        return out
+        """Project recently used scoped, non-wildcard, writable agent tokens as coverage."""
+        return routing_mod.filter_active_token_entries(active_tokens, now, window_sec=window_sec)
 
     def worker_heartbeat(
         self,
@@ -61,6 +40,12 @@ class WorkersStoreMixin:
         agent_type: str = "cli",
         meta: Optional[Dict[str, Any]] = None,
         paused: Optional[bool] = None,
+        pull_mode: Optional[str] = None,
+        next_look_at: Any = _UNSET,
+        defer_reason: Any = _UNSET,
+        cost_model: Optional[str] = None,
+        budget_pool_id: Optional[str] = None,
+        board_access: Optional[str] = None,
     ) -> Dict[str, Any]:
         from board.store import BoardError
 
@@ -73,6 +58,9 @@ class WorkersStoreMixin:
             if not isinstance(meta, dict):
                 raise BoardError("Worker meta must be a JSON object.")
             meta_str = json.dumps(meta)
+        norm_pm = routing_mod.normalize_pull_mode(pull_mode) if pull_mode is not None else None
+        norm_next_look = _UNSET if next_look_at is _UNSET else routing_mod.normalize_next_look_at(next_look_at)
+        norm_defer = _UNSET if defer_reason is _UNSET else routing_mod.normalize_defer_reason(defer_reason)
         now = int(time.time())
         with self._lock:
             conn = self._connect()
@@ -96,24 +84,49 @@ class WorkersStoreMixin:
                     adapter_name = str(h_row["adapter"] or "custom")
                     default_cmd_val = str(h_row["default_cmd"] or "")
 
+                if cost_model is not None or budget_pool_id is not None or board_access is not None:
+                    profiles_mod.upsert_worker_profile_conn(
+                        conn,
+                        worker_id,
+                        cost_model=cost_model if cost_model is not None else profiles_mod._UNSET,
+                        budget_pool_id=budget_pool_id if budget_pool_id is not None else profiles_mod._UNSET,
+                        board_access=board_access if board_access is not None else profiles_mod._UNSET,
+                        is_human=False,
+                        actor=worker_id,
+                        preserve_locked=True,
+                    )
+                eff_profile = profiles_mod.get_worker_profile_conn(conn, worker_id) or profiles_mod.default_profile_dict(worker_id)
+
                 existing = conn.execute("SELECT * FROM workers WHERE id=?", (worker_id,)).fetchone()
                 if existing:
-                    # Preserve server-side roles/fallbacks if an admin updated them remotely
+                    # Preserve server-side roles/fallbacks/pull_mode if an admin updated them remotely
                     roles_json = existing["roles_json"]
                     fallbacks_json = existing["fallbacks_json"]
                     if existing["config_updated_at"] == 0 and roles is not None:
                         roles_json = json.dumps(roles)
                     if existing["config_updated_at"] == 0 and fallbacks is not None:
                         fallbacks_json = json.dumps(fallbacks)
+                    existing_pm = (existing["pull_mode"] or "auto") if "pull_mode" in existing.keys() else "auto"
+                    eff_pm = norm_pm if (existing["config_updated_at"] == 0 and norm_pm is not None) else existing_pm
+                    existing_nla = existing["next_look_at"] if "next_look_at" in existing.keys() else None
+                    eff_nla = existing_nla if norm_next_look is _UNSET else norm_next_look
+                    existing_def = (existing["defer_reason"] or "") if "defer_reason" in existing.keys() else ""
+                    eff_def = existing_def if norm_defer is _UNSET else norm_defer
                     last_act = last_action if last_action else existing["last_action"]
                     last_act_at = now if last_action else existing["last_action_at"]
-                    eff_status = "paused" if (existing["paused"] and status == "idle") else status
                     existing_meta = existing["meta_json"] if "meta_json" in existing.keys() else "{}"
                     new_meta_json = meta_str if meta_str is not None else (existing_meta or "{}")
+                    eff_meta = routing_mod.parse_worker_meta(new_meta_json)
+                    force_pause = eff_pm == "maintenance_only" or (
+                        eff_profile["cost_model"] == "metered"
+                        and routing_mod.meta_indicates_budget_exhausted(eff_meta, now)[0]
+                    )
+                    eff_paused = 1 if (force_pause or existing["paused"]) else 0
+                    eff_status = "paused" if (eff_paused and status == "idle") else status
                     conn.execute(
                         "UPDATE workers SET hostname=?, harness=?, agent_type=?, roles_json=?, fallbacks_json=?, status=?, "
-                        "current_task_id=?, last_action=?, last_action_at=?, mem_avail_mb=?, version=?, last_seen_at=?, meta_json=? "
-                        "WHERE id=?",
+                        "paused=?, current_task_id=?, last_action=?, last_action_at=?, mem_avail_mb=?, version=?, "
+                        "last_seen_at=?, meta_json=?, pull_mode=?, next_look_at=?, defer_reason=? WHERE id=?",
                         (
                             hostname or existing["hostname"],
                             harness or existing["harness"],
@@ -121,6 +134,7 @@ class WorkersStoreMixin:
                             roles_json,
                             fallbacks_json,
                             eff_status,
+                            eff_paused,
                             current_task_id,
                             last_act,
                             last_act_at,
@@ -128,16 +142,28 @@ class WorkersStoreMixin:
                             version or existing["version"],
                             now,
                             new_meta_json,
+                            eff_pm,
+                            eff_nla,
+                            eff_def,
                             worker_id,
                         ),
                     )
                 else:
-                    init_paused = 1 if paused else 0
+                    eff_pm = norm_pm if norm_pm is not None else ("session" if atype == "cloud" else "auto")
+                    eff_nla = None if norm_next_look is _UNSET else norm_next_look
+                    eff_def = "" if norm_defer is _UNSET else norm_defer
+                    eff_meta = meta if isinstance(meta, dict) else {}
+                    force_pause = eff_pm == "maintenance_only" or (
+                        eff_profile["cost_model"] == "metered"
+                        and routing_mod.meta_indicates_budget_exhausted(eff_meta, now)[0]
+                    )
+                    init_paused = 1 if (paused or force_pause) else 0
                     init_status = "paused" if init_paused else (status or "idle")
                     conn.execute(
                         "INSERT INTO workers(id, hostname, harness, agent_type, roles_json, fallbacks_json, status, paused, "
-                        "current_task_id, last_action, last_action_at, mem_avail_mb, version, started_at, last_seen_at, meta_json) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "current_task_id, last_action, last_action_at, mem_avail_mb, version, started_at, last_seen_at, "
+                        "meta_json, pull_mode, next_look_at, defer_reason) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (
                             worker_id,
                             hostname or "unknown",
@@ -155,6 +181,9 @@ class WorkersStoreMixin:
                             now,
                             now,
                             meta_str if meta_str is not None else "{}",
+                            eff_pm,
+                            eff_nla,
+                            eff_def,
                         ),
                     )
                 conn.execute("COMMIT")
@@ -178,16 +207,13 @@ class WorkersStoreMixin:
         last_seen = int(row["last_seen_at"] or 0)
         started_at = int(row["started_at"] or last_seen)
         age_s = max(0, now - last_seen)
-        online = age_s <= WORKER_OFFLINE_SEC
+        online = routing_mod.worker_is_online(row, now, WORKER_OFFLINE_SEC)
+        pull_mode = (row["pull_mode"] or "auto") if "pull_mode" in keys else "auto"
+        is_paused = bool(row["paused"]) or pull_mode == "maintenance_only"
         raw_status = row["status"] or "idle"
-        display_status = "offline" if not online else ("paused" if (row["paused"] and raw_status != "running") else raw_status)
-        meta_raw = row["meta_json"] if "meta_json" in keys else "{}"
-        try:
-            meta_obj = json.loads(meta_raw or "{}")
-            if not isinstance(meta_obj, dict):
-                meta_obj = {}
-        except ValueError:
-            meta_obj = {}
+        display_status = "offline" if not online else ("paused" if (is_paused and raw_status != "running") else raw_status)
+        meta_obj = routing_mod.parse_worker_meta(row)
+        prof_dict = profile if isinstance(profile, dict) else {}
         return {
             "id": row["id"],
             "hostname": row["hostname"],
@@ -196,8 +222,8 @@ class WorkersStoreMixin:
             "roles": json.loads(row["roles_json"] or '["general"]'),
             "fallbacks": json.loads(row["fallbacks_json"] or "[]"),
             "status": display_status,
-            "paused": bool(row["paused"]),
-            "paused_for_claims": bool(row["paused"]),
+            "paused": is_paused,
+            "paused_for_claims": is_paused,
             "online": online,
             "current_task_id": row["current_task_id"],
             "last_action": row["last_action"] or "",
@@ -210,12 +236,15 @@ class WorkersStoreMixin:
             "last_seen_age_sec": age_s,
             "config_updated_at": row["config_updated_at"],
             "meta": meta_obj,
-            "pull_mode": (row["pull_mode"] or "auto") if "pull_mode" in keys else "auto",
+            "pull_mode": pull_mode,
             "next_look_at": row["next_look_at"] if "next_look_at" in keys else None,
             "defer_reason": (row["defer_reason"] or "") if "defer_reason" in keys else "",
             "auth_state": (row["auth_state"] or "ok") if "auth_state" in keys else "ok",
             "bench_until": row["bench_until"] if "bench_until" in keys else None,
             "bench_count": int(row["bench_count"] or 0) if "bench_count" in keys else 0,
+            "cost_model": prof_dict.get("cost_model") or "flat",
+            "budget_pool_id": prof_dict.get("budget_pool_id") or "",
+            "board_access": prof_dict.get("board_access") or "cli",
             "profile": profile,
         }
 
@@ -251,9 +280,15 @@ class WorkersStoreMixin:
         paused: Optional[bool] = None,
         roles: Optional[List[str]] = None,
         fallbacks: Optional[List[str]] = None,
+        pull_mode: Optional[str] = None,
+        next_look_at: Any = _UNSET,
+        defer_reason: Any = _UNSET,
     ) -> Dict[str, Any]:
         from board.store import BoardError
 
+        norm_pm = routing_mod.normalize_pull_mode(pull_mode) if pull_mode is not None else None
+        norm_next_look = _UNSET if next_look_at is _UNSET else routing_mod.normalize_next_look_at(next_look_at)
+        norm_defer = _UNSET if defer_reason is _UNSET else routing_mod.normalize_defer_reason(defer_reason)
         now = int(time.time())
         with self._lock:
             conn = self._connect()
@@ -262,12 +297,21 @@ class WorkersStoreMixin:
                 row = conn.execute("SELECT * FROM workers WHERE id=?", (worker_id,)).fetchone()
                 if not row:
                     raise BoardError(f"Worker '{worker_id}' not found.", 404)
-                new_paused = int(bool(paused)) if paused is not None else int(row["paused"])
+                eff_pm = norm_pm if norm_pm is not None else ((row["pull_mode"] or "auto") if "pull_mode" in row.keys() else "auto")
+                if eff_pm == "maintenance_only":
+                    if paused is False:
+                        raise BoardError("Cannot unpause a worker while pull_mode='maintenance_only'; change pull_mode first.", 409)
+                    new_paused = 1
+                else:
+                    new_paused = int(bool(paused)) if paused is not None else int(row["paused"])
                 new_roles = json.dumps(roles) if roles is not None else row["roles_json"]
                 new_fb = json.dumps(fallbacks) if fallbacks is not None else row["fallbacks_json"]
+                new_nla = row["next_look_at"] if norm_next_look is _UNSET else norm_next_look
+                new_def = (row["defer_reason"] or "") if norm_defer is _UNSET else norm_defer
                 conn.execute(
-                    "UPDATE workers SET paused=?, roles_json=?, fallbacks_json=?, config_updated_at=? WHERE id=?",
-                    (new_paused, new_roles, new_fb, now, worker_id),
+                    "UPDATE workers SET paused=?, roles_json=?, fallbacks_json=?, pull_mode=?, next_look_at=?, "
+                    "defer_reason=?, config_updated_at=? WHERE id=?",
+                    (new_paused, new_roles, new_fb, eff_pm, new_nla, new_def, now, worker_id),
                 )
                 conn.execute("COMMIT")
                 updated = conn.execute("SELECT * FROM workers WHERE id=?", (worker_id,)).fetchone()
@@ -275,6 +319,25 @@ class WorkersStoreMixin:
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+            finally:
+                conn.close()
+
+    def suggest_owner(
+        self,
+        card_spec: Dict[str, Any],
+        *,
+        include_offline: bool = False,
+        now: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Rank eligible workers for a card specification or task id (A2/A5)."""
+        from board.store import WORKER_OFFLINE_SEC
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                return routing_mod.suggest_owner_conn(
+                    conn, card_spec, include_offline=include_offline, now=now, offline_sec=WORKER_OFFLINE_SEC,
+                )
             finally:
                 conn.close()
 

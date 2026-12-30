@@ -308,10 +308,12 @@ esac
 HB_OUT="$(send_heartbeat idle)"
 
 PAUSED="0" SERVER_ROLES="" HB_HARNESS_ADAPTER="" HB_DEFAULT_CMD=""
-eval "$("$PYTHON_BIN" -c 'import json,shlex,sys
+eval "$("$PYTHON_BIN" -c 'import json,os,shlex,sys
 d=json.loads(sys.stdin.read() or "{}")
 r=d.get("roles") or []; fb=d.get("fallbacks") or []
-print("PAUSED=" + shlex.quote("1" if d.get("paused") else "0"))
+pm=d.get("pull_mode") or "auto"
+blocked=bool(d.get("paused") or d.get("paused_for_claims") or pm=="maintenance_only" or (pm=="manual" and os.environ.get("WORKER_MANUAL_RUN")!="1"))
+print("PAUSED=" + shlex.quote("1" if blocked else "0"))
 print("SERVER_ROLES=" + shlex.quote(",".join(r + [x for x in fb if x not in r])))
 print("HB_HARNESS_ADAPTER=" + shlex.quote((d.get("harness_adapter") or "").strip()))
 print("HB_DEFAULT_CMD=" + shlex.quote((d.get("harness_default_cmd") or "").strip()))' <<< "$HB_OUT" 2>/dev/null || true)"
@@ -331,7 +333,7 @@ while (( CARDS_PROCESSED < WORKER_MAX_CARDS_PER_RUN )); do
   if (( CARDS_PROCESSED > 0 )); then
     refresh_telemetry
     HB_OUT="$(send_heartbeat idle)"
-    PAUSED="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print("1" if d.get("paused") else "0")' <<< "$HB_OUT" 2>/dev/null || echo "0")"
+    PAUSED="$("$PYTHON_BIN" -c 'import json,os,sys; d=json.loads(sys.stdin.read() or "{}"); pm=d.get("pull_mode") or "auto"; print("1" if (d.get("paused") or d.get("paused_for_claims") or pm=="maintenance_only" or (pm=="manual" and os.environ.get("WORKER_MANUAL_RUN")!="1")) else "0")' <<< "$HB_OUT" 2>/dev/null || echo "0")"
     if [[ "$PAUSED" == "1" ]]; then
       echo "[$(date -Iseconds)] Worker '${WORKER_ID}' paused mid-drain; stopping."
       exit 0

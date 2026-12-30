@@ -45,7 +45,7 @@ from board.oauth import (  # noqa: F401
 from board.profiles import origin_from_identity
 from board.store import BoardError, BoardStore
 from board.tokens import allowed_roles_for_read, authorized_for_role, authorized_for_task_action, authorized_to_read, is_advisor
-from board.mcp_extra import ADVISOR_EXTRA_TOOLS, MCP_EXTRA_TOOLS, execute_extra_mcp_tool
+from board.mcp_extra import ADVISOR_EXTRA_TOOLS, MCP_EXTRA_TOOLS, execute_extra_mcp_tool, execute_mcp_claim_next
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
 
@@ -257,6 +257,8 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 "role": {"type": "string"},
                 "worker_id": {"type": "string"},
                 "include_reviews": {"type": "boolean", "default": False},
+                "lease_sec": {"type": "integer", "minimum": 60, "maximum": 7200},
+                "manual": {"type": "boolean", "default": False},
             },
         },
     },
@@ -638,19 +640,7 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
         )
 
     if name == "board_claim_next":
-        req_role = args.get("role")
-        roles = [str(req_role)] if req_role else (["*"] if is_admin else list(identity.get("roles") or ["general"]))
-        for r in roles:
-            if r != "*" and not authorized_for_role(identity, r, resolve_lane=store.resolve_lane):
-                raise BoardError(f"Token not authorized to claim role '{r}'.", 403)
-        card = store.claim_next(
-            roles=roles,
-            harness=harness,
-            worker_id=auth_guards.assert_bound_worker_id(identity, args.get("worker_id"), default=author),
-            include_reviews=bool(args.get("include_reviews", False)),
-            principal=str(identity.get("prefix") or ""),
-        )
-        return card or {"claimed": False, "message": "No ready tasks available for your role(s)."}
+        return execute_mcp_claim_next(args, identity, store, author=author, harness=harness, is_admin=is_admin, mcp_int_fn=_mcp_int)
 
     if name == "board_review":
         detail = store.get_task_detail(str(args["task_id"]))
