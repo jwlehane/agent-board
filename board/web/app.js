@@ -694,7 +694,7 @@ async function openTaskDetail(taskId) {
   const depsHtml = renderDependencyChips(t, currentTasks);
   const moveLaneOpts = buildLaneSelectHtml(currentLanes, currentTasks, currentWorkers, t.role, { showUnused: true });
   const moveLaneHtml = (!isAdvisor && t.status !== 'done' && t.status !== 'archived')
-    ? `<div style="display:flex;flex-wrap:wrap;gap:0.4rem;align-items:center;font-size:0.82rem"><strong>Department:</strong><select id="td-lane-sel" aria-label="Move to department">${moveLaneOpts}</select><button type="button" class="btn btn-sm" id="td-move-lane">Move</button></div>`
+    ? `<div class="td-control-row"><strong>Department:</strong><select id="td-lane-sel" aria-label="Move to department">${moveLaneOpts}</select><button type="button" class="btn btn-sm" id="td-move-lane">Move</button></div>`
     : '';
   const cleanBody = stripSetupDirective(t.body);
 
@@ -720,17 +720,17 @@ async function openTaskDetail(taskId) {
       <summary>Manage Department, Helper &amp; Engineering Details</summary>
       <div class="eng-details-body">
         ${moveLaneHtml}
-        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:0.45rem;font-size:0.82rem">
+        <div class="td-control-row">
           <strong>Helper:</strong>
           ${(t.status === 'ready' || t.status === 'blocked') ? `
             <select id="td-assign-type" aria-label="Agent type">${agentTypeOptions(t.assigned_harness || '')}</select>
             <select id="td-assign-worker" aria-label="Specific worker">${workerOptions(t.assigned_harness || '', t.assigned_worker || '')}</select>
             <button type="button" class="btn btn-sm" id="td-assign">Reassign</button>` : `<span>${esc(describeAssignment(t))}</span>`}
         </div>
-        ${t.repo ? `<div style="font-size:0.8rem;color:var(--muted)"><strong>Repo:</strong> <code>${esc(t.repo)}</code></div>` : ''}
+        ${t.repo ? `<div style="font-size:0.8rem;color:var(--muted);min-inline-size:0;overflow-wrap:anywhere"><strong>Repo:</strong> <code>${esc(t.repo)}</code></div>` : ''}
         ${renderAntigravityInspectHelper(t)}
         <div class="timing-strip">${timingParts.join('')}</div>
-        ${t.tier === 'pair' ? `<div style="display:flex;flex-wrap:wrap;align-items:center;gap:0.45rem;font-size:0.82rem">
+        ${t.tier === 'pair' ? `<div class="td-control-row">
           <strong>Pair:</strong>
           <span>builder ${esc(t.builder_worker || (t.status === 'running' ? t.worker_id : '') || 'not yet')}${t.builder_harness ? ` (${esc(t.builder_harness)})` : ''}</span>
           <span>· reviewer ${esc(t.reviewer_worker || (t.status === 'review' ? 'waiting for one' : 'not yet'))}${t.reviewer_harness ? ` (${esc(t.reviewer_harness)})` : ''}</span>
