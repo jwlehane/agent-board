@@ -39,6 +39,7 @@ from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
 from board import __version__
+from board import auth_guards
 from board import profiles as profiles_mod
 from board.admin_routes import handle_admin_route
 from board.discovery import (
@@ -159,6 +160,7 @@ class AgentBoardServer(ThreadingHTTPServer):
         scheduler_interval_sec: float = 60.0,
         stale_days: Optional[int] = None,
         stale_sweep_interval_sec: Optional[int] = None,
+        allowed_enroll_lanes: Any = None,
     ):
         super().__init__(server_address, BoardHTTPHandler)
         self.store = store
@@ -179,7 +181,7 @@ class AgentBoardServer(ThreadingHTTPServer):
         self.enrollment_enabled = bool(enrollment_enabled)
         self.allow_remote_enroll = bool(allow_remote_enroll)
         self.rate_limiter = SlidingRateLimiter()
-        self.enrollment = EnrollmentManager(auto_approve=auto_approve_enrollment, store=store)
+        self.enrollment = EnrollmentManager(auto_approve=auto_approve_enrollment, store=store, allowed_lanes=allowed_enroll_lanes)
         self.schedules = ScheduleManager(store)
         self.notifications = NotificationManager(store)
         self.playbooks = PlaybookManager(store)
@@ -778,7 +780,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 return
             body = self._read_json()
             author = ident.get("label") or ident.get("harness") or "agent"
-            harness = str(body.get("harness") or ident.get("harness") or "generic")
+            harness = auth_guards.effective_harness(ident, body.get("harness"))
             is_admin = bool(ident.get("admin"))
 
             if path == "/api/swarms":
@@ -789,6 +791,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 role = str(body.get("role") or ident.get("role") or "general")
                 if not authorized_for_role(ident, role, resolve_lane=self.server.store.resolve_lane):
                     raise BoardError(f"Token not authorized to create tasks in role '{role}'.", 403)
+                auth_guards.assert_bound_worker_id(ident, body.get("worker_id"))
                 priority = _parse_int(body["priority"], "priority") if "priority" in body else 1
                 task = self.server.store.create_task(
                     title=str(body.get("title") or ""),
@@ -830,7 +833,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 card = self.server.store.claim_next(
                     roles=roles,
                     harness=harness,
-                    worker_id=str(body.get("worker_id") or author),
+                    worker_id=auth_guards.assert_bound_worker_id(ident, body.get("worker_id"), default=author),
                     lease_sec=lease_sec,
                     include_reviews=include_reviews,
                     principal=str(ident.get("prefix") or ""),
@@ -865,6 +868,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     # Approve is governed by _require_human + can_approve_role below.
                     if verb != "approve" and not authorized_for_task_action(ident, detail["task"], verb, resolve_lane=self.server.store.resolve_lane):
                         raise BoardError("Token not authorized for this task's role.", 403)
+                    auth_guards.check_task_mutation_binding(ident, detail["task"], verb, body)
                     run_id = _parse_int(body["run_id"], "run_id", minimum=1) if body.get("run_id") not in (None, "") else None
 
                     if verb == "heartbeat":
@@ -903,7 +907,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                             reviewer=author,
                             verdict=str(body.get("verdict") or ""),
                             notes=str(body.get("notes") or ""),
-                            worker_id=str(body.get("worker_id") or author),
+                            worker_id=auth_guards.assert_bound_worker_id(ident, body.get("worker_id"), default=author),
                             harness=harness,
                             principal=str(ident.get("prefix") or ""),
                             run_id=run_id,
@@ -989,7 +993,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 elif isinstance(body.get("meta_json"), dict):
                     meta_payload = body["meta_json"]
                 worker = self.server.store.worker_heartbeat(
-                    worker_id=str(body.get("worker_id") or author),
+                    worker_id=auth_guards.assert_bound_worker_id(ident, body.get("worker_id"), default=author),
                     hostname=str(body.get("hostname") or "unknown"),
                     harness=harness,
                     roles=body.get("roles") if isinstance(body.get("roles"), list) else list(ident.get("roles") or ["general"]),
@@ -1080,6 +1084,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                         require_approval=req_app,
                         replace_tokens=rep_toks,
                         created_by=author,
+                        target_worker_id=worker["id"],
                     )
                     base_url = self._base_url()
                     res["worker_id"] = worker["id"]
@@ -1116,7 +1121,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                             for tok_rec in list_tokens(self.server.tokens_path):
                                 if tok_rec.get("admin") or tok_rec.get("human") or tok_rec.get("advisor"):
                                     continue
-                                if str(tok_rec.get("label") or "").strip().lower() == worker_id.lower():
+                                if auth_guards.token_matches_worker(tok_rec, worker_id):
                                     update_token(tok_rec["prefix"], roles=merged_roles, path=self.server.tokens_path)
                                     synced_tokens.append(tok_rec["prefix"])
                     self._send_json(HTTPStatus.OK, {"worker": worker, "synced_tokens": synced_tokens})
@@ -1309,6 +1314,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 if not authorized_for_role(ident, cur_role, resolve_lane=self.server.store.resolve_lane):
                     raise BoardError("Token not authorized for this task's role.", 403)
                 body = self._read_json()
+                auth_guards.assert_bound_worker_id(ident, body.get("worker_id"))
                 author = ident.get("label") or ident.get("harness") or "agent"
                 if "role" in body and body["role"] is not None:
                     target_role = str(body["role"]).strip()

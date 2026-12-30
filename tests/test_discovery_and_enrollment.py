@@ -134,6 +134,8 @@ class TestDiscoveryAndEnrollment(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             store = BoardStore(root / "board.db")
+            store.create_lane("backend", display_name="Backend")
+            store.create_lane("finance", display_name="Finance")
             tokens_path = root / "tokens.json"
             admin_tok = issue_token(["admin"], harness="cli", label="admin", admin=True, path=tokens_path)["token"]
             lane_tok = issue_token(["frontend"], harness="agy", label="fe", admin=False, path=tokens_path)["token"]
@@ -223,13 +225,19 @@ class TestDiscoveryAndEnrollment(unittest.TestCase):
                 st_replay, _ = _http_req(base, "POST", f"/api/workers/enroll/{req_id}/poll", {"claim_secret": secret})
                 self.assertEqual(st_replay, 404)
 
-                # 10. Delivered token works for backend lane and is forbidden on finance lane
+                # 10. Newly enrolled worker starts paused (S11); unpause to claim.
                 t_back = store.create_task("Backend job", role="backend")
                 store.create_task("Finance job", role="finance")
-                st_claim, claim_res = _http_req(base, "POST", "/api/tasks/next", {"roles": ["backend"]}, token=minted_tok)
+                st_paused_claim, paused_res = _http_req(base, "POST", "/api/tasks/next", {"roles": ["backend"], "worker_id": "dev-agy"}, token=minted_tok)
+                self.assertEqual(st_paused_claim, 200)
+                self.assertIsNone(paused_res["task"])
+                st_unpause, unpaused_w = _http_req(base, "POST", "/api/workers/dev-agy/config", {"paused": False}, token=admin_tok)
+                self.assertEqual(st_unpause, 200)
+                self.assertFalse(unpaused_w["worker"]["paused"])
+                st_claim, claim_res = _http_req(base, "POST", "/api/tasks/next", {"roles": ["backend"], "worker_id": "dev-agy"}, token=minted_tok)
                 self.assertEqual(st_claim, 200)
                 self.assertEqual(claim_res["task"]["id"], t_back["id"])
-                st_fin, _ = _http_req(base, "POST", "/api/tasks/next", {"roles": ["finance"]}, token=minted_tok)
+                st_fin, _ = _http_req(base, "POST", "/api/tasks/next", {"roles": ["finance"], "worker_id": "dev-agy"}, token=minted_tok)
                 self.assertEqual(st_fin, 403)
 
                 # 11. Verify enrolled worker token is strictly non-admin and non-human (v0.5.0 security invariant)
@@ -266,6 +274,7 @@ class TestDiscoveryAndEnrollment(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             store = BoardStore(root / "board.db")
+            store.create_lane("ops", display_name="Ops")
             tokens_path = root / "tokens.json"
 
             # Auto-approve mode
@@ -288,6 +297,8 @@ class TestDiscoveryAndEnrollment(unittest.TestCase):
                 )
                 self.assertEqual(st, 200)
                 self.assertEqual(res["status"], "approved")
+                self.assertTrue(res["paused"])
+                self.assertTrue(res["paused_for_claims"])
                 self.assertTrue(res["token"].startswith("abt_"))
                 # Verify token works immediately
                 st_me, me = _http_req(base_auto, "GET", "/api/me", token=res["token"])
@@ -322,6 +333,7 @@ class TestDiscoveryAndEnrollment(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             store = BoardStore(root / "board.db")
+            store.create_lane("backend", display_name="Backend")
             tokens_path = root / "tokens.json"
             admin_tok = issue_token(["admin"], harness="cli", label="admin", admin=True, path=tokens_path)["token"]
             srv = AgentBoardServer(("127.0.0.1", 0), store, tokens_path, local_admin=False, board_name="central")
@@ -377,7 +389,7 @@ class TestDiscoveryAndEnrollment(unittest.TestCase):
                 )
                 self.assertEqual(st_a, 200)
 
-                # Tick 2: worker picks up token, writes 0600 worker.json, and completes backend card immediately!
+                # Tick 2: worker picks up token, writes 0600 worker.json, and stays paused (S11)
                 r2 = subprocess.run(
                     ["bash", str(REPO_DIR / "scripts/agent-worker.sh")],
                     env=env,
@@ -392,6 +404,19 @@ class TestDiscoveryAndEnrollment(unittest.TestCase):
                 saved_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
                 self.assertTrue(saved_cfg["token"].startswith("abt_"))
                 self.assertEqual(saved_cfg["roles"], ["backend"])
+                self.assertEqual(store.get_task_detail(task["id"])["task"]["status"], "ready")
+
+                # Admin unpauses newly enrolled worker -> Tick 3 claims and completes the task
+                st_unp, _ = _http_req(base, "POST", "/api/workers/fresh-box/config", {"paused": False}, token=admin_tok)
+                self.assertEqual(st_unp, 200)
+                r3 = subprocess.run(
+                    ["bash", str(REPO_DIR / "scripts/agent-worker.sh")],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(r3.returncode, 0, r3.stderr + r3.stdout)
                 self.assertEqual(store.get_task_detail(task["id"])["task"]["status"], "done")
             finally:
                 srv.shutdown()
@@ -446,6 +471,8 @@ class TestDiscoveryAndEnrollment(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             store = BoardStore(root / "board.db")
+            store.create_lane("backend", display_name="Backend")
+            store.create_lane("ops", display_name="Ops")
             tokens_path = root / "tokens.json"
             admin_tok = issue_token(["admin"], harness="cli", label="admin", admin=True, path=tokens_path)["token"]
             lane_tok = issue_token(["backend"], harness="agy", label="w1", admin=False, path=tokens_path)["token"]

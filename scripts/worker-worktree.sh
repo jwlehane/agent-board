@@ -58,10 +58,6 @@ setup_card_worktree() {
     fi
   fi
 
-  if [[ -n "${BOARD_CLI:-}" && -n "${CARD_ID:-}" && -n "${WT_BRANCH:-}" ]]; then
-    "$BOARD_CLI" edit "$CARD_ID" --branch "$WT_BRANCH" >/dev/null 2>&1 || true
-  fi
-
   export CARD_WORK_DIR WT_BRANCH WT_BASE_SHA
 }
 
@@ -90,6 +86,10 @@ teardown_card_worktree() {
         fi
       fi
     fi
+  fi
+
+  if [[ -n "${BOARD_CLI:-}" && -n "${CARD_ID:-}" && -n "${WT_BRANCH:-}" ]]; then
+    "$BOARD_CLI" edit "$CARD_ID" --branch "$WT_BRANCH" >/dev/null 2>&1 || true
   fi
 
   CARD_WORK_DIR=""

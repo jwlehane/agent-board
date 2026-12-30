@@ -178,6 +178,7 @@ def _handle_post(
                 human=is_tok_human,
                 advisor=is_tok_advisor,
                 approver_roles=app_roles,
+                bound_worker_id=body.get("bound_worker_id"),
             )
         except ValueError as exc:
             raise BoardError(str(exc), 400) from exc
@@ -185,6 +186,7 @@ def _handle_post(
         record_audit_event(
             handler.server.store, action="token.issued", actor=actor, target=str(rec.get("prefix") or res.get("prefix") or ""), client_ip=cip,
             detail={"label": rec.get("label", res.get("label", "")), "harness": rec.get("harness", res.get("harness", "")),
+                    "brand": rec.get("brand", ""), "bound_worker_id": rec.get("bound_worker_id"),
                     "roles": rec.get("roles", res.get("roles", [])), "admin": bool(rec.get("admin", res.get("admin"))),
                     "human": bool(rec.get("human", res.get("human"))), "advisor": bool(rec.get("advisor", res.get("advisor"))),
                     "approver_roles": rec.get("approver_roles")},
@@ -386,6 +388,7 @@ def _handle_patch(handler: Any, path: str, parts: List[str], ident: Dict[str, An
                 return True
         label_val = str(body["label"]) if "label" in body else None
         harness_val = str(body["harness"]) if "harness" in body else None
+        bound_val = ("" if body["bound_worker_id"] is None else str(body["bound_worker_id"])) if "bound_worker_id" in body else None
         try:
             updated = update_token(
                 prefix,
@@ -396,6 +399,7 @@ def _handle_patch(handler: Any, path: str, parts: List[str], ident: Dict[str, An
                 path=handler.server.tokens_path,
                 human=human_val,
                 approver_roles=app_roles_val,
+                bound_worker_id=bound_val,
             )
         except ValueError as exc:
             raise BoardError(str(exc), 400)
@@ -404,7 +408,9 @@ def _handle_patch(handler: Any, path: str, parts: List[str], ident: Dict[str, An
         record_audit_event(
             handler.server.store, action="token.updated", actor=actor, target=str(updated.get("prefix") or prefix), client_ip=cip,
             detail={"roles": updated.get("roles", []), "admin": bool(updated.get("admin")), "human": bool(updated.get("human")),
-                    "approver_roles": updated.get("approver_roles"), "label": updated.get("label", ""), "harness": updated.get("harness", "")},
+                    "approver_roles": updated.get("approver_roles"), "label": updated.get("label", ""),
+                    "harness": updated.get("harness", ""), "brand": updated.get("brand", ""),
+                    "bound_worker_id": updated.get("bound_worker_id")},
         )
         handler._send_json(HTTPStatus.OK, {"ok": True, "token": updated})
         return True

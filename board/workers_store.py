@@ -60,6 +60,7 @@ class WorkersStoreMixin:
         version: str = "",
         agent_type: str = "cli",
         meta: Optional[Dict[str, Any]] = None,
+        paused: Optional[bool] = None,
     ) -> Dict[str, Any]:
         from board.store import BoardError
 
@@ -131,10 +132,12 @@ class WorkersStoreMixin:
                         ),
                     )
                 else:
+                    init_paused = 1 if paused else 0
+                    init_status = "paused" if init_paused else (status or "idle")
                     conn.execute(
                         "INSERT INTO workers(id, hostname, harness, agent_type, roles_json, fallbacks_json, status, paused, "
                         "current_task_id, last_action, last_action_at, mem_avail_mb, version, started_at, last_seen_at, meta_json) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (
                             worker_id,
                             hostname or "unknown",
@@ -142,7 +145,8 @@ class WorkersStoreMixin:
                             atype,
                             json.dumps(roles or ["general"]),
                             json.dumps(fallbacks or []),
-                            status or "idle",
+                            init_status,
+                            init_paused,
                             current_task_id,
                             last_action or "Registered",
                             now,
@@ -193,6 +197,7 @@ class WorkersStoreMixin:
             "fallbacks": json.loads(row["fallbacks_json"] or "[]"),
             "status": display_status,
             "paused": bool(row["paused"]),
+            "paused_for_claims": bool(row["paused"]),
             "online": online,
             "current_task_id": row["current_task_id"],
             "last_action": row["last_action"] or "",
