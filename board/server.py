@@ -41,7 +41,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from board import __version__, admin_cards as admin_cards_mod, auth_guards, installs as installs_mod, profiles as profiles_mod
 from board.admin_routes import handle_admin_route
 from board.install_routes import handle_install_route
-from board.worker_auth import handle_worker_auth_route
+from board.worker_auth import handle_worker_auth_route; from board.sessions import handle_session_route
 from board.discovery import (
     DEFAULT_DISCOVERY_PORT,
     DiscoveryBeacon,
@@ -466,19 +466,16 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 allowed = allowed_roles_for_read(ident, expand_roles=self.server.store.expand_role_aliases)
                 limit = _parse_int(qs["limit"], "limit", minimum=1) if "limit" in qs else 200
                 include_archived = _parse_bool(qs["include_archived"], "include_archived") if "include_archived" in qs else False
-                tasks = self.server.store.list_tasks(
-                    status=qs.get("status"),
-                    role=req_role,
-                    allowed_roles=allowed,
-                    limit=limit,
-                    include_archived=include_archived,
-                    workspace=qs.get("workspace"),
-                )
+                tasks = self.server.store.list_tasks(status=qs.get("status"), role=req_role, allowed_roles=allowed, limit=limit, include_archived=include_archived, workspace=qs.get("workspace"))
                 self._send_json(HTTPStatus.OK, {"tasks": tasks})
                 return
 
             if path in ("/api/install-runs", "/api/admin-runs", "/api/noc/n15") or (path.startswith("/api/tasks/") and (path.endswith("/install-runs") or path.endswith("/admin-runs"))):
                 if handle_install_route(self, "GET", path, qs, None):
+                    return
+            if path.startswith("/api/runs/") or (path.startswith("/api/tasks/") and (path.endswith("/runs") or "/runs/" in path)):
+                ident = self._require_auth(allow_local_ui=True)
+                if not ident or handle_session_route(self, "GET", path, qs, ident):
                     return
             if path.startswith("/api/tasks/"):
                 parts = path.strip("/").split("/")
@@ -830,14 +827,12 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 include_reviews = _parse_bool(body["reviews"], "reviews") if "reviews" in body else False
                 manual_claim = _parse_bool(body["manual"], "manual") if "manual" in body else False
                 card = self.server.store.claim_next(
-                    roles=roles,
-                    harness=harness,
+                    roles=roles, harness=harness,
                     worker_id=auth_guards.assert_bound_worker_id(ident, body.get("worker_id"), default=author),
-                    lease_sec=lease_sec,
-                    include_reviews=include_reviews,
+                    lease_sec=lease_sec, include_reviews=include_reviews,
                     principal=str(ident.get("prefix") or ""),
                     bound_worker_id=auth_guards.get_bound_worker_id(ident), supports_install_v1=installs_mod.parse_supports_install_v1(body, self.headers),
-                    manual=manual_claim,
+                    manual=manual_claim, session_name=str(body.get("session_name") or ""),
                 )
                 self._send_json(HTTPStatus.OK, {"task": card})
                 return
@@ -877,7 +872,9 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
 
                     if verb == "heartbeat":
                         lease_sec = _parse_int(body["lease_sec"], "lease_sec", minimum=1) if "lease_sec" in body else 900
-                        res = self.server.store.heartbeat_task(task_id, run_id=run_id, lease_sec=lease_sec)
+                        hb_wid = auth_guards.assert_bound_worker_id(ident, body.get("worker_id"), default="")
+                        hb_sn = body.get("session_name") if "session_name" in body else None
+                        res = self.server.store.heartbeat_task(task_id, run_id=run_id, lease_sec=lease_sec, worker_id=hb_wid, session_name=hb_sn)
                     elif verb == "comment":
                         res = self.server.store.add_comment(task_id, author=author, body=str(body.get("body") or ""))
                     elif verb == "dead-end":
@@ -1348,6 +1345,8 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     **admin_cards_mod.extract_update_task_kwargs(body, ident),
                 )
                 self._send_json(HTTPStatus.OK, res)
+                return
+            if (path.startswith("/api/runs/") or (path.startswith("/api/tasks/") and "/runs/" in path)) and handle_session_route(self, "PATCH", path, {}, ident):
                 return
             if not self._require_admin(ident):
                 return

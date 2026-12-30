@@ -9,13 +9,14 @@ set -euo pipefail
 ADAPTER_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")" && pwd)"
 source "$ADAPTER_DIR/../scripts/adapter-timeout.sh"
 source "$ADAPTER_DIR/../scripts/adapter-auth.sh"
+source "$ADAPTER_DIR/../scripts/adapter-session.sh"
 resolve_adapter_timeout "agy"
 AGY_TIMEOUT_SEC="$ADAPTER_EFF_TIMEOUT_SEC"
 
 AGY_BIN="$(command -v agy-headless || command -v agy || echo "$HOME/.local/bin/agy")"
 if [[ "${1:-}" == "--auth-check" ]]; then adapter_check_auth "agy" "$AGY_BIN"; exit $?; fi
 adapter_preflight_auth "agy" "$AGY_BIN" || exit $?
-PROMPT="$(cat "$PROMPT_FILE")"
+adapter_prepare_session "agy" "$AGY_BIN"
 
 BASE_FLAGS=()
 MODEL="${AGY_MODEL:-}"
@@ -56,13 +57,13 @@ fi
 
 build_flags() {
   local use_srv="$1" use_eff="$2"
-  RUN_FLAGS=("${BASE_FLAGS[@]}")
+  RUN_FLAGS=("${BASE_FLAGS[@]}" "${ADAPTER_SESSION_FLAGS[@]+"${ADAPTER_SESSION_FLAGS[@]}"}")
   if [[ "$use_srv" == "1" && -n "$SERVER_FLAG" ]]; then RUN_FLAGS+=("$SERVER_FLAG"); fi
   if [[ "$use_eff" == "1" && -n "$EFFORT_VAL" ]]; then RUN_FLAGS+=(--effort "$EFFORT_VAL"); fi
 }
 
 TMP_OUT="$(mktemp)"
-trap 'rm -f "$TMP_OUT"' EXIT
+trap 'rm -f "$TMP_OUT"; adapter_cleanup_session' EXIT
 
 run_agy() {
   local rc=0 had_e=0

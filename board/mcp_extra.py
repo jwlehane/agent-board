@@ -206,6 +206,7 @@ def execute_mcp_claim_next(
         bound_worker_id=auth_guards.get_bound_worker_id(identity),
         manual=bool(args.get("manual", False)),
         is_mcp=True,
+        session_name=str(args.get("session_name") or ""),
     )
     if not card:
         return {"claimed": False, "message": "No ready tasks available for your role(s)."}

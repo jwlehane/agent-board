@@ -34,6 +34,7 @@ class TestWorkerAndScripts(unittest.TestCase):
             REPO_DIR / "scripts/agent-worker.sh",
             REPO_DIR / "scripts/adapter-timeout.sh",
             REPO_DIR / "scripts/adapter-auth.sh",
+            REPO_DIR / "scripts/adapter-session.sh",
             REPO_DIR / "scripts/worker-auth-telemetry.sh",
             REPO_DIR / "scripts/worker-worktree.sh",
             REPO_DIR / "scripts/worker-sandbox.sh",

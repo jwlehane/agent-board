@@ -124,19 +124,23 @@ class ReviewsStoreMixin:
         principal: str,
         lease_exp: int,
         now: int,
+        *,
+        session_name: str = "",
     ) -> Dict[str, Any]:
         """Take the reviewer slot on a pair card inside claim_next's transaction, then commit."""
+        from board import sessions as sessions_mod
         from board.store import token_principal
 
         tid = row["id"]
+        eff_session = sessions_mod.resolve_claim_session_name(row, worker_id=worker_id, session_name=session_name)
         conn.execute(
             "UPDATE runs SET ended_at=?, outcome='superseded' "
             "WHERE task_id=? AND ended_at IS NULL AND lower(COALESCE(notes, ''))='review'",
             (now, tid),
         )
         cur = conn.execute(
-            "INSERT INTO runs(task_id, worker_id, harness, started_at, heartbeat_at, notes) VALUES (?, ?, ?, ?, ?, 'review')",
-            (tid, worker_id, harness, now, now),
+            "INSERT INTO runs(task_id, worker_id, harness, started_at, heartbeat_at, notes, session_name) VALUES (?, ?, ?, ?, ?, 'review', ?)",
+            (tid, worker_id, harness, now, now, eff_session),
         )
         run_id = int(cur.lastrowid)
         conn.execute(
@@ -155,6 +159,7 @@ class ReviewsStoreMixin:
         task_dict = self._enrich_tasks(conn, [dict(conn.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone())], now=now)[0]
         task_dict["run_id"] = run_id
         task_dict["claim_kind"] = "review"
+        task_dict["session_name"] = eff_session
         return task_dict
 
     def review_task(
