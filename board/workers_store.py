@@ -305,8 +305,8 @@ class WorkersStoreMixin:
                             "workers": {"total": 0, "online": 0, "paused": 0},
                         }
                     placeholders = ",".join("?" for _ in allowed_roles)
-                    role_clause = f" AND role IN ({placeholders})"
-                    role_params = list(allowed_roles)
+                    role_clause = f" AND LOWER(role) IN ({placeholders})"
+                    role_params = [str(r).strip().lower() for r in allowed_roles]
                 ws_filter = (workspace or "").strip()
                 if ws_filter:
                     role_clause += " AND LOWER(COALESCE(workspace, '')) = LOWER(?)"

@@ -49,7 +49,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 _REGISTRY_LOCK = threading.Lock()
 _LAST_USED_CACHE: Dict[tuple[str, str], int] = {}
@@ -593,31 +593,95 @@ def reads_all_lanes(identity: Optional[Dict[str, Any]]) -> bool:
     return bool(identity and (identity.get("admin") or identity.get("advisor")))
 
 
-def authorized_for_role(identity: Dict[str, Any], role: Optional[str]) -> bool:
+def _role_matches(granted: Iterable[str], role: Optional[str], resolve_lane: Optional[Callable[[str], str]] = None) -> bool:
+    """True if any role in ``granted`` matches ``role`` directly or via ``resolve_lane``."""
+    target = str(role or "").strip().lower()
+    if not target:
+        return False
+    target_canon = resolve_lane(target).strip().lower() if resolve_lane else target
+    for g in granted:
+        g_raw = str(g or "").strip().lower()
+        if not g_raw:
+            continue
+        if g_raw == "*" or g_raw in (target, target_canon) or (resolve_lane and resolve_lane(g_raw).strip().lower() in (target, target_canon)):
+            return True
+    return False
+
+
+def is_active_claimer(
+    identity: Optional[Dict[str, Any]], task: Optional[Dict[str, Any]], *,
+    claim_kind: str = "any", worker_id: Optional[str] = None, now: Optional[int] = None,
+) -> bool:
+    """True if ``identity`` holds a live build or pair-review claim on ``task``."""
+    if not identity or not isinstance(task, dict) or identity.get("advisor"):
+        return False
+    now_ts = int(time.time()) if now is None else int(now)
+    prefix = str(identity.get("prefix") or "").strip()
+    ident_w = str(worker_id or identity.get("worker_id") or identity.get("label") or "").strip().lower()
+    def _matches(p: str, w: str) -> bool:
+        return (bool(prefix) and prefix == p) if p else (bool(w) and bool(ident_w) and w == ident_w)
+    if claim_kind in ("any", "build") and task.get("status") == "running":
+        exp = task.get("lease_expires_at")
+        if (exp is None or int(exp) >= now_ts) and _matches(str(task.get("claim_principal") or "").strip(), str(task.get("worker_id") or "").strip().lower()):
+            return True
+    if claim_kind in ("any", "review") and task.get("status") == "review" and task.get("tier") == "pair":
+        rexp = task.get("review_lease_expires_at")
+        if (rexp is None or int(rexp) >= now_ts) and _matches(str(task.get("reviewer_principal") or "").strip(), str(task.get("reviewer_worker") or "").strip().lower()):
+            return True
+    return False
+
+
+def authorized_for_role(
+    identity: Dict[str, Any], role: Optional[str], *, resolve_lane: Optional[Callable[[str], str]] = None,
+    task: Optional[Dict[str, Any]] = None, claim_kind: str = "any", worker_id: Optional[str] = None, now: Optional[int] = None,
+) -> bool:
     """May this identity act on cards in ``role``? Advisors may not act anywhere."""
     if identity.get("advisor"):
         return False
-    if identity.get("admin"):
+    if identity.get("admin") or _role_matches(identity.get("roles") or [], role, resolve_lane=resolve_lane):
         return True
-    if not role:
-        return False
-    roles = set(identity.get("roles") or [])
-    return "*" in roles or role in roles
+    return task is not None and is_active_claimer(identity, task, claim_kind=claim_kind, worker_id=worker_id, now=now)
 
 
-def can_approve_role(identity: Optional[Dict[str, Any]], role: Optional[str]) -> bool:
-    """May this human identity approve gate cards in ``role``?"""
+def can_approve_role(identity: Optional[Dict[str, Any]], role: Optional[str], *, resolve_lane: Optional[Callable[[str], str]] = None) -> bool:
+    """May this human identity approve gate cards in ``role``? (Never bypassed by claims.)"""
     if not identity or not is_human(identity) or is_advisor(identity):
         return False
     app_roles = _normalize_approver_roles(identity.get("approver_roles"))
-    if app_roles:
-        return "*" in app_roles or (bool(role) and str(role).strip().lower() in app_roles)
-    return authorized_for_role(identity, role)
+    return _role_matches(app_roles, role, resolve_lane=resolve_lane) if app_roles else authorized_for_role(identity, role, resolve_lane=resolve_lane)
 
 
-def authorized_to_read(identity: Dict[str, Any], role: Optional[str]) -> bool:
+def authorized_to_read(
+    identity: Dict[str, Any], role: Optional[str], *, resolve_lane: Optional[Callable[[str], str]] = None,
+    task: Optional[Dict[str, Any]] = None, worker_id: Optional[str] = None, now: Optional[int] = None,
+) -> bool:
     """May this identity read (and comment on) cards in ``role``?"""
-    return reads_all_lanes(identity) or authorized_for_role(identity, role)
+    return reads_all_lanes(identity) or authorized_for_role(identity, role, resolve_lane=resolve_lane, task=task, worker_id=worker_id, now=now)
+
+
+def authorized_for_task_action(
+    identity: Dict[str, Any], task: Dict[str, Any], action: str, *, resolve_lane: Optional[Callable[[str], str]] = None, now: Optional[int] = None,
+) -> bool:
+    """Authorize a task-scoped action using lane aliases and (for active work) claim ownership."""
+    role = task.get("role")
+    if action == "approve":
+        return can_approve_role(identity, role, resolve_lane=resolve_lane)
+    if action in ("read", "comment"):
+        return authorized_to_read(identity, role, resolve_lane=resolve_lane, task=task, now=now)
+    kind = "any" if action == "heartbeat" else ("build" if action in ("dead-end", "handoff", "complete", "block") else ("review" if action == "review" else None))
+    return authorized_for_role(identity, role, resolve_lane=resolve_lane, task=(task if kind else None), claim_kind=(kind or "any"), now=now)
+
+
+def allowed_roles_for_read(
+    identity: Dict[str, Any], *, resolve_lane: Optional[Callable[[str], str]] = None, expand_roles: Optional[Callable[[List[str]], List[str]]] = None,
+) -> Optional[List[str]]:
+    """Return expanded lane list for read filters, or None for admin/advisor."""
+    if reads_all_lanes(identity):
+        return None
+    raw = [str(r).strip() for r in (identity.get("roles") or []) if str(r).strip()]
+    if "*" in raw or not raw:
+        return raw
+    return expand_roles(raw) if expand_roles is not None else (list(dict.fromkeys(raw + [resolve_lane(r) for r in raw])) if resolve_lane is not None else raw)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -629,16 +693,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ai.add_argument("--harness", default="generic", help="Worker harness name (agy, claude, codex, aider, opencode, muse, custom)")
     ai.add_argument("--label", default="", help="Human-friendly label (e.g. 'macbook-claude')")
     ai.add_argument("--admin", action="store_true", help="Grant cross-lane admin privileges")
-    ai.add_argument(
-        "--human",
-        action="store_true",
-        help="Mark as a human approver token (can approve gate cards; requires an interactive terminal)",
-    )
-    ai.add_argument(
-        "--advisor",
-        action="store_true",
-        help="Read-only advisor token: reads every lane and can comment, nothing else",
-    )
+    ai.add_argument("--human", action="store_true", help="Mark as a human approver token (can approve gate cards; requires an interactive terminal)")
+    ai.add_argument("--advisor", action="store_true", help="Read-only advisor token: reads every lane and can comment, nothing else")
     ai.add_argument("--path", default=None, help="Path to tokens.json")
 
     av = sub.add_parser("invite", help="Create a one-time link that gives a person a human approver token (interactive terminal)")
@@ -660,9 +716,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.human and not confirm_human_issuance():
             return 1
         try:
-            res = issue_token(
-                args.roles, args.harness, args.label, args.admin, args.path, human=args.human, advisor=args.advisor
-            )
+            res = issue_token(args.roles, args.harness, args.label, args.admin, args.path, human=args.human, advisor=args.advisor)
         except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
@@ -671,18 +725,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.cmd == "invite":
         if not confirm_human_issuance():
             return 1
-        res = create_invite(args.roles, label=args.label, admin=args.admin, ttl_sec=int(args.hours * 3600),
-                            created_by="terminal", path=args.path)
+        res = create_invite(args.roles, label=args.label, admin=args.admin, ttl_sec=int(args.hours * 3600), created_by="terminal", path=args.path)
         print(res["code"])
         return 0
     if args.cmd == "list":
         for rec in list_tokens(args.path):
             lu = f"{rec['last_used_age_sec']}s_ago" if rec.get("last_used_age_sec") is not None else "never"
-            print(
-                f"{rec['prefix']}… roles={','.join(rec['roles'])} harness={rec['harness']} "
-                f"admin={rec['admin']} human={rec.get('human', False)} advisor={rec.get('advisor', False)} "
-                f"last_used={lu} label={rec.get('label', '')}"
-            )
+            print(f"{rec['prefix']}… roles={','.join(rec['roles'])} harness={rec['harness']} admin={rec['admin']} human={rec.get('human', False)} advisor={rec.get('advisor', False)} last_used={lu} label={rec.get('label', '')}")
         return 0
     if args.cmd == "revoke":
         n = revoke_token(args.prefix, args.path)
