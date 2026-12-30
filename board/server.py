@@ -825,6 +825,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                         raise BoardError(f"Token not authorized to claim role '{r}'.", 403)
                 lease_sec = _parse_int(body["lease_sec"], "lease_sec", minimum=1) if "lease_sec" in body else 900
                 include_reviews = _parse_bool(body["reviews"], "reviews") if "reviews" in body else False
+                manual_claim = _parse_bool(body["manual"], "manual") if "manual" in body else False
                 card = self.server.store.claim_next(
                     roles=roles,
                     harness=harness,
@@ -833,6 +834,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     include_reviews=include_reviews,
                     principal=str(ident.get("prefix") or ""),
                     bound_worker_id=auth_guards.get_bound_worker_id(ident), supports_install_v1=installs_mod.parse_supports_install_v1(body, self.headers),
+                    manual=manual_claim,
                 )
                 self._send_json(HTTPStatus.OK, {"task": card})
                 return
@@ -977,23 +979,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     return
 
             if path == "/api/workers/heartbeat":
-                meta_payload: Optional[Dict[str, Any]] = None
-                if isinstance(body.get("meta"), dict):
-                    meta_payload = body["meta"]
-                elif isinstance(body.get("meta_json"), str) and body["meta_json"].strip():
-                    try:
-                        parsed_meta = json.loads(body["meta_json"])
-                        if isinstance(parsed_meta, dict):
-                            meta_payload = parsed_meta
-                        else:
-                            raise BoardError("meta_json must decode to a JSON object.", 400)
-                    except ValueError:
-                        raise BoardError("Invalid JSON in 'meta_json'.", 400)
-                elif isinstance(body.get("meta_json"), dict):
-                    meta_payload = body["meta_json"]
-                if body.get("supports_install_v1") in (True, 1, "1", "true"):
-                    meta_payload = dict(meta_payload or {})
-                    meta_payload["supports_install_v1"] = True
+                from board import routing as routing_mod
                 worker = self.server.store.worker_heartbeat(
                     worker_id=auth_guards.assert_bound_worker_id(ident, body.get("worker_id"), default=author),
                     hostname=str(body.get("hostname") or "unknown"),
@@ -1006,7 +992,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     mem_avail_mb=_parse_int(body["mem_avail_mb"], "mem_avail_mb", minimum=0) if body.get("mem_avail_mb") not in (None, "") else None,
                     version=str(body.get("version") or ""),
                     agent_type=str(body.get("agent_type") or "cli"),
-                    meta=meta_payload,
+                    **routing_mod.extract_heartbeat_kwargs(body),
                 )
                 self._send_json(HTTPStatus.OK, {"worker": worker})
                 return
@@ -1106,11 +1092,13 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     worker_id = unquote(parts[2])
                     paused_val = _parse_bool(body["paused"], "paused") if "paused" in body else None
                     sync_tokens = _parse_bool(body["sync_token_roles"], "sync_token_roles") if "sync_token_roles" in body else True
+                    from board import routing as routing_mod
                     worker = self.server.store.update_worker_config(
                         worker_id=worker_id,
                         paused=paused_val,
                         roles=body.get("roles") if isinstance(body.get("roles"), list) else None,
                         fallbacks=body.get("fallbacks") if isinstance(body.get("fallbacks"), list) else None,
+                        **routing_mod.extract_worker_config_kwargs(body),
                     )
                     synced_tokens = []
                     if sync_tokens and ("roles" in body or "fallbacks" in body):

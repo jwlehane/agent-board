@@ -147,19 +147,26 @@ class TestWorkersJoinCodeAndUx(unittest.TestCase):
     def test_lanes_include_covering_workers_and_wildcard_flags(self) -> None:
         self.store.create_lane("ops-lane", display_name="Ops Lane")
         self.store.worker_heartbeat("dedicated-w", "h1", "agy", roles=["ops-lane"], fallbacks=[])
+        self.store.worker_heartbeat("wild-w", "h2", "claude", roles=["*"], fallbacks=[])
         duet_tok = issue_token(["*"], harness="claude-duet", label="cloud-duet", admin=False, path=self.tokens_path)
         touch_token_usage(duet_tok["record"]["prefix"], self.tokens_path, min_interval_sec=0)
+        scoped_tok = issue_token(["ops-lane"], harness="claude-duet", label="scoped-duet", admin=False, path=self.tokens_path)
+        touch_token_usage(scoped_tok["record"]["prefix"], self.tokens_path, min_interval_sec=0)
 
         st, res = _http(f"{self.base}/api/lanes", token=self.admin_tok)
         self.assertEqual(st, 200)
         lanes = {l["name"]: l for l in res["lanes"]}
         ops = lanes["ops-lane"]
-        self.assertEqual(ops["online_workers"], 2)
         cov = {c["id"]: c for c in ops["covering_workers"]}
+        # Wildcard tokens (roles=["*"]) are excluded from coverage (§6.3, §13 Risk 15).
+        self.assertNotIn("cloud-duet", cov)
+        self.assertEqual(ops["online_workers"], 3)
         self.assertEqual(cov["dedicated-w"]["wildcard"], False)
         self.assertEqual(cov["dedicated-w"]["kind"], "worker")
-        self.assertEqual(cov["cloud-duet"]["wildcard"], True)
-        self.assertEqual(cov["cloud-duet"]["kind"], "token")
+        self.assertEqual(cov["wild-w"]["wildcard"], True)
+        self.assertEqual(cov["wild-w"]["kind"], "worker")
+        self.assertEqual(cov["scoped-duet"]["wildcard"], False)
+        self.assertEqual(cov["scoped-duet"]["kind"], "token")
 
     def test_frontend_uses_chip_pickers_mobile_tables_and_join_code_action(self) -> None:
         html_txt = (REPO_DIR / "board" / "web" / "index.html").read_text(encoding="utf-8")

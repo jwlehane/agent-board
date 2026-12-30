@@ -139,16 +139,21 @@ class CatalogStoreMixin:
                     str(r["role"]).lower(): int(r["n"])
                     for r in conn.execute("SELECT role, COUNT(*) AS n FROM tasks WHERE status='ready' GROUP BY role").fetchall()
                 }
+                from board import profiles as profiles_mod, routing as routing_mod
+                from board.store import WORKER_OFFLINE_SEC
+
                 online_rows = [
-                    w
-                    for w in conn.execute("SELECT * FROM workers WHERE paused=0").fetchall()
-                    if self._worker_online(w, now)
+                    w for w in conn.execute("SELECT * FROM workers").fetchall()
+                    if routing_mod.worker_is_covering_conn(conn, w, now, WORKER_OFFLINE_SEC)
                 ]
                 online_ids = {str(w["id"]).lower() for w in online_rows}
-                from board import profiles as profiles_mod
-
                 online_entries = [
-                    {"id": str(w["id"]), "lanes": wl, "wildcard": "*" in wl, "kind": "worker"}
+                    {
+                        "id": str(w["id"]), "lanes": wl, "wildcard": "*" in wl, "kind": "worker",
+                        "agent_type": (w["agent_type"] or "cli") if "agent_type" in w.keys() else "cli",
+                        "pull_mode": (w["pull_mode"] or "auto") if "pull_mode" in w.keys() else "auto",
+                        "next_look_at": w["next_look_at"] if "next_look_at" in w.keys() else None,
+                    }
                     for w in online_rows
                     for wl in (profiles_mod.effective_worker_lanes_conn(conn, w),)
                 ]
@@ -168,7 +173,10 @@ class CatalogStoreMixin:
                     lane = self._format_lane(r)
                     key = lane["name"].lower()
                     covering_workers = [
-                        {"id": e["id"], "kind": e["kind"], "wildcard": e["wildcard"]}
+                        {
+                            "id": e["id"], "kind": e["kind"], "wildcard": e["wildcard"],
+                            **({k: e[k] for k in ("agent_type", "pull_mode", "next_look_at") if k in e}),
+                        }
                         for e in online_entries
                         if e["wildcard"] or key in e["lanes"]
                     ]
@@ -417,8 +425,11 @@ class CatalogStoreMixin:
                 online: Dict[str, int] = {}
                 idle: Dict[str, int] = {}
                 online_ids = set()
+                from board import routing as routing_mod
+                from board.store import WORKER_OFFLINE_SEC
+
                 for w in conn.execute("SELECT * FROM workers").fetchall():
-                    if not self._worker_online(w, now) or w["paused"]:
+                    if not routing_mod.worker_is_covering_conn(conn, w, now, WORKER_OFFLINE_SEC):
                         continue
                     online_ids.add(str(w["id"]).lower())
                     key = str(w["harness"] or "").lower()
