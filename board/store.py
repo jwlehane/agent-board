@@ -786,6 +786,10 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                     return None
 
                 tid = chosen["id"]
+                conn.execute(
+                    "UPDATE runs SET ended_at=?, outcome='superseded' WHERE task_id=? AND ended_at IS NULL",
+                    (now, tid),
+                )
                 cur = conn.execute(
                     "INSERT INTO runs(task_id, worker_id, harness, started_at, heartbeat_at) VALUES (?, ?, ?, ?, ?)",
                     (tid, worker_id or harness, harness, now, now),
@@ -827,11 +831,102 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
             finally:
                 conn.close()
 
+    def _verify_run_ownership_conn(
+        self,
+        conn: sqlite3.Connection,
+        row: sqlite3.Row,
+        *,
+        run_id: Optional[int],
+        worker_id: str = "",
+        allow_same_review_complete: bool = False,
+        is_review_slot: bool = False,
+    ) -> None:
+        tid = str(row["id"])
+        w_clean = (worker_id or "").strip().lower()
+        if run_id is not None:
+            rrow = conn.execute(
+                "SELECT id, worker_id, ended_at, outcome, notes FROM runs WHERE id=? AND task_id=?",
+                (int(run_id), tid),
+            ).fetchone()
+            if not rrow:
+                raise BoardError(f"Run '{run_id}' does not exist for task '{tid}'.", 409)
+            run_w = str(rrow["worker_id"] or "").strip().lower()
+            if w_clean and run_w and w_clean != run_w:
+                raise BoardError(f"Run '{run_id}' belongs to worker '{rrow['worker_id']}', not '{worker_id}'.", 409)
+            if rrow["ended_at"] is not None:
+                if allow_same_review_complete and row["status"] == "review" and rrow["outcome"] == "review":
+                    latest_run = conn.execute("SELECT MAX(id) FROM runs WHERE task_id=?", (tid,)).fetchone()[0]
+                    latest_ho = conn.execute(
+                        "SELECT run_id FROM handoffs WHERE task_id=? ORDER BY id DESC LIMIT 1", (tid,)
+                    ).fetchone()
+                    if (
+                        row["status_changed_at"] == rrow["ended_at"]
+                        and str(row["worker_id"] or "").strip().lower() == run_w
+                        and int(latest_run or 0) == int(run_id)
+                        and latest_ho is not None
+                        and latest_ho["run_id"] is not None
+                        and int(latest_ho["run_id"]) == int(run_id)
+                    ):
+                        return
+                raise BoardError(
+                    f"Stale run_id '{run_id}' for task '{tid}' (already ended: {rrow['outcome'] or 'closed'}).",
+                    409,
+                )
+            run_is_review = str(rrow["notes"] or "").strip().lower() == "review"
+            if is_review_slot or run_is_review:
+                if not is_review_slot:
+                    raise BoardError(
+                        f"Run '{run_id}' is a review run and cannot perform this build action on task '{tid}'.", 409
+                    )
+                if not run_is_review:
+                    raise BoardError(
+                        f"Run '{run_id}' is a build run and does not hold the review slot on task '{tid}'.", 409
+                    )
+                holder = str(row["reviewer_worker"] or "").strip().lower()
+                if row["status"] != "review" or row["tier"] != "pair" or not holder or holder != run_w:
+                    raise BoardError(f"Run '{run_id}' no longer holds the review slot on task '{tid}'.", 409)
+                active_rev = conn.execute(
+                    "SELECT id FROM runs WHERE task_id=? AND ended_at IS NULL "
+                    "AND lower(COALESCE(notes, ''))='review' ORDER BY id DESC LIMIT 1",
+                    (tid,),
+                ).fetchone()
+                if not active_rev or int(active_rev["id"]) != int(run_id):
+                    raise BoardError(f"Stale review run_id '{run_id}' for task '{tid}'.", 409)
+            else:
+                if row["status"] != "running":
+                    raise BoardError(f"Task '{tid}' is '{row['status']}', not 'running' for run '{run_id}'.", 409)
+                cur_w = str(row["worker_id"] or "").strip().lower()
+                if cur_w != run_w:
+                    raise BoardError(f"Task '{tid}' is held by '{row['worker_id']}', not run '{run_id}'.", 409)
+                active_build = conn.execute(
+                    "SELECT id FROM runs WHERE task_id=? AND ended_at IS NULL "
+                    "AND lower(COALESCE(notes, ''))!='review' ORDER BY id DESC LIMIT 1",
+                    (tid,),
+                ).fetchone()
+                if not active_build or int(active_build["id"]) != int(run_id):
+                    raise BoardError(f"Stale run_id '{run_id}' for task '{tid}'.", 409)
+        elif w_clean:
+            if is_review_slot:
+                holder = str(row["reviewer_worker"] or "").strip().lower()
+                if row["status"] != "review" or row["tier"] != "pair" or not holder or holder != w_clean:
+                    raise BoardError(f"Worker '{worker_id}' does not hold the review slot on task '{tid}'.", 409)
+            else:
+                valid_status = row["status"] == "running" or (allow_same_review_complete and row["status"] == "review")
+                cur_w = str(row["worker_id"] or "").strip().lower()
+                if not valid_status or not cur_w or cur_w != w_clean:
+                    raise BoardError(
+                        f"Task '{tid}' is not held by worker '{worker_id}' "
+                        f"(status='{row['status']}', holder='{row['worker_id'] or ''}').",
+                        409,
+                    )
+
     def heartbeat_task(
         self,
         task_id: str,
         run_id: Optional[int] = None,
         lease_sec: int = DEFAULT_LEASE_SEC,
+        *,
+        worker_id: str = "",
     ) -> Dict[str, Any]:
         now = int(time.time())
         lease_exp = now + max(60, min(7200, int(lease_sec)))
@@ -839,16 +934,26 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                self._sweep_expired_leases(conn)
                 row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
                 if not row:
                     raise BoardError(f"Task '{task_id}' not found.", 404)
-                if row["status"] == "review" and row["tier"] == "pair" and row["reviewer_worker"]:
+                is_review_slot = bool(
+                    row["status"] == "review" and row["tier"] == "pair" and (row["reviewer_worker"] or "").strip()
+                )
+                self._verify_run_ownership_conn(
+                    conn, row, run_id=run_id, worker_id=worker_id, is_review_slot=is_review_slot
+                )
+                if is_review_slot:
                     conn.execute(
                         "UPDATE tasks SET review_lease_expires_at=?, updated_at=? WHERE id=?",
                         (lease_exp, now, task_id),
                     )
                     if run_id is not None:
-                        conn.execute("UPDATE runs SET heartbeat_at=? WHERE id=? AND task_id=?", (now, int(run_id), task_id))
+                        conn.execute(
+                            "UPDATE runs SET heartbeat_at=? WHERE id=? AND task_id=? AND ended_at IS NULL",
+                            (now, int(run_id), task_id),
+                        )
                     conn.execute("COMMIT")
                     return {"ok": True, "task_id": task_id, "heartbeat_at": now, "lease_expires_at": lease_exp, "claim_kind": "review"}
                 if row["status"] != "running":
@@ -858,7 +963,10 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                     (now, lease_exp, now, task_id),
                 )
                 if run_id is not None:
-                    conn.execute("UPDATE runs SET heartbeat_at=? WHERE id=? AND task_id=?", (now, int(run_id), task_id))
+                    conn.execute(
+                        "UPDATE runs SET heartbeat_at=? WHERE id=? AND task_id=? AND ended_at IS NULL",
+                        (now, int(run_id), task_id),
+                    )
                 conn.execute("COMMIT")
                 return {"ok": True, "task_id": task_id, "heartbeat_at": now, "lease_expires_at": lease_exp}
             except Exception:
@@ -938,6 +1046,8 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
         principal: str = "",
         deliverables: Any = None,
         next_human_action: str = "",
+        *,
+        worker_id: str = "",
     ) -> Dict[str, Any]:
         """Submit findings and move the card to ``review``.
 
@@ -951,9 +1061,13 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                if run_id is not None or worker_id:
+                    self._sweep_expired_leases(conn)
                 row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
                 if not row:
                     raise BoardError(f"Task '{task_id}' not found.", 404)
+                if run_id is not None or worker_id:
+                    self._verify_run_ownership_conn(conn, row, run_id=run_id, worker_id=worker_id)
                 cur = conn.execute(
                     "INSERT INTO handoffs(task_id, run_id, harness, author, observation, logic_chain, caveats, conclusion, "
                     "verification_method, artifacts, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -988,7 +1102,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                         "reviewer_worker=NULL, reviewer_harness=NULL, reviewer_principal=NULL, "
                         "review_lease_expires_at=NULL WHERE id=?",
                         (
-                            row["worker_id"] or author,
+                            row["worker_id"] or worker_id or author,
                             row["harness"] or harness,
                             token_principal(principal) or None,
                             task_id,
@@ -998,6 +1112,11 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                     conn.execute(
                         "UPDATE runs SET ended_at=?, outcome='review', notes=? WHERE id=? AND task_id=?",
                         (now, conclusion.strip()[:300], int(run_id), task_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE runs SET ended_at=?, outcome='superseded' WHERE task_id=? AND ended_at IS NULL",
+                        (now, task_id),
                     )
                 self._log_event(conn, task_id, "handoff", {"author": author, "harness": harness}, run_id)
                 conn.execute("COMMIT")
@@ -1020,6 +1139,8 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
         run_id: Optional[int] = None,
         deliverables: Any = None,
         next_human_action: str = "",
+        *,
+        worker_id: str = "",
     ) -> Dict[str, Any]:
         """Mark a card done. An unapproved gate card is refused for every caller, admin included."""
         now = int(time.time())
@@ -1027,9 +1148,15 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                if run_id is not None or worker_id:
+                    self._sweep_expired_leases(conn)
                 row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
                 if not row:
                     raise BoardError(f"Task '{task_id}' not found.", 404)
+                if run_id is not None or worker_id:
+                    self._verify_run_ownership_conn(
+                        conn, row, run_id=run_id, worker_id=worker_id, allow_same_review_complete=True
+                    )
                 if row["tier"] == "gate" and not row["approved_by"]:
                     raise BoardError(
                         "Gate-tier task needs a human approval before it can be completed. "
@@ -1051,7 +1178,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                 needs_ship = bool(next_act) or deliverables_mod.has_pr_deliverable(merged_deliv)
                 conn.execute(
                     "UPDATE tasks SET status='done', completed_at=?, lease_expires_at=NULL, "
-                    "deliverables_json=?, next_human_action=?, "
+                    "review_lease_expires_at=NULL, deliverables_json=?, next_human_action=?, "
                     "shipped_at=CASE WHEN ? THEN NULL ELSE shipped_at END, "
                     "shipped_by=CASE WHEN ? THEN NULL ELSE shipped_by END, "
                     "updated_at=?, status_changed_at=? WHERE id=?",
@@ -1064,8 +1191,13 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                     )
                 if run_id is not None:
                     conn.execute(
-                        "UPDATE runs SET ended_at=?, outcome='completed', notes=? WHERE id=? AND task_id=?",
+                        "UPDATE runs SET ended_at=COALESCE(ended_at, ?), outcome='completed', notes=? WHERE id=? AND task_id=?",
                         (now, evidence[:300], int(run_id), task_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE runs SET ended_at=?, outcome='superseded' WHERE task_id=? AND ended_at IS NULL",
+                        (now, task_id),
                     )
                 self._log_event(conn, task_id, "completed", {"author": author, "evidence": evidence[:200]}, run_id)
                 newly_unblocked = find_newly_unblocked_conn(conn, task_id)
@@ -1111,6 +1243,8 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
         kind: str = "needs_input",
         reason: str = "",
         run_id: Optional[int] = None,
+        *,
+        worker_id: str = "",
     ) -> Dict[str, Any]:
         kind = (kind or "needs_input").strip().lower()
         if kind not in VALID_BLOCK_KINDS:
@@ -1121,11 +1255,16 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                if run_id is not None or worker_id:
+                    self._sweep_expired_leases(conn)
                 row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
                 if not row:
                     raise BoardError(f"Task '{task_id}' not found.", 404)
+                if run_id is not None or worker_id:
+                    self._verify_run_ownership_conn(conn, row, run_id=run_id, worker_id=worker_id)
                 conn.execute(
                     "UPDATE tasks SET status='blocked', block_kind=?, block_reason=?, lease_expires_at=NULL, "
+                    "reviewer_worker=NULL, reviewer_harness=NULL, reviewer_principal=NULL, review_lease_expires_at=NULL, "
                     "updated_at=?, status_changed_at=? WHERE id=?",
                     (kind, reason, now, now, task_id),
                 )
@@ -1137,6 +1276,11 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                     conn.execute(
                         "UPDATE runs SET ended_at=?, outcome='blocked', notes=? WHERE id=? AND task_id=?",
                         (now, f"{kind}: {reason}"[:300], int(run_id), task_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE runs SET ended_at=?, outcome='superseded' WHERE task_id=? AND ended_at IS NULL",
+                        (now, task_id),
                     )
                 self._log_event(conn, task_id, "blocked", {"kind": kind, "reason": reason[:200], "author": author}, run_id)
                 conn.execute("COMMIT")
@@ -1173,6 +1317,10 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                     "updated_at=?, status_changed_at=? WHERE id=?",
                     (now, now, task_id),
                 )
+                conn.execute(
+                    "UPDATE runs SET ended_at=?, outcome='requeued' WHERE task_id=? AND ended_at IS NULL",
+                    (now, task_id),
+                )
                 if note:
                     conn.execute(
                         "INSERT INTO comments(task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
@@ -1208,6 +1356,11 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                     "updated_at=?, status_changed_at=? WHERE id=?",
                     (approver, now, new_status, completed_at, now, status_changed_at, task_id),
                 )
+                if new_status == "done":
+                    conn.execute(
+                        "UPDATE runs SET ended_at=?, outcome='approved' WHERE task_id=? AND ended_at IS NULL",
+                        (now, task_id),
+                    )
                 conn.execute(
                     "UPDATE handoffs SET verified_by=?, verified_at=?, verify_outcome='approved', verify_notes=? "
                     "WHERE task_id=? AND verified_at IS NULL",
