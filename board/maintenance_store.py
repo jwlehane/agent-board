@@ -3,14 +3,44 @@
 
 from __future__ import annotations
 
+import json
+import os
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from board.webhooks import emit_event
+
+DEFAULT_STALE_DAYS = 10
+DEFAULT_STALE_SWEEP_INTERVAL_SEC = 3600
+STALE_DAYS_ENV = "AGENT_BOARD_STALE_DAYS"
+STALE_SWEEP_INTERVAL_ENV = "AGENT_BOARD_STALE_SWEEP_INTERVAL_SEC"
+
+
+def _parse_nonneg_int_env(env_name: str, default: int) -> int:
+    raw = os.environ.get(env_name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        parsed = int(raw.strip())
+    except ValueError:
+        return default
+    return parsed if parsed >= 0 else default
+
+
+def default_stale_days() -> int:
+    """Return configured stale expiry threshold in days (0 disables; invalid/negative -> 10)."""
+    return _parse_nonneg_int_env(STALE_DAYS_ENV, DEFAULT_STALE_DAYS)
+
+
+def default_stale_sweep_interval_sec() -> int:
+    """Return minimum seconds between scheduled stale sweeps (0 runs every tick; invalid/negative -> 3600)."""
+    return _parse_nonneg_int_env(STALE_SWEEP_INTERVAL_ENV, DEFAULT_STALE_SWEEP_INTERVAL_SEC)
 
 
 class MaintenanceStoreMixin:
     """Mixin providing health checks, stale-task sweeping, and archival operations for BoardStore."""
+
+    _last_stale_sweep_at: Optional[int] = None
 
     def record_health_check(
         self,
@@ -54,59 +84,120 @@ class MaintenanceStoreMixin:
             finally:
                 conn.close()
 
+    def _sweep_stale_tasks_locked(
+        self,
+        days: int,
+        apply: bool,
+        author: str,
+        now_ts: int,
+    ) -> Tuple[Dict[str, Any], List[Tuple[str, Dict[str, Any]]]]:
+        """Execute stale-sweep query/update while caller holds ``self._lock``."""
+        cutoff = now_ts - days * 86400
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                """
+                SELECT t.* FROM tasks t
+                WHERE t.status = 'ready'
+                  AND t.created_at < ?
+                  AND lower(ltrim(t.title, ' ' || char(9, 10, 13))) NOT LIKE '[pinned]%'
+                  AND NOT EXISTS (SELECT 1 FROM comments c WHERE c.task_id = t.id AND c.created_at >= ?)
+                  AND NOT EXISTS (SELECT 1 FROM events e WHERE e.task_id = t.id AND e.kind != 'stale_alert' AND e.created_at >= ?)
+                ORDER BY t.created_at ASC
+                """,
+                (cutoff, cutoff, cutoff),
+            ).fetchall()
+            targets = [{"id": r["id"], "title": r["title"], "role": r["role"], "created_at": r["created_at"]} for r in rows]
+            if not apply:
+                conn.execute("ROLLBACK")
+                return (
+                    {"dry_run": True, "stale_days": days, "count": len(targets), "expired_count": 0, "tasks": targets},
+                    [],
+                )
+            if not targets:
+                conn.execute("ROLLBACK")
+                return (
+                    {"dry_run": False, "stale_days": days, "count": 0, "expired_count": 0, "tasks": []},
+                    [],
+                )
+
+            reason = f"Auto-expired after {days}d untouched in ready queue"
+            comment_body = f"[stale-sweep] {reason}. Requeue if still needed."
+            event_payload = json.dumps({"stale_days": days, "author": author})
+            events_to_emit: List[Tuple[str, Dict[str, Any]]] = []
+            for t in targets:
+                conn.execute(
+                    "UPDATE tasks SET status='blocked', block_kind='stale', block_reason=?, "
+                    "updated_at=?, status_changed_at=? WHERE id=?",
+                    (reason, now_ts, now_ts, t["id"]),
+                )
+                conn.execute(
+                    "INSERT INTO comments(task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
+                    (t["id"], author, comment_body, now_ts),
+                )
+                conn.execute(
+                    "INSERT INTO events(task_id, run_id, kind, payload, created_at) VALUES (?, NULL, 'stale_expired', ?, ?)",
+                    (t["id"], event_payload, now_ts),
+                )
+                events_to_emit.append(
+                    ("task.blocked", {"task_id": t["id"], "title": t["title"], "role": t["role"], "kind": "stale", "reason": reason})
+                )
+                events_to_emit.append(
+                    ("task.stale", {"task_id": t["id"], "title": t["title"], "role": t["role"], "status": "blocked", "stale_level": "danger", "days_idle": days, "reason": reason})
+                )
+            conn.execute("COMMIT")
+            return (
+                {"dry_run": False, "stale_days": days, "count": len(targets), "expired_count": len(targets), "tasks": targets},
+                events_to_emit,
+            )
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
     def sweep_stale_tasks(
         self,
-        stale_days: int = 10,
+        stale_days: int = DEFAULT_STALE_DAYS,
         apply: bool = False,
         author: str = "maintenance",
+        now: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Identify (or expire to blocked/stale) untouched non-pinned ready tasks older than stale_days."""
-        now = int(time.time())
-        days = max(1, int(stale_days))
-        cutoff = now - days * 86400
+        """Identify (or expire to blocked/stale) untouched non-pinned ready tasks older than stale_days (0 disables)."""
+        days = int(stale_days)
+        if days <= 0:
+            return {"dry_run": not apply, "disabled": True, "stale_days": 0, "count": 0, "expired_count": 0, "tasks": []}
+        now_ts = int(time.time()) if now is None else int(now)
         with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                rows = conn.execute(
-                    """
-                    SELECT t.* FROM tasks t
-                    WHERE t.status = 'ready'
-                      AND t.created_at < ?
-                      AND lower(t.title) NOT LIKE '[pinned]%'
-                      AND NOT EXISTS (SELECT 1 FROM comments c WHERE c.task_id = t.id AND c.created_at >= ?)
-                      AND NOT EXISTS (SELECT 1 FROM events e WHERE e.task_id = t.id AND e.kind != 'stale_alert' AND e.created_at >= ?)
-                    ORDER BY t.created_at ASC
-                    """,
-                    (cutoff, cutoff, cutoff),
-                ).fetchall()
-                targets = [{"id": r["id"], "title": r["title"], "role": r["role"], "created_at": r["created_at"]} for r in rows]
-                if not apply:
-                    conn.execute("ROLLBACK")
-                    return {"dry_run": True, "stale_days": days, "count": len(targets), "expired_count": 0, "tasks": targets}
+            res, events_to_emit = self._sweep_stale_tasks_locked(days, bool(apply), author, now_ts)
+        for ev_name, payload in events_to_emit:
+            emit_event(ev_name, payload)
+        return res
 
-                reason = f"Auto-expired after {days}d untouched in ready queue"
-                for t in targets:
-                    conn.execute(
-                        "UPDATE tasks SET status='blocked', block_kind='stale', block_reason=?, "
-                        "updated_at=?, status_changed_at=? WHERE id=?",
-                        (reason, now, now, t["id"]),
-                    )
-                    conn.execute(
-                        "INSERT INTO comments(task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
-                        (t["id"], author, f"[stale-sweep] {reason}. Requeue if still needed.", now),
-                    )
-                    self._log_event(conn, t["id"], "stale_expired", {"stale_days": days, "author": author})
-                conn.execute("COMMIT")
-                for t in targets:
-                    emit_event("task.blocked", {"task_id": t["id"], "title": t["title"], "role": t["role"], "kind": "stale", "reason": reason})
-                    emit_event("task.stale", {"task_id": t["id"], "title": t["title"], "role": t["role"], "status": "blocked", "stale_level": "danger", "days_idle": days, "reason": reason})
-                return {"dry_run": False, "stale_days": days, "count": len(targets), "expired_count": len(targets), "tasks": targets}
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            finally:
-                conn.close()
+    def tick_stale_expiry(
+        self,
+        stale_days: Optional[int] = None,
+        interval_sec: Optional[int] = None,
+        author: str = "scheduler",
+        now: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Run scheduled stale expiry at most once per ``interval_sec`` (0 runs every tick; ``stale_days=0`` disables)."""
+        days = default_stale_days() if stale_days is None else max(0, int(stale_days))
+        if days <= 0:
+            return {"dry_run": False, "skipped": True, "disabled": True, "stale_days": 0, "count": 0, "expired_count": 0, "tasks": []}
+        interval = default_stale_sweep_interval_sec() if interval_sec is None else max(0, int(interval_sec))
+        now_ts = int(time.time()) if now is None else int(now)
+        with self._lock:
+            last = self._last_stale_sweep_at
+            if interval > 0 and last is not None and 0 <= (now_ts - last) < interval:
+                return {"dry_run": False, "skipped": True, "stale_days": days, "count": 0, "expired_count": 0, "tasks": []}
+            res, events_to_emit = self._sweep_stale_tasks_locked(days, True, author, now_ts)
+            self._last_stale_sweep_at = now_ts
+        for ev_name, payload in events_to_emit:
+            emit_event(ev_name, payload)
+        return {**res, "skipped": False}
 
     def archive_task(
         self,

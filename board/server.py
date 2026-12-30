@@ -163,6 +163,8 @@ class AgentBoardServer(ThreadingHTTPServer):
         allow_remote_enroll: bool = False,
         discovery_port: int = 0,
         scheduler_interval_sec: float = 60.0,
+        stale_days: Optional[int] = None,
+        stale_sweep_interval_sec: Optional[int] = None,
     ):
         super().__init__(server_address, BoardHTTPHandler)
         self.store = store
@@ -191,20 +193,20 @@ class AgentBoardServer(ThreadingHTTPServer):
         register_board_context(store.db_path, board_url=self.public_url, board_name=self.board_name)
         self._scheduler_stop = threading.Event()
         self._scheduler_thread: Optional[threading.Thread] = None
+        self.stale_days, self.stale_sweep_interval_sec = stale_days, stale_sweep_interval_sec
         if scheduler_interval_sec and float(scheduler_interval_sec) > 0:
-            interval = float(scheduler_interval_sec)
-
+            interval, steps = float(scheduler_interval_sec), (
+                self.schedules.tick_due_schedules,
+                lambda: self.store.tick_stale_expiry(stale_days=self.stale_days, interval_sec=self.stale_sweep_interval_sec),
+                lambda: self.notifications.tick_stale_alerts(board_url=self.public_url, board_name=self.board_name),
+            )
             def _sched_loop() -> None:
                 while not self._scheduler_stop.wait(interval):
-                    try:
-                        self.schedules.tick_due_schedules()
-                    except Exception:
-                        pass
-                    try:
-                        self.notifications.tick_stale_alerts(board_url=self.public_url, board_name=self.board_name)
-                    except Exception:
-                        pass
-
+                    for step in steps:
+                        try:
+                            step()
+                        except Exception:
+                            pass
             self._scheduler_thread = threading.Thread(target=_sched_loop, name="agent-board-scheduler", daemon=True)
             self._scheduler_thread.start()
         self.beacon: Optional[DiscoveryBeacon] = None
