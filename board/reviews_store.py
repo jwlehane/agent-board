@@ -344,10 +344,24 @@ class ReviewsStoreMixin:
                     result.update({"status": "blocked", "review_round": review_round, "max_rounds": max_rounds})
                     return result
 
+                from board import installs as installs_mod
+                inst_req = installs_mod.parse_install_request_json(
+                    row["install_request_json"] if "install_request_json" in row.keys() else None
+                )
                 pin_to = row["assigned_worker"]
-                brow = conn.execute("SELECT * FROM workers WHERE lower(id)=?", (builder.lower(),)).fetchone()
-                if brow is not None and self._worker_online(brow, now) and not int(brow["paused"] or 0):
-                    pin_to = str(brow["id"])
+                if inst_req:
+                    target_w = str(inst_req.get("target_worker") or "").strip()
+                    if builder.lower() != target_w.lower():
+                        raise BoardError(
+                            f"Install card is permanently pinned to target_worker '{target_w}'; "
+                            f"cannot route changes back to '{builder}' (S13).",
+                            409,
+                        )
+                    pin_to = target_w
+                else:
+                    brow = conn.execute("SELECT * FROM workers WHERE lower(id)=?", (builder.lower(),)).fetchone()
+                    if brow is not None and self._worker_online(brow, now) and not int(brow["paused"] or 0):
+                        pin_to = str(brow["id"])
                 conn.execute(
                     f"UPDATE tasks SET status='ready', assigned_worker=?, review_round=?, {clear_reviewer}, "
                     "lease_expires_at=NULL, updated_at=?, status_changed_at=? WHERE id=?",

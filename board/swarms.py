@@ -285,8 +285,10 @@ def spawn_swarm_conn(
     origin: str = "human",
 ) -> Dict[str, Any]:
     """Create a goal parent (if needed), parallel subtasks, and optional synthesis card."""
+    from board import installs as installs_mod
     from board.store import BoardError
 
+    installs_mod.reject_install_request_in_payload({"subtasks": subtasks, "synthesis": synthesis}, "swarms")
     if not isinstance(subtasks, list) or not (1 <= len(subtasks) <= MAX_SWARM_SUBTASKS):
         raise BoardError(f"subtasks must be a list of 1 to {MAX_SWARM_SUBTASKS} items.", 400)
     if synthesis is not None and not isinstance(synthesis, dict):

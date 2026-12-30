@@ -40,7 +40,9 @@ def handle_playbook_route(handler: Any, method: str, path: str, qs: Dict[str, An
         return True
 
     if method == "POST":
+        from board import installs as installs_mod
         body = handler._read_json()
+        installs_mod.reject_install_request_in_payload(body, "playbooks")
         if len(parts) == 2:
             if not handler._require_admin(ident):
                 return True
@@ -101,6 +103,8 @@ def handle_playbook_route(handler: Any, method: str, path: str, qs: Dict[str, An
             return True
         pid = unquote(parts[2])
         body = handler._read_json()
+        from board import installs as installs_mod
+        installs_mod.reject_install_request_in_payload(body, "playbooks")
         fields: Dict[str, Any] = {}
         for key in (
             "name", "description", "category", "title_template", "body_template",

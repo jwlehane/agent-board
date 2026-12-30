@@ -300,6 +300,8 @@ class MaintenanceStoreMixin:
                     "INSERT INTO comments(task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
                     (task_id, author or "human", comment_body, now),
                 )
+                from board import installs as installs_mod
+                installs_mod.invalidate_install_approval_conn(conn, task_id, reason="unarchived", now=now)
                 self._log_event(conn, task_id, "unarchived", {"author": author, "status": target, "note": clean_note[:200]})
                 conn.execute("COMMIT")
                 return {"ok": True, "task_id": task_id, "status": target}

@@ -29,9 +29,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from board import deliverables as deliverables_mod
-from board import profiles as profiles_mod
-from board import today as today_mod
+from board import deliverables as deliverables_mod, installs as installs_mod, profiles as profiles_mod, today as today_mod
 from board.catalog_store import CatalogStoreMixin
 from board.initiatives import (
     build_initiative_progress_conn,
@@ -39,6 +37,7 @@ from board.initiatives import (
     is_in_initiative,
     redact_comment_conn,
 )
+from board.install_routes import InstallsStoreMixin
 from board.maintenance_store import MaintenanceStoreMixin
 from board.migrations import run_migrations
 from board.oauth_store import OAuthStoreMixin
@@ -138,7 +137,7 @@ class BoardError(Exception):
         self.status_code = status_code
 
 
-class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersStoreMixin, MaintenanceStoreMixin, profiles_mod.ProfilesStoreMixin):
+class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersStoreMixin, MaintenanceStoreMixin, profiles_mod.ProfilesStoreMixin, InstallsStoreMixin):
     def __init__(self, db_path: Path | str | None = None, archive_days: Optional[int] = None):
         self.db_path = Path(db_path) if db_path else default_db_path()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -399,6 +398,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
         for t in enriched:
             deliverables_mod.enrich_deliverables(t)
             profiles_mod.enrich_task_profile_fields(t)
+            installs_mod.enrich_task_install_fields(t, board_id=installs_mod.resolve_board_id(self))
             t["in_initiative"] = is_in_initiative(t)
         return enriched
 
@@ -425,6 +425,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
         branch_name: str = "", workspace: str = "", remote_ref: str = "",
         origin: str = "human", required_capabilities: Any = None, min_size: str = "",
         allow_metered: bool = False, max_cost_usd: Any = None,
+        install_request: Any = None, install_requested_by: str = "", install_requested_origin: str = "",
     ) -> Dict[str, Any]:
         """Create a ready card.
 
@@ -471,6 +472,12 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                 warnings.extend(assign_warnings)
                 canon_rt, rt_warnings = self._resolve_reviewer_type_conn(conn, resolved_role, tier, reviewer_type)
                 warnings.extend(rt_warnings)
+                inst = installs_mod.prepare_create_install_conn(
+                    conn, install_request=install_request, assigned_worker=canon_w,
+                    install_requested_by=install_requested_by, install_requested_origin=install_requested_origin, now=now,
+                )
+                if inst:
+                    canon_w = inst["target_worker"]
                 p1 = profiles_mod.prepare_create_task_conn(
                     conn, task_id=task_id, role=resolved_role, parent_id=clean_parent_id, assigned_worker=canon_w,
                     origin=origin, required_capabilities=required_capabilities, min_size=min_size,
@@ -499,6 +506,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                 if clean_parent_id:
                     ev_payload["parent_id"] = clean_parent_id
                 self._log_event(conn, task_id, "created", ev_payload)
+                installs_mod.apply_create_install_conn(conn, task_id, inst, now)
                 if depends_on:
                     set_dependencies_conn(conn, task_id, depends_on)
                 conn.execute("COMMIT")
@@ -681,8 +689,8 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
         harness: str,
         worker_id: str = "",
         lease_sec: int = DEFAULT_LEASE_SEC,
-        include_reviews: bool = False,
-        principal: str = "",
+        include_reviews: bool = False, principal: str = "",
+        bound_worker_id: Optional[str] = None, supports_install_v1: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """Atomically claim the highest-priority ready task matching ordered roles.
 
@@ -706,6 +714,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
         claimer_worker = (worker_id or harness or "").strip().lower()
         filters = (
             "AND (tier != 'gate' OR approved_by IS NOT NULL) "
+            "AND (install_request_json IS NULL OR (install_approved_by IS NOT NULL AND install_approval_hash IS NOT NULL)) "
             "AND (COALESCE(assigned_harness, '') = '' OR lower(assigned_harness) = ?) "
             "AND (COALESCE(assigned_worker, '') = '' OR lower(assigned_worker) = ?) "
             "AND NOT EXISTS (SELECT 1 FROM task_dependencies d JOIN tasks up ON up.id=d.depends_on_id "
@@ -743,31 +752,27 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                 # explicitly assigned to this worker, claim it before lane scans.
                 if claimer_worker:
                     direct_sql = (
-                        "SELECT * FROM tasks WHERE status='ready' "
-                        "AND lower(COALESCE(assigned_worker, '')) = ? "
+                        "SELECT * FROM tasks WHERE status='ready' AND lower(COALESCE(assigned_worker, '')) = ? "
                         "AND (tier != 'gate' OR approved_by IS NOT NULL) "
+                        "AND (install_request_json IS NULL OR (install_approved_by IS NOT NULL AND install_approval_hash IS NOT NULL)) "
                         "AND (COALESCE(assigned_harness, '') = '' OR lower(assigned_harness) = ?) "
                         "AND NOT EXISTS (SELECT 1 FROM task_dependencies d JOIN tasks up ON up.id=d.depends_on_id "
-                        "WHERE d.task_id=tasks.id AND up.status NOT IN ('done','archived')) "
-                        "ORDER BY priority DESC, created_at ASC"
+                        "WHERE d.task_id=tasks.id AND up.status NOT IN ('done','archived')) ORDER BY priority DESC, created_at ASC"
                     )
-                    chosen = profiles_mod.pick_eligible_task_conn(
-                        conn, conn.execute(direct_sql, (claimer_worker, claimer_harness)).fetchall(),
-                        worker_id or harness, is_direct_pin=True,
+                    chosen = installs_mod.pick_claimable_task_conn(
+                        conn, conn.execute(direct_sql, (claimer_worker, claimer_harness)).fetchall(), worker_id or harness,
+                        is_direct_pin=True, bound_worker_id=bound_worker_id, supports_install_v1=supports_install_v1,
+                        allowed_roles=role_order, board_id=installs_mod.resolve_board_id(self), now=now,
                     )
                 for rname in ([] if chosen else resolved_order):
-                    if rname == "*":
-                        sql = "SELECT * FROM tasks WHERE status='ready' " + filters + order
-                        chosen = profiles_mod.pick_eligible_task_conn(
-                            conn, conn.execute(sql, (claimer_harness, claimer_worker)).fetchall(),
-                            worker_id or harness, is_direct_pin=False, claim_lane=rname,
-                        )
-                    else:
-                        sql = "SELECT * FROM tasks WHERE status='ready' AND role=? " + filters + order
-                        chosen = profiles_mod.pick_eligible_task_conn(
-                            conn, conn.execute(sql, (rname, claimer_harness, claimer_worker)).fetchall(),
-                            worker_id or harness, is_direct_pin=False, claim_lane=rname,
-                        )
+                    sql = ("SELECT * FROM tasks WHERE status='ready' " if rname == "*" else "SELECT * FROM tasks WHERE status='ready' AND role=? ") + filters + order
+                    q_params = (claimer_harness, claimer_worker) if rname == "*" else (rname, claimer_harness, claimer_worker)
+                    chosen = installs_mod.pick_claimable_task_conn(
+                        conn, conn.execute(sql, q_params).fetchall(), worker_id or harness,
+                        is_direct_pin=False, claim_lane=rname, bound_worker_id=bound_worker_id,
+                        supports_install_v1=supports_install_v1, allowed_roles=role_order,
+                        board_id=installs_mod.resolve_board_id(self), now=now,
+                    )
                     if include_reviews:
                         review_pick = self._next_review_conn(conn, rname, claimer_worker, claimer_harness, principal, now)
                         if review_pick is not None and (chosen is None or review_pick["priority"] >= chosen["priority"]):
@@ -1325,6 +1330,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                         "INSERT INTO comments(task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
                         (task_id, author or "admin", f"[Requeued] {note}", now),
                     )
+                installs_mod.invalidate_install_approval_conn(conn, task_id, reason="requeued", now=now)
                 self._log_event(conn, task_id, "requeued", {"author": author, "note": note[:200]})
                 conn.execute("COMMIT")
                 if row["status"] == "blocked":
@@ -1514,6 +1520,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                         f"Task '{task_id}' is '{row['status']}'; only ready or blocked cards can be reassigned.",
                         409,
                     )
+                installs_mod.assert_install_pin_immutable(row, assigned_worker)
                 canon_h, canon_w, warnings = self._resolve_assignment_conn(
                     conn, str(row["role"]), assigned_harness, assigned_worker
                 )
@@ -1561,6 +1568,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
         The whole import is one transaction: it lands completely or not at all.
         ``dry_run`` reports what would happen and changes nothing.
         """
+        installs_mod.reject_install_request_in_payload(parsed, "importer")
         now = int(time.time())
         created: List[Dict[str, Any]] = []
         skipped: List[Dict[str, Any]] = []

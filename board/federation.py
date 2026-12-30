@@ -418,9 +418,11 @@ class FederationManager:
     def dispatch_to_board(
         self, board_id: str, *, title: str, body: str = "", role: str = "general", tier: str = "notify",
         priority: int = 2, workspace: str = "", local_task_id: str = "", local_board_id: str = "",
-        local_board_url: str = "", actor: str = "human", timeout: float = 5.0,
+        local_board_url: str = "", actor: str = "human", timeout: float = 5.0, **_extra: Any,
     ) -> Dict[str, Any]:
         """Create a task on an opted-in remote spoke board and link local remote_ref."""
+        from board import installs as installs_mod
+        installs_mod.reject_install_request_in_payload(_extra, "federation")
         board = self.get_board(board_id, include_secret=True)
         if not board["allow_dispatch"]:
             raise _err("Dispatch is disabled for this remote board.", 403)

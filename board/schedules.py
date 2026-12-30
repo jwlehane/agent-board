@@ -195,10 +195,13 @@ class ScheduleManager:
         skip_if_open: bool = True,
         enabled: bool = True,
         created_by: str = "human",
+        **_extra: Any,
     ) -> Dict[str, Any]:
+        from board import installs as installs_mod
         from board.store import BoardError, VALID_TIERS
         from board.swarms import normalize_model_tier, normalize_thinking_level
 
+        installs_mod.reject_install_request_in_payload(_extra, "schedules")
         name_clean = (name or "").strip()
         title_clean = (title_template or "").strip()
         if not name_clean:
@@ -265,8 +268,11 @@ class ScheduleManager:
                 conn.close()
 
     def update_schedule(self, schedule_id: str, **fields: Any) -> Dict[str, Any]:
+        from board import installs as installs_mod
         from board.store import BoardError, VALID_TIERS
         from board.swarms import normalize_model_tier, normalize_thinking_level
+
+        installs_mod.reject_install_request_in_payload(fields, "schedules")
 
         now = int(time.time())
         with self.store._lock:

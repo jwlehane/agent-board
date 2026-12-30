@@ -340,8 +340,10 @@ class PlaybookManager:
         synthesis: Optional[Dict[str, Any]] = None,
         created_by: str = "human",
     ) -> Dict[str, Any]:
+        from board import installs as installs_mod
         from board.store import BoardError
 
+        installs_mod.reject_install_request_in_payload({"params": params, "steps": steps, "synthesis": synthesis}, "playbooks")
         pid = _validate_playbook_id(playbook_id)
         clean_name = (name or "").strip()
         if not clean_name:
@@ -380,8 +382,10 @@ class PlaybookManager:
         return self.get_playbook(pid)
 
     def update_playbook(self, playbook_id: str, **fields: Any) -> Dict[str, Any]:
+        from board import installs as installs_mod
         from board.store import BoardError
 
+        installs_mod.reject_install_request_in_payload(fields, "playbooks")
         existing = self.get_playbook(playbook_id)
         pid = existing["id"]
         name = str(fields["name"]).strip() if fields.get("name") is not None else existing["name"]
@@ -539,8 +543,10 @@ class PlaybookManager:
         created_by: str = "human",
         authorize_role_fn: Optional[Callable[[str], bool]] = None,
     ) -> Dict[str, Any]:
+        from board import installs as installs_mod
         from board.store import BoardError
 
+        installs_mod.reject_install_request_in_payload(params, "playbooks")
         plan = self.render_plan(playbook_id, params=params, role=role, priority=priority, repo=repo, parent_id=parent_id)
         if authorize_role_fn is not None:
             if plan["parent_id"]:

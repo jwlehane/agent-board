@@ -842,6 +842,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         action="store_true",
         help="Also take pair-tier cards another agent built, to review (claim_kind=review)",
     )
+    sp_next.add_argument(
+        "--supports-install-v1",
+        action="store_true",
+        help="Advertise S13 pre-LLM install-v1 support when claiming cards",
+    )
 
     sp_rev = sub.add_parser("review", help="Give a reviewer's verdict on a pair-tier card another agent built")
     sp_rev.add_argument("task_id")
@@ -1401,6 +1406,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 payload: Dict[str, Any] = {"harness": args.harness, "worker_id": args.worker_id}
                 if args.reviews:
                     payload["reviews"] = True
+                if args.supports_install_v1:
+                    payload["supports_install_v1"] = True
                 if role_list:
                     payload["roles"] = role_list
                 res = client._req("POST", "/api/tasks/next", payload)
@@ -1651,7 +1658,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             elif args.cmd == "next":
                 roles = [r.strip() for r in args.roles.split(",") if r.strip()] if args.roles else ([args.role] if args.role else ["*"])
                 _print_out(
-                    store.claim_next(roles, args.harness, args.worker_id, include_reviews=args.reviews) or {},
+                    store.claim_next(
+                        roles, args.harness, args.worker_id, include_reviews=args.reviews,
+                        supports_install_v1=args.supports_install_v1,
+                    ) or {},
                     args.as_json,
                 )
             elif args.cmd == "heartbeat":
