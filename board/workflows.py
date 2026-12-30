@@ -225,10 +225,16 @@ def update_task_conn(
     assigned_worker: Optional[str] = None,
     depends_on: Any = None,
     has_depends_on: bool = False,
+    required_capabilities: Any = None,
+    min_size: Optional[str] = None,
+    allow_metered: Any = None,
+    max_cost_usd: Any = None,
+    has_max_cost_usd: bool = False,
     author: str = "human",
     is_human: bool = False,
 ) -> Dict[str, Any]:
     """Update editable fields, lane routing, and dependencies with gate-approval safety."""
+    from board import profiles as profiles_mod
     from board.store import BoardError, VALID_TIERS
     from board.swarms import normalize_model_tier, normalize_thinking_level
 
@@ -372,6 +378,53 @@ def update_task_conn(
             changes.append(f"remote_ref -> {rr_clean or '(none)'}")
         extra_sets.append(", remote_ref=?")
         extra_vals.append(rr_clean)
+
+    eff_req_caps_json = str(row["required_capabilities_json"] or "[]") if "required_capabilities_json" in row_keys else "[]"
+    if required_capabilities is not None and "required_capabilities_json" in row_keys:
+        req_caps_list = profiles_mod.normalize_cap_list(required_capabilities, "required_capabilities")
+        eff_req_caps_json = json.dumps(req_caps_list)
+        if eff_req_caps_json != str(row["required_capabilities_json"] or "[]"):
+            changes.append(f"required_capabilities -> {','.join(req_caps_list) or '(none)'}")
+        extra_sets.append(", required_capabilities_json=?")
+        extra_vals.append(eff_req_caps_json)
+
+    eff_min_size = str(row["min_size"] or "") if "min_size" in row_keys else ""
+    if min_size is not None and "min_size" in row_keys:
+        ms_clean = profiles_mod.normalize_size(min_size, allow_empty=True)
+        if ms_clean != eff_min_size:
+            changes.append(f"min_size -> {ms_clean or '(none)'}")
+        eff_min_size = ms_clean
+        extra_sets.append(", min_size=?")
+        extra_vals.append(eff_min_size)
+
+    eff_allow_metered = int(bool(row["allow_metered"])) if "allow_metered" in row_keys else 0
+    if allow_metered is not None and "allow_metered" in row_keys:
+        am_clean = int(profiles_mod._parse_bool_flag(allow_metered, "allow_metered"))
+        if am_clean != eff_allow_metered:
+            changes.append(f"allow_metered -> {bool(am_clean)}")
+        eff_allow_metered = am_clean
+        extra_sets.append(", allow_metered=?")
+        extra_vals.append(eff_allow_metered)
+
+    if has_max_cost_usd and "max_cost_usd" in row_keys:
+        mc_clean = profiles_mod._parse_optional_cost(max_cost_usd)
+        if mc_clean != row["max_cost_usd"]:
+            changes.append(f"max_cost_usd -> {mc_clean if mc_clean is not None else '(none)'}")
+        extra_sets.append(", max_cost_usd=?")
+        extra_vals.append(mc_clean)
+
+    if new_w:
+        profiles_mod.assert_worker_assignment_allowed_conn(
+            conn,
+            new_w,
+            {
+                "role": new_role,
+                "required_capabilities_json": eff_req_caps_json,
+                "min_size": eff_min_size,
+                "allow_metered": eff_allow_metered,
+                "excluded_workers_json": str(row["excluded_workers_json"] or "[]") if "excluded_workers_json" in row_keys else "[]",
+            },
+        )
 
     conn.execute(
         "UPDATE tasks SET role=?, title=?, body=?, priority=?, tier=?, acceptance=?, repo=?, branch_name=?, "

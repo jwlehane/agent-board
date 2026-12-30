@@ -180,18 +180,22 @@ def _create_node_conn(
     now: int,
     gate_events: List[Dict[str, Any]],
     workspace: str = "",
+    origin: str = "human",
     extra_event: Optional[Dict[str, Any]] = None,
 ) -> str:
+    from board import profiles as profiles_mod
+
     task_id = "t_" + secrets.token_hex(5)
+    c_origin, root_id, generation = profiles_mod.compute_origin_trail_conn(conn, task_id, origin=origin, parent_id=parent_id)
     conn.execute(
         "INSERT INTO tasks(id, parent_id, title, body, status, role, tier, priority, repo, "
         "branch_name, acceptance, created_by, assigned_harness, assigned_worker, "
-        "model_tier, thinking_level, created_at, updated_at, status_changed_at) "
-        "VALUES (?, ?, ?, ?, 'ready', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "model_tier, thinking_level, origin, root_id, generation, created_at, updated_at, status_changed_at) "
+        "VALUES (?, ?, ?, ?, 'ready', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             task_id, parent_id, title, body, role, tier, priority, repo, branch_name,
             acceptance, created_by, assigned_harness or None, assigned_worker or None,
-            model_tier, thinking_level, now, now, now,
+            model_tier, thinking_level, c_origin, root_id, generation, now, now, now,
         ),
     )
     ws_clean = (workspace or "").strip()[:64]
@@ -203,6 +207,7 @@ def _create_node_conn(
         "role": role, "tier": tier, "priority": priority, "by": created_by,
         "assigned_harness": assigned_harness, "assigned_worker": assigned_worker,
         "model_tier": model_tier, "thinking_level": thinking_level,
+        "origin": c_origin, "root_id": root_id, "generation": generation,
     }
     if parent_id:
         ev["parent_id"] = parent_id
@@ -242,6 +247,10 @@ def _spec_fields(
         raise BoardError(f"Invalid tier '{tier}' in {label}. Must be one of: {', '.join(sorted(VALID_TIERS))}.", 400)
     raw_h = spec.get("assigned_harness") if spec.get("assigned_harness") is not None else spec.get("agent_type")
     canon_h, canon_w, _ = store._resolve_assignment_conn(conn, role, str(raw_h or ""), str(spec.get("assigned_worker") or ""))
+    if canon_w:
+        from board import profiles as profiles_mod
+
+        profiles_mod.assert_worker_assignment_allowed_conn(conn, canon_w, {"role": role})
     return {
         "title": title,
         "body": str(spec.get("body") or ""),
@@ -273,6 +282,7 @@ def spawn_swarm_conn(
     subtasks: List[Dict[str, Any]],
     synthesis: Optional[Dict[str, Any]] = None,
     created_by: str = "human",
+    origin: str = "human",
 ) -> Dict[str, Any]:
     """Create a goal parent (if needed), parallel subtasks, and optional synthesis card."""
     from board.store import BoardError
@@ -309,7 +319,7 @@ def spawn_swarm_conn(
             tier="notify", priority=eff_parent_priority, repo=parent_repo, branch_name="",
             acceptance="", created_by=created_by, assigned_harness=None, assigned_worker=None,
             model_tier="deep", thinking_level="high", deps=[], now=now, gate_events=gate_events,
-            workspace=default_ws,
+            workspace=default_ws, origin=origin,
         )
 
     default_repo = parent_repo or (repo or "").strip()
@@ -336,7 +346,7 @@ def spawn_swarm_conn(
         deps = _dedupe(_parse_dep_list(spec.get("depends_on"), f"subtasks[{idx}].depends_on") + idx_deps)
         child_id = _create_node_conn(
             store, conn, parent_id=eff_parent_id, created_by=created_by, deps=deps,
-            now=now, gate_events=gate_events, **fields,
+            now=now, gate_events=gate_events, origin=origin, **fields,
         )
         created_child_ids.append(child_id)
         comment_lines.append(f"- {child_id} [{fields['role']}] ({fields['model_tier']}/{fields['thinking_level']}): {fields['title']}")
@@ -351,7 +361,7 @@ def spawn_swarm_conn(
         synth_deps = _dedupe(created_child_ids + _parse_dep_list(synthesis.get("depends_on"), "synthesis.depends_on"))
         synth_id = _create_node_conn(
             store, conn, parent_id=eff_parent_id, created_by=created_by, deps=synth_deps,
-            now=now, gate_events=gate_events, extra_event={"synthesis": True}, **sf,
+            now=now, gate_events=gate_events, origin=origin, extra_event={"synthesis": True}, **sf,
         )
         comment_lines.append(f"- {synth_id} [{sf['role']}] ({sf['model_tier']}/{sf['thinking_level']}) [synthesis]: {sf['title']}")
 

@@ -108,7 +108,11 @@ class ReviewsStoreMixin:
             rows = conn.execute(base + "AND role=? " + order, (now, lane)).fetchall()
         for r in rows:
             if self._review_block_reason(r, worker_id, harness, principal) is None:
-                return r
+                from board import profiles as profiles_mod
+                if profiles_mod.check_worker_task_eligibility_conn(
+                    conn, worker_id or harness, r, is_direct_pin=False, claim_lane=lane
+                ) is None:
+                    return r
         return None
 
     def _claim_review_conn(
@@ -210,13 +214,13 @@ class ReviewsStoreMixin:
                     if run_id is not None:
                         conn.execute(
                             "UPDATE runs SET ended_at=?, outcome=?, notes=? WHERE id=? AND task_id=?",
-                            (now, outcome, notes[:300], int(run_id), task_id),
+                            (now, outcome, notes[:4000], int(run_id), task_id),
                         )
                     elif holder:
                         conn.execute(
                             "UPDATE runs SET ended_at=?, outcome=?, notes=? "
                             "WHERE task_id=? AND worker_id=? AND ended_at IS NULL AND lower(COALESCE(notes, ''))='review'",
-                            (now, outcome, notes[:300], task_id, holder),
+                            (now, outcome, notes[:4000], task_id, holder),
                         )
 
                 if v == "release":

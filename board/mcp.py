@@ -41,6 +41,7 @@ from board.oauth import (  # noqa: F401
     render_consent_html,
     resolve_mcp_identity,
 )
+from board.profiles import origin_from_identity
 from board.store import BoardError, BoardStore
 from board.tokens import allowed_roles_for_read, authorized_for_role, authorized_for_task_action, authorized_to_read, is_advisor
 from board.mcp_extra import ADVISOR_EXTRA_TOOLS, MCP_EXTRA_TOOLS, execute_extra_mcp_tool
@@ -559,6 +560,7 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
             thinking_level=str(args.get("thinking_level") or "auto"),
             workspace=str(args.get("workspace") or ""),
             remote_ref=str(args.get("remote_ref") or ""),
+            origin=origin_from_identity(identity),
         )
 
     if name == "board_swarm":
@@ -594,6 +596,7 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
             subtasks=subtasks,
             synthesis=synthesis,
             created_by=author,
+            origin=origin_from_identity(identity),
         )
 
     if name == "board_assign":

@@ -8,11 +8,13 @@ from http import HTTPStatus
 from typing import Any, Dict, List, Optional
 from urllib.parse import unquote
 
+from board import profiles as profiles_mod
 from board.security import list_audit_events, record_audit_event
 from board.store import BoardError
 from board.tokens import (
     create_invite,
     get_token_by_prefix,
+    is_human,
     issue_token,
     list_invites,
     list_tokens,
@@ -94,6 +96,21 @@ def _handle_get(handler: Any, path: str, qs: Dict[str, Any], ident: Dict[str, An
 
     if path == "/api/schedules":
         handler._send_json(HTTPStatus.OK, {"schedules": handler.server.schedules.list_schedules()})
+        return True
+
+    if path == "/api/worker-profiles":
+        handler._send_json(HTTPStatus.OK, {"profiles": handler.server.store.list_worker_profiles()})
+        return True
+
+    parts = path.strip("/").split("/")
+    wid = unquote(parts[2]) if (len(parts) == 3 and parts[:2] == ["api", "worker-profiles"]) else (
+        unquote(parts[2]) if (len(parts) == 4 and parts[:2] == ["api", "workers"] and parts[3] == "profile") else ""
+    )
+    if wid:
+        profile = handler.server.store.get_worker_profile(wid)
+        if profile is None:
+            raise BoardError(f"Worker profile '{wid}' not found.", 404)
+        handler._send_json(HTTPStatus.OK, {"profile": profile})
         return True
 
     return False
@@ -248,6 +265,24 @@ def _handle_post(
         handler._send_json(HTTPStatus.CREATED, res)
         return True
 
+    if path == "/api/worker-profiles":
+        if not handler._require_admin(ident):
+            return True
+        body = handler._read_json()
+        wid = str(body.get("worker_id") or body.get("id") or "").strip()
+        profile = handler.server.store.upsert_worker_profile(
+            wid, is_human=is_human(ident), actor=actor, **profiles_mod.parse_profile_payload(body)
+        )
+        record_audit_event(
+            handler.server.store, action="worker_profile.upserted", actor=actor,
+            target=profile["worker_id"], client_ip=cip,
+            detail={"size": profile["size"], "cost_model": profile["cost_model"],
+                    "denied_capabilities": profile["denied_capabilities"],
+                    "locked_by_human": profile["locked_by_human"]},
+        )
+        handler._send_json(HTTPStatus.CREATED, {"profile": profile})
+        return True
+
     if len(parts) == 4 and parts[:2] == ["api", "invites"] and parts[3] == "revoke":
         if not handler._require_admin(ident) or not handler._require_human(ident, "Cancelling an approver link"):
             return True
@@ -374,10 +409,42 @@ def _handle_patch(handler: Any, path: str, parts: List[str], ident: Dict[str, An
         handler._send_json(HTTPStatus.OK, {"ok": True, "token": updated})
         return True
 
+    prof_wid = unquote(parts[2]) if (len(parts) == 3 and parts[:2] == ["api", "worker-profiles"]) else (
+        unquote(parts[2]) if (len(parts) == 4 and parts[:2] == ["api", "workers"] and parts[3] == "profile") else ""
+    )
+    if prof_wid:
+        if not handler._require_admin(ident):
+            return True
+        body = handler._read_json()
+        profile = handler.server.store.upsert_worker_profile(
+            prof_wid, is_human=is_human(ident), actor=actor, **profiles_mod.parse_profile_payload(body)
+        )
+        record_audit_event(
+            handler.server.store, action="worker_profile.updated", actor=actor,
+            target=profile["worker_id"], client_ip=cip,
+            detail={"size": profile["size"], "cost_model": profile["cost_model"],
+                    "denied_capabilities": profile["denied_capabilities"],
+                    "locked_by_human": profile["locked_by_human"]},
+        )
+        handler._send_json(HTTPStatus.OK, {"ok": True, "profile": profile})
+        return True
+
     return False
 
 
 def _handle_delete(handler: Any, path: str, parts: List[str], ident: Dict[str, Any], actor: str, cip: str) -> bool:
+    prof_wid = unquote(parts[2]) if (len(parts) == 3 and parts[:2] == ["api", "worker-profiles"]) else (
+        unquote(parts[2]) if (len(parts) == 4 and parts[:2] == ["api", "workers"] and parts[3] == "profile") else ""
+    )
+    if prof_wid:
+        if not handler._require_admin(ident):
+            return True
+        res = handler.server.store.delete_worker_profile(prof_wid, is_human=is_human(ident))
+        record_audit_event(
+            handler.server.store, action="worker_profile.deleted", actor=actor, target=prof_wid, client_ip=cip
+        )
+        handler._send_json(HTTPStatus.OK, res)
+        return True
     if len(parts) != 3:
         return False
     item_id = unquote(parts[2])
@@ -424,7 +491,7 @@ def handle_admin_route(
     qs: Dict[str, List[str]],
     ident: Dict[str, Any],
 ) -> bool:
-    """Handle /api/audit, /api/schedules*, /api/lanes*, /api/harnesses*, /api/tokens*, /api/invites*.
+    """Handle /api/audit, /api/schedules*, /api/lanes*, /api/harnesses*, /api/tokens*, /api/invites*, /api/worker-profiles*.
 
     Returns True if handled, False otherwise.
     """
