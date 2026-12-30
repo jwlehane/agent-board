@@ -9,9 +9,10 @@ import html
 import secrets
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Iterable, Optional, Tuple
 from urllib.parse import urlencode, urlparse
 
+from board.auth_guards import validate_oauth_redirect_uri
 from board.store import BoardError, BoardStore
 from board.tokens import (
     authorized_for_role,
@@ -118,10 +119,22 @@ def oauth_authorization_server(base_url: str) -> Dict[str, Any]:
     }
 
 
-def register_oauth_client(body: Dict[str, Any], store: Optional[BoardStore] = None) -> Dict[str, Any]:
+def register_oauth_client(
+    body: Dict[str, Any],
+    store: Optional[BoardStore] = None,
+    *,
+    allowed_redirect_hosts: Optional[Iterable[str] | str] = None,
+) -> Dict[str, Any]:
+    raw_redirects = body.get("redirect_uris")
+    if not isinstance(raw_redirects, list):
+        raise BoardError("redirect_uris must be a non-empty list of allowed URIs.", 400)
+    redirects = [str(u).strip() for u in raw_redirects if str(u).strip()]
+    if not redirects:
+        raise BoardError("redirect_uris must be a non-empty list of allowed URIs.", 400)
+    for uri in redirects:
+        validate_oauth_redirect_uri(uri, allowed_hosts=allowed_redirect_hosts)
     client_id = "ab_cli_" + secrets.token_hex(12)
     client_name = str(body.get("client_name") or "MCP Client")[:120]
-    redirects = [str(u) for u in (body.get("redirect_uris") or []) if str(u).strip()]
     if store is not None:
         store.save_oauth_client(client_id, client_name, redirects)
     rec = {
@@ -138,6 +151,12 @@ def register_oauth_client(body: Dict[str, Any], store: Optional[BoardStore] = No
 
 def render_consent_html(params: Dict[str, str], error: str = "") -> str:
     err_html = f'<p style="color:#ef4444;font-weight:600">{html.escape(error)}</p>' if error else ""
+    redir_host = (urlparse(params.get("redirect_uri", "")).hostname or "").strip()
+    redir_html = (
+        f'<p style="color:#f8fafc">Redirect destination: <strong>{html.escape(redir_host)}</strong></p>'
+        if redir_host
+        else ""
+    )
     hidden = "".join(
         f'<input type="hidden" name="{html.escape(k)}" value="{html.escape(v)}">'
         for k, v in params.items()
@@ -155,8 +174,8 @@ input[type=password]{{width:100%;box-sizing:border-box;padding:.6rem;border-radi
 button{{margin-top:1rem;width:100%;padding:.65rem;border:0;border-radius:8px;background:#38bdf8;color:#0b1120;font-weight:700;cursor:pointer}}
 </style></head><body><div class="box">
 <h1>Authorize Agent Board MCP</h1>
-<p>Paste an issued scoped board token (<code>abt_...</code>) to grant this MCP client access under that token's exact role and permissions.</p>
-{err_html}
+<p>Paste an issued scoped non-admin board token (<code>abt_...</code>) to grant this MCP client access under that token's exact role and permissions.</p>
+{redir_html}{err_html}
 <form method="POST" action="/oauth/authorize">{hidden}
 <label for="token">Board Lane Token</label>
 <input id="token" name="board_token" type="password" placeholder="abt_..." required autofocus>
@@ -164,18 +183,16 @@ button{{margin-top:1rem;width:100%;padding:.65rem;border:0;border-radius:8px;bac
 </form></div></body></html>"""
 
 
-def _is_valid_redirect_uri(redirect_uri: str, client_id: str = "", store: Optional[BoardStore] = None) -> bool:
-    if not redirect_uri or any(ch.isspace() for ch in redirect_uri):
-        return False
-    parsed = urlparse(redirect_uri)
-    scheme = parsed.scheme.lower()
-    if scheme == "https":
-        valid_origin = bool(parsed.netloc)
-    elif scheme == "http":
-        valid_origin = parsed.hostname in ("localhost", "127.0.0.1", "::1")
-    else:
-        valid_origin = False
-    if not valid_origin:
+def _is_valid_redirect_uri(
+    redirect_uri: str,
+    client_id: str = "",
+    store: Optional[BoardStore] = None,
+    *,
+    allowed_hosts: Optional[Iterable[str] | str] = None,
+) -> bool:
+    try:
+        validate_oauth_redirect_uri(redirect_uri, allowed_hosts=allowed_hosts)
+    except BoardError:
         return False
     if client_id:
         client_rec = store.get_oauth_client(client_id) if store is not None else None
@@ -192,15 +209,26 @@ def handle_oauth_authorize_post(
     form: Dict[str, str],
     tokens_path: Path | str | None,
     store: Optional[BoardStore] = None,
+    *,
+    allowed_redirect_hosts: Optional[Iterable[str] | str] = None,
 ) -> Tuple[int, str, Optional[str]]:
     """Returns (http_status, body_or_redirect_url, content_type_if_html)."""
     identity = resolve_token(form.get("board_token"), tokens_path)
     if not identity:
         return 401, render_consent_html(form, "Invalid board token. Check your abt_... secret and try again."), "text/html; charset=utf-8"
+    if identity.get("admin"):
+        return (
+            403,
+            render_consent_html(
+                form,
+                "Admin tokens cannot be used to authorize OAuth clients (S11). Use a scoped non-admin token.",
+            ),
+            "text/html; charset=utf-8",
+        )
 
     redirect_uri = form.get("redirect_uri", "")
     client_id = form.get("client_id", "")
-    if not _is_valid_redirect_uri(redirect_uri, client_id=client_id, store=store):
+    if not _is_valid_redirect_uri(redirect_uri, client_id=client_id, store=store, allowed_hosts=allowed_redirect_hosts):
         return 400, render_consent_html(form, "Invalid redirect_uri."), "text/html; charset=utf-8"
 
     code = "abc_" + secrets.token_hex(20)

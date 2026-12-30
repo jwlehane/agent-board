@@ -36,6 +36,11 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from board import __version__
+from board.auth_guards import (
+    token_matches_worker,
+    validate_enrollment_roles,
+    worker_exists_case_insensitive,
+)
 from board.security import (
     delete_enroll_request_db, delete_join_code_db, load_enroll_requests_db,
     load_join_codes_db, record_audit_event, save_enroll_request_db, save_join_code_db,
@@ -154,12 +159,14 @@ class EnrollmentManager:
         max_pending: int = 32,
         auto_approve: bool = False,
         store: Optional[BoardStore] = None,
+        allowed_lanes: Optional[Iterable[str] | str] = None,
     ) -> None:
         self.pending_ttl_sec = max(30, int(pending_ttl_sec))
         self.handoff_ttl_sec = max(15, int(handoff_ttl_sec))
         self.denied_ttl_sec = max(10, int(denied_ttl_sec))
         self.max_pending = max(1, int(max_pending))
         self.auto_approve = bool(auto_approve)
+        self.allowed_lanes = allowed_lanes
         self._store = store
         self._lock = threading.Lock()
         self._requests: Dict[str, Dict[str, Any]] = {}
@@ -199,19 +206,12 @@ class EnrollmentManager:
         require_approval: bool = False,
         replace_tokens: bool = False,
         created_by: str = "",
+        target_worker_id: str = "",
     ) -> Dict[str, Any]:
         """Mint a single-use worker join code (safe over HTTPS/tunnels; strictly non-human, non-admin)."""
-        if isinstance(roles, str):
-            role_list = [r.strip() for r in roles.split(",") if r.strip()]
-        else:
-            role_list = [str(r).strip() for r in roles if str(r).strip()]
-        role_list = role_list or ["general"]
-        if fallbacks is None:
-            fb_list: List[str] = []
-        elif isinstance(fallbacks, str):
-            fb_list = [r.strip() for r in fallbacks.split(",") if r.strip()]
-        else:
-            fb_list = [str(r).strip() for r in fallbacks if str(r).strip()]
+        role_list, fb_list = validate_enrollment_roles(
+            roles, fallbacks, store=self._store, allowed_lanes=self.allowed_lanes
+        )
 
         ttl = max(60, min(86400, int(ttl_sec)))
         now = time.time()
@@ -226,6 +226,7 @@ class EnrollmentManager:
             "label": (label or "").strip()[:128],
             "require_approval": bool(require_approval),
             "replace_tokens": bool(replace_tokens),
+            "target_worker_id": (target_worker_id or "").strip()[:128],
             "created_by": (created_by or "").strip()[:128],
             "created_at": now,
             "expires_at": now + ttl,
@@ -312,25 +313,40 @@ class EnrollmentManager:
             exp_r, exp_c = self._purge_locked(now)
             for cid, jc in list(self._join_codes.items()):
                 if hmac.compare_digest(str(jc.get("code_hash", "")), digest):
-                    matched = self._join_codes.pop(cid)
+                    matched = dict(jc)
                     matched_id = cid
                     break
         self._purge_db(eff_store, exp_r, exp_c)
         if matched is None:
             raise BoardError("Invalid or expired worker join code.", 403)
-        delete_join_code_db(eff_store, matched_id)
 
         eff_wid = (worker_id or matched.get("label") or "").strip()
         if not eff_wid:
             raise BoardError("worker_id is required for enrollment.", 400)
+        eff_roles, eff_fb = validate_enrollment_roles(
+            matched["roles"], matched["fallbacks"], store=eff_store, allowed_lanes=self.allowed_lanes
+        )
+        is_existing = worker_exists_case_insensitive(eff_store, eff_wid)
+        target_wid = str(matched.get("target_worker_id") or "").strip()
+        is_allowed_rejoin = bool(
+            (target_wid and target_wid.lower() == eff_wid.lower())
+            or (matched.get("replace_tokens") and str(matched.get("label") or "").strip().lower() == eff_wid.lower())
+        )
+        if is_existing and not is_allowed_rejoin:
+            raise BoardError(f"Worker ID '{eff_wid}' is already registered (S11).", 409)
+
+        with self._lock:
+            if matched_id not in self._join_codes:
+                raise BoardError("Invalid or expired worker join code.", 403)
+            self._join_codes.pop(matched_id, None)
+        delete_join_code_db(eff_store, matched_id)
+
         eff_harness = (matched.get("harness") or harness or "custom").strip()
         if eff_store is not None:
             h_def = eff_store.resolve_harness(eff_harness)
             if h_def is not None:
                 eff_harness = str(h_def["id"])
                 agent_type = str(h_def["agent_type"])
-        eff_roles = list(matched["roles"])
-        eff_fb = list(matched["fallbacks"])
         eff_label = (matched.get("label") or eff_wid).strip()
 
         record_audit_event(
@@ -351,19 +367,19 @@ class EnrollmentManager:
         token_roles = list(dict.fromkeys(eff_roles + eff_fb))
         minted = issue_token(
             roles=token_roles, harness=eff_harness, label=eff_label,
-            admin=False, human=False, path=tokens_path,
+            admin=False, human=False, path=tokens_path, bound_worker_id=eff_wid,
         )
         new_pref = minted["record"]["prefix"]
+        brand = minted["record"]["brand"]
         revoked_prefixes: List[str] = []
         if matched.get("replace_tokens"):
-            match_names = {eff_wid.lower(), eff_label.lower()} - {""}
             for tok in list_tokens(tokens_path):
                 if tok.get("admin") or tok.get("human") or tok.get("advisor"):
                     continue
                 pref = str(tok.get("prefix") or "")
                 if not pref or pref == new_pref:
                     continue
-                if str(tok.get("label") or "").strip().lower() in match_names:
+                if token_matches_worker(tok, eff_wid, extra_names=(eff_label,)):
                     if revoke_token(pref, path=tokens_path):
                         revoked_prefixes.append(pref)
                     if eff_store is not None:
@@ -375,24 +391,38 @@ class EnrollmentManager:
             eff_store, action="token.issued", actor=eff_wid, target=new_pref, client_ip=client_ip,
             detail={
                 "source": "join_code", "prefix": new_pref, "roles": token_roles,
-                "label": eff_label, "harness": eff_harness, "revoked_tokens": revoked_prefixes,
+                "label": eff_label, "harness": eff_harness, "brand": brand,
+                "bound_worker_id": eff_wid, "revoked_tokens": revoked_prefixes,
             },
         )
+        worker_paused = not is_existing
         if eff_store is not None:
             try:
+                if is_existing:
+                    prev_w = eff_store.get_worker(eff_wid)
+                    worker_paused = bool(prev_w.get("paused")) if prev_w else False
                 eff_store.worker_heartbeat(
                     worker_id=eff_wid, hostname=(hostname or "unknown").strip()[:128],
-                    harness=eff_harness, roles=eff_roles, fallbacks=eff_fb, status="idle",
+                    harness=eff_harness, roles=eff_roles, fallbacks=eff_fb,
+                    status="paused" if worker_paused else "idle",
                     last_action="Enrolled via one-time join code", mem_avail_mb=mem_avail_mb,
                     agent_type=agent_type, meta=dict(meta) if isinstance(meta, dict) else {},
+                    paused=True if not is_existing else None,
                 )
-                eff_store.update_worker_config(worker_id=eff_wid, roles=eff_roles, fallbacks=eff_fb)
+                eff_store.update_worker_config(
+                    worker_id=eff_wid,
+                    paused=True if not is_existing else None,
+                    roles=eff_roles,
+                    fallbacks=eff_fb,
+                )
             except Exception:
                 pass
         return {
-            "status": "approved", "worker_id": eff_wid, "token": minted["token"],
-            "token_prefix": new_pref, "roles": eff_roles, "fallbacks": eff_fb,
-            "harness": eff_harness, "board_url": board_url.rstrip("/") if board_url else "",
+            "status": "approved", "worker_id": eff_wid, "bound_worker_id": eff_wid,
+            "token": minted["token"], "token_prefix": new_pref, "roles": eff_roles,
+            "fallbacks": eff_fb, "harness": eff_harness, "brand": brand,
+            "paused": worker_paused, "paused_for_claims": worker_paused,
+            "board_url": board_url.rstrip("/") if board_url else "",
             "revoked_tokens": revoked_prefixes,
         }
 
@@ -436,8 +466,11 @@ class EnrollmentManager:
             raise BoardError("worker_id is required for enrollment.", 400)
         if len(wid) > 128:
             raise BoardError("worker_id must be <= 128 characters.", 400)
-        roles = [str(r).strip() for r in (requested_roles or ["general"]) if str(r).strip()] or ["general"]
-        fallbacks = [str(r).strip() for r in (requested_fallbacks or []) if str(r).strip()]
+        if worker_exists_case_insensitive(eff_store, wid):
+            raise BoardError(f"Worker ID '{wid}' is already registered (S11).", 409)
+        roles, fallbacks = validate_enrollment_roles(
+            requested_roles, requested_fallbacks, store=eff_store, allowed_lanes=self.allowed_lanes
+        )
         eff_harness = (harness or "custom").strip()[:64]
         eff_agent_type = (agent_type or "cli").strip()[:32]
         if eff_store is not None:
@@ -537,20 +570,15 @@ class EnrollmentManager:
             if rec.get("status") != "pending":
                 raise BoardError(f"Enrollment request '{request_id}' is already {rec.get('status')}.", 409)
 
-            if roles is None:
-                assigned_roles = list(rec["requested_roles"])
-            elif isinstance(roles, str):
-                assigned_roles = [r.strip() for r in roles.split(",") if r.strip()]
-            else:
-                assigned_roles = [str(r).strip() for r in roles if str(r).strip()]
-            assigned_roles = assigned_roles or ["general"]
+            if worker_exists_case_insensitive(eff_store, rec["worker_id"]):
+                raise BoardError(f"Worker ID '{rec['worker_id']}' is already registered (S11).", 409)
 
-            if fallbacks is None:
-                assigned_fallbacks = list(rec["requested_fallbacks"])
-            elif isinstance(fallbacks, str):
-                assigned_fallbacks = [r.strip() for r in fallbacks.split(",") if r.strip()]
-            else:
-                assigned_fallbacks = [str(r).strip() for r in fallbacks if str(r).strip()]
+            assigned_roles, assigned_fallbacks = validate_enrollment_roles(
+                rec["requested_roles"] if roles is None else roles,
+                rec["requested_fallbacks"] if fallbacks is None else fallbacks,
+                store=eff_store,
+                allowed_lanes=self.allowed_lanes,
+            )
 
             eff_harness = (harness or rec["harness"] or "custom").strip()
             eff_agent_type = rec["agent_type"]
@@ -561,17 +589,21 @@ class EnrollmentManager:
                     eff_agent_type = str(h_def["agent_type"])
             eff_label = (label if label is not None else rec["worker_id"]).strip() or rec["worker_id"]
 
-            # Worker enrollment strictly mints non-admin, non-human worker tokens covering roles + fallbacks.
+            # Worker enrollment strictly mints non-admin, non-human, worker-bound tokens.
             token_roles = list(dict.fromkeys(assigned_roles + assigned_fallbacks))
             minted = issue_token(
                 roles=token_roles, harness=eff_harness, label=eff_label,
-                admin=False, human=False, path=tokens_path,
+                admin=False, human=False, path=tokens_path, bound_worker_id=rec["worker_id"],
             )
             prefix = minted["record"]["prefix"]
+            brand = minted["record"]["brand"]
             rec["status"] = "approved"
             rec["assigned_roles"] = assigned_roles
             rec["assigned_fallbacks"] = assigned_fallbacks
             rec["harness"] = eff_harness
+            rec["brand"] = brand
+            rec["bound_worker_id"] = rec["worker_id"]
+            rec["paused"] = True
             rec["agent_type"] = eff_agent_type
             rec["label"] = eff_label
             rec["token_prefix"] = prefix
@@ -592,30 +624,36 @@ class EnrollmentManager:
         record_audit_event(
             eff_store, action="enroll.approved", target=request_id, client_ip=client_ip,
             detail={
-                "worker_id": worker_id, "token_prefix": prefix, "roles": assigned_roles,
-                "fallbacks": assigned_fallbacks, "harness": eff_harness, "label": eff_label,
+                "worker_id": worker_id, "bound_worker_id": worker_id, "token_prefix": prefix,
+                "roles": assigned_roles, "fallbacks": assigned_fallbacks,
+                "harness": eff_harness, "brand": brand, "label": eff_label, "paused": True,
             },
         )
         record_audit_event(
             eff_store, action="token.issued", target=prefix, client_ip=client_ip,
             detail={
                 "source": "enrollment", "request_id": request_id, "worker_id": worker_id,
-                "prefix": prefix, "roles": token_roles, "label": eff_label, "harness": eff_harness,
+                "bound_worker_id": worker_id, "prefix": prefix, "roles": token_roles,
+                "label": eff_label, "harness": eff_harness, "brand": brand,
             },
         )
         if eff_store is not None:
             try:
                 eff_store.worker_heartbeat(
                     worker_id=worker_id, hostname=hostname, harness=eff_harness,
-                    roles=assigned_roles, fallbacks=assigned_fallbacks, status="idle",
+                    roles=assigned_roles, fallbacks=assigned_fallbacks, status="paused",
                     last_action="Enrolled via board approval", mem_avail_mb=mem_avail_mb,
-                    agent_type=eff_agent_type, meta=meta,
+                    agent_type=eff_agent_type, meta=meta, paused=True,
+                )
+                eff_store.update_worker_config(
+                    worker_id=worker_id, paused=True, roles=assigned_roles, fallbacks=assigned_fallbacks,
                 )
             except Exception:
                 pass
         return {
-            "ok": True, "request_id": request_id, "worker_id": worker_id, "token_prefix": prefix,
-            "roles": assigned_roles, "fallbacks": assigned_fallbacks, "harness": eff_harness,
+            "ok": True, "request_id": request_id, "worker_id": worker_id, "bound_worker_id": worker_id,
+            "token_prefix": prefix, "roles": assigned_roles, "fallbacks": assigned_fallbacks,
+            "harness": eff_harness, "brand": brand, "paused": True, "paused_for_claims": True,
             "label": eff_label, "handoff_ttl_sec": self.handoff_ttl_sec,
         }
 
@@ -681,10 +719,14 @@ class EnrollmentManager:
                     else:
                         resp = {
                             "status": "approved", "request_id": request_id, "worker_id": rec["worker_id"],
+                            "bound_worker_id": rec.get("bound_worker_id") or rec["worker_id"],
                             "token": raw_token, "token_prefix": rec.get("token_prefix", ""),
                             "roles": list(rec.get("assigned_roles") or ["general"]),
                             "fallbacks": list(rec.get("assigned_fallbacks") or []),
-                            "harness": rec.get("harness", "custom"), "board_url": rec.get("board_url", ""),
+                            "harness": rec.get("harness", "custom"), "brand": rec.get("brand", ""),
+                            "paused": bool(rec.get("paused", True)),
+                            "paused_for_claims": bool(rec.get("paused", True)),
+                            "board_url": rec.get("board_url", ""),
                         }
                 else:
                     err = BoardError("Unknown enrollment state.", 500)

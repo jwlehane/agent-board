@@ -22,6 +22,7 @@ import json
 from typing import Any, Dict, List, Optional
 
 from board import __version__
+from board import auth_guards
 from board.oauth import (  # noqa: F401
     ACCESS_TTL_SEC,
     CODE_TTL_SEC,
@@ -506,7 +507,8 @@ def _mcp_int(val: Any, default: int, name: str) -> int:
 def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any], store: BoardStore) -> Any:
     identity = _as_agent_identity(identity, via=identity.get("via") or "mcp")
     author = identity.get("label") or identity.get("harness") or "mcp-agent"
-    harness = identity.get("harness") or "mcp"
+    harness = auth_guards.effective_harness(identity, args.get("harness"))
+    auth_guards.check_mcp_binding(identity, name, args, store)
     is_admin = bool(identity.get("admin")) and not is_advisor(identity)
     allowed_roles = allowed_roles_for_read(identity, expand_roles=store.expand_role_aliases)
 
@@ -644,7 +646,7 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
         card = store.claim_next(
             roles=roles,
             harness=harness,
-            worker_id=str(args.get("worker_id") or author),
+            worker_id=auth_guards.assert_bound_worker_id(identity, args.get("worker_id"), default=author),
             include_reviews=bool(args.get("include_reviews", False)),
             principal=str(identity.get("prefix") or ""),
         )
@@ -659,7 +661,7 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
             reviewer=author,
             verdict=str(args.get("verdict") or ""),
             notes=str(args.get("notes") or ""),
-            worker_id=str(args.get("worker_id") or author),
+            worker_id=auth_guards.assert_bound_worker_id(identity, args.get("worker_id"), default=author),
             harness=harness,
             principal=str(identity.get("prefix") or ""),
         )

@@ -1,40 +1,13 @@
 #!/usr/bin/env python3
-"""board/tokens.py — Scoped per-lane & admin bearer token registry (stdlib only).
+"""board/tokens.py — Scoped per-lane, bound-worker & admin bearer token registry (stdlib only).
 
 Tokens are prefixed with `abt_` (agent-board token). Only SHA-256 hashes and a
 non-secret display prefix are persisted on disk (0600 permissions); raw tokens
 are returned exactly once at issuance time.
 
-Two independent capabilities ride on a token:
-
-- ``admin``: cross-lane access and board management (workers, lanes, tokens).
-  Agents may hold it.
-- ``human``: the right to approve gate-tier and review cards. It is meant for a
-  person's browser, phone or password manager and never for an agent. An agent
-  holding admin cannot approve its own work, mint itself a human token, or
-  route around a gate. Identities reached through MCP or OAuth are never human,
-  whatever token they came from (see ``board/mcp.py``).
-
-A human token can also be claimed through a one-time **invite link** (``abi_*``
-codes, see ``create_invite``). A human approver signed in to the web page, or a
-person at the server's terminal, creates the link; whoever opens it gets a new
-human token in their own browser. The link works once, expires, and is stored
-only as a hash. It is how a person gets an approver token without a command
-line, and how an owner adds a second phone or a co-owner.
-
-A third kind of token stands apart from both:
-
-- ``advisor``: an outside advisor's read-only view of every lane. It can read
-  cards, Today, the standup and the fleet, and it can comment. It cannot claim,
-  hand off, review, complete, block, assign, archive, approve or manage
-  anything. An advisor token is never admin or human and holds no lanes, so a
-  write path that forgets to check for it still refuses it.
-
-Provenance:
-- Assistant Involvement: Created with Google Antigravity Assistant
-- Timestamp: 2026-12-05T18:43:00Z
-- Origin Host: workstation
-- Conversation ID: 8e542eca-25e2-4fe4-90ca-84ae01523612
+Capabilities: ``admin`` (board management; agents may hold it), ``human`` (gate/review
+approval; never for agents/MCP/OAuth), ``advisor`` (read-only every lane + comment;
+never admin/human/lanes). Human tokens may be claimed via one-time ``abi_*`` invites.
 """
 
 from __future__ import annotations
@@ -50,6 +23,10 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional
+
+from board.auth_guards import (  # noqa: F401
+    assert_bound_worker_id, get_bound_worker_id, harness_brand, normalize_bound_worker_id,
+)
 
 _REGISTRY_LOCK = threading.Lock()
 _LAST_USED_CACHE: Dict[tuple[str, str], int] = {}
@@ -131,18 +108,19 @@ def issue_token(
     human: bool = False,
     advisor: bool = False,
     approver_roles: Optional[List[str] | str] = None,
+    bound_worker_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Mint a new scoped token, store its SHA-256 hash, and return the raw token once.
 
-    ``human=True`` marks the token as a human approver. Callers that act for a
-    remote principal must check that principal is itself human first
-    (``board/server.py`` does); this function only records the flag.
-
-    ``advisor=True`` mints a read-only advisor token. It cannot be combined with
-    admin or human, and it holds no lanes: reading every lane comes from the flag.
+    ``human=True`` marks a human approver (callers must verify the actor is human).
+    ``advisor=True`` mints a read-only advisor token with no lanes, admin, or human.
+    ``bound_worker_id`` pins the token to a single worker identity (S11).
     """
     if advisor and (admin or human):
         raise ValueError("An advisor token is read-only; it cannot also be admin or human.")
+    norm_bound = normalize_bound_worker_id(bound_worker_id)
+    if advisor and norm_bound:
+        raise ValueError("An advisor token cannot be bound to a worker_id.")
     if isinstance(roles, str):
         role_list = [r.strip() for r in roles.split(",") if r.strip()]
     else:
@@ -153,7 +131,10 @@ def issue_token(
         role_list = ["admin"] if admin else ["general"]
 
     app_roles = _normalize_approver_roles(approver_roles) if (human and not advisor) else None
-    raw_token, rec = _new_token_record(role_list, harness, label, admin, human, advisor, approver_roles=app_roles)
+    raw_token, rec = _new_token_record(
+        role_list, harness, label, admin, human, advisor,
+        approver_roles=app_roles, bound_worker_id=norm_bound,
+    )
     with _REGISTRY_LOCK:
         reg = load_registry(path)
         reg["tokens"].append(rec)
@@ -162,27 +143,17 @@ def issue_token(
 
 
 def _new_token_record(
-    role_list: List[str],
-    harness: str,
-    label: str,
-    admin: bool,
-    human: bool,
-    advisor: bool,
-    approver_roles: Optional[List[str]] = None,
+    role_list: List[str], harness: str, label: str, admin: bool, human: bool, advisor: bool,
+    approver_roles: Optional[List[str]] = None, bound_worker_id: Optional[str] = None,
 ) -> tuple[str, Dict[str, Any]]:
     raw_token = "abt_" + secrets.token_hex(24)
+    eff_h = harness or "generic"
     rec = {
-        "prefix": raw_token[:12],
-        "sha256": _hash_token(raw_token),
-        "roles": role_list,
-        "harness": harness or "generic",
-        "admin": bool(admin),
-        "human": bool(human),
-        "advisor": bool(advisor),
+        "prefix": raw_token[:12], "sha256": _hash_token(raw_token), "roles": role_list,
+        "harness": eff_h, "brand": harness_brand(eff_h), "bound_worker_id": bound_worker_id,
+        "admin": bool(admin), "human": bool(human), "advisor": bool(advisor),
         "approver_roles": None if (advisor or not human) else approver_roles,
-        "label": label,
-        "created_at": int(time.time()),
-        "last_used_at": None,
+        "label": label, "created_at": int(time.time()), "last_used_at": None,
     }
     return raw_token, rec
 
@@ -358,16 +329,13 @@ def _record_to_identity(rec: Dict[str, Any]) -> Dict[str, Any]:
     human = False if advisor else bool(rec.get("human", False))
     app_roles = _normalize_approver_roles(rec.get("approver_roles")) if (human and not advisor) else None
     default_role = next((r for r in roles if r != "*"), "general")
+    eff_h = rec.get("harness", "generic")
+    bound_w = None if advisor else (str(rec.get("bound_worker_id") or "").strip() or None)
     return {
-        "prefix": rec.get("prefix", ""),
-        "roles": roles,
-        "role": default_role,
-        "harness": rec.get("harness", "generic"),
-        "admin": False if advisor else bool(rec.get("admin", False)),
-        "human": human,
-        "advisor": advisor,
-        "approver_roles": app_roles,
-        "label": rec.get("label", ""),
+        "prefix": rec.get("prefix", ""), "roles": roles, "role": default_role,
+        "harness": eff_h, "brand": str(rec.get("brand") or harness_brand(eff_h)),
+        "bound_worker_id": bound_w, "admin": False if advisor else bool(rec.get("admin", False)),
+        "human": human, "advisor": advisor, "approver_roles": app_roles, "label": rec.get("label", ""),
     }
 
 
@@ -375,6 +343,8 @@ def _public_token_record(rec: Dict[str, Any], path: Path | str | None, now: int)
     item = {k: v for k, v in rec.items() if k != "sha256"}
     item["human"] = bool(item.get("human", False))
     item["advisor"] = bool(item.get("advisor", False))
+    item["brand"] = str(item.get("brand") or harness_brand(item.get("harness") or "generic"))
+    item["bound_worker_id"] = None if item["advisor"] else (str(item.get("bound_worker_id") or "").strip() or None)
     item["approver_roles"] = (
         _normalize_approver_roles(item.get("approver_roles"))
         if (item["human"] and not item["advisor"])
@@ -442,8 +412,9 @@ def update_token(
     path: Path | str | None = None,
     human: Optional[bool] = None,
     approver_roles: Optional[List[str] | str] = None,
+    bound_worker_id: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Update roles, admin/human flags, label, harness, or approver_roles of an existing token."""
+    """Update roles, admin/human flags, label, harness, approver_roles, or bound_worker_id."""
     pref = (prefix or "").strip()
     if len(pref) < 6:
         return None
@@ -485,6 +456,12 @@ def update_token(
             target["label"] = str(label)
         if harness is not None and str(harness).strip():
             target["harness"] = str(harness).strip()
+            target["brand"] = harness_brand(target["harness"])
+        if bound_worker_id is not None:
+            norm_b = normalize_bound_worker_id(bound_worker_id)
+            if target.get("advisor") and norm_b:
+                raise ValueError("An advisor token cannot be bound to a worker_id.")
+            target["bound_worker_id"] = norm_b
 
         save_registry(reg, path)
         return _public_token_record(target, path, now)
@@ -617,7 +594,7 @@ def is_active_claimer(
         return False
     now_ts = int(time.time()) if now is None else int(now)
     prefix = str(identity.get("prefix") or "").strip()
-    ident_w = str(worker_id or identity.get("worker_id") or identity.get("label") or "").strip().lower()
+    ident_w = str(worker_id or identity.get("bound_worker_id") or identity.get("worker_id") or identity.get("label") or "").strip().lower()
     def _matches(p: str, w: str) -> bool:
         return (bool(prefix) and prefix == p) if p else (bool(w) and bool(ident_w) and w == ident_w)
     if claim_kind in ("any", "build") and task.get("status") == "running":

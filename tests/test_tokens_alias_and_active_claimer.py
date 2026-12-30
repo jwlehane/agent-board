@@ -297,9 +297,16 @@ class TestAliasesAndActiveClaimerIntegration(unittest.TestCase):
         self.assertEqual(st, 200)
         run_id = nxt["task"]["run_id"]
 
-        # Admin reroutes the running card into accounting.
+        # Admin PATCH on a running card is rejected with 409 (Phase 1.2 guard).
         st_patch, _ = self._req("PATCH", f"/api/tasks/{tid}", {"role": "accounting"}, self.admin_tok)
-        self.assertEqual(st_patch, 200)
+        self.assertEqual(st_patch, 409)
+        # Simulate an external lane change directly in SQLite to verify active-claimer survival.
+        conn = self.store._connect()
+        try:
+            conn.execute("UPDATE tasks SET role='accounting' WHERE id=?", (tid,))
+            conn.commit()
+        finally:
+            conn.close()
 
         # Active claimer keeps working access.
         self.assertEqual(self._req("GET", f"/api/tasks/{tid}", token=self.alias_a_tok)[0], 200)
@@ -414,8 +421,13 @@ class TestAliasesAndActiveClaimerIntegration(unittest.TestCase):
         self.assertFalse(err, claimed)
         self.assertEqual(claimed["id"], tid)
 
-        # Reroute card to accounting while running.
-        self.store.update_task(tid, role="accounting", author="admin", is_human=True)
+        # Simulate a lane change while running (PATCH on running returns 409).
+        conn = self.store._connect()
+        try:
+            conn.execute("UPDATE tasks SET role='accounting' WHERE id=?", (tid,))
+            conn.commit()
+        finally:
+            conn.close()
 
         for tool, args in (
             ("board_show", {"task_id": tid}),
@@ -446,7 +458,12 @@ class TestAliasesAndActiveClaimerIntegration(unittest.TestCase):
         self.assertFalse(err)
         self.assertEqual(c2["id"], tid)
 
-        self.store.update_task(tid, role="accounting", author="admin", is_human=True)
+        conn = self.store._connect()
+        try:
+            conn.execute("UPDATE tasks SET role='accounting' WHERE id=?", (tid,))
+            conn.commit()
+        finally:
+            conn.close()
         err, _ = self._mcp(self.alias_a_tok, "board_complete", {"task_id": tid, "evidence": "mcp done"})
         self.assertFalse(err)
         err, _ = self._mcp(self.alias_a_tok, "board_show", {"task_id": tid})
@@ -458,7 +475,12 @@ class TestAliasesAndActiveClaimerIntegration(unittest.TestCase):
         err, c3 = self._mcp(self.alias_a_tok, "board_claim_next", {"role": "alias-a", "worker_id": "worker-a"})
         self.assertFalse(err)
         self.assertEqual(c3["id"], t2["id"])
-        self.store.update_task(t2["id"], role="accounting", author="admin", is_human=True)
+        conn = self.store._connect()
+        try:
+            conn.execute("UPDATE tasks SET role='accounting' WHERE id=?", (t2["id"],))
+            conn.commit()
+        finally:
+            conn.close()
         err, _ = self._mcp(self.alias_a_tok, "board_handoff", {"task_id": t2["id"], "observation": "o", "conclusion": "c"})
         self.assertFalse(err)
 

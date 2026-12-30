@@ -723,6 +723,11 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 self._sweep_expired_leases(conn)
+                if claimer_worker:
+                    w_paused = conn.execute("SELECT paused FROM workers WHERE lower(id)=?", (claimer_worker,)).fetchone()
+                    if w_paused and int(w_paused["paused"] or 0):
+                        conn.execute("COMMIT")
+                        return None
 
                 resolved_order: List[str] = []
                 for rname in role_order:

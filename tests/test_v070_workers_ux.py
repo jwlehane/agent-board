@@ -70,6 +70,9 @@ class TestWorkersJoinCodeAndUx(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_existing_worker_join_code_endpoint_and_replace_tokens(self) -> None:
+        for lname in ("backend", "qa", "review"):
+            if self.store.get_lane(lname) is None:
+                self.store.create_lane(lname, display_name=lname.title())
         self.store.worker_heartbeat(
             "worker-rejoin",
             "host-a",

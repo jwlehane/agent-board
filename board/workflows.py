@@ -235,12 +235,15 @@ def update_task_conn(
 ) -> Dict[str, Any]:
     """Update editable fields, lane routing, and dependencies with gate-approval safety."""
     from board import profiles as profiles_mod
+    from board.auth_guards import check_tier_downgrade
     from board.store import BoardError, VALID_TIERS
     from board.swarms import normalize_model_tier, normalize_thinking_level
 
     row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
     if not row:
         raise BoardError(f"Task '{task_id}' not found.", 404)
+    if str(row["status"] or "") == "running":
+        raise BoardError(f"Task '{task_id}' is currently running and cannot be modified via PATCH.", 409)
 
     now = int(time.time())
     warnings: List[str] = []
@@ -284,6 +287,7 @@ def update_task_conn(
         t_low = tier.strip().lower()
         if t_low not in VALID_TIERS:
             raise BoardError(f"Invalid tier '{tier}'. Must be one of: {', '.join(sorted(VALID_TIERS))}.", 400)
+        check_tier_downgrade(old_tier, t_low, is_human=is_human)
         if t_low != new_tier:
             changes.append(f"tier {new_tier} -> {t_low}")
             new_tier = t_low
