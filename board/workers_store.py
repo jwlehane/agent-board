@@ -8,7 +8,7 @@ import sqlite3
 import time
 from typing import Any, Dict, List, Optional
 
-from board import profiles as profiles_mod, routing as routing_mod
+from board import profiles as profiles_mod, routing as routing_mod, worker_auth as worker_auth_mod
 
 _UNSET: Any = object()
 
@@ -46,8 +46,11 @@ class WorkersStoreMixin:
         cost_model: Optional[str] = None,
         budget_pool_id: Optional[str] = None,
         board_access: Optional[str] = None,
+        auth_state: Optional[str] = None,
+        is_admin: bool = False,
     ) -> Dict[str, Any]:
         from board.store import BoardError
+        from board.webhooks import emit_event
 
         worker_id = (worker_id or "").strip()
         if not worker_id:
@@ -61,6 +64,8 @@ class WorkersStoreMixin:
         norm_pm = routing_mod.normalize_pull_mode(pull_mode) if pull_mode is not None else None
         norm_next_look = _UNSET if next_look_at is _UNSET else routing_mod.normalize_next_look_at(next_look_at)
         norm_defer = _UNSET if defer_reason is _UNSET else routing_mod.normalize_defer_reason(defer_reason)
+        norm_auth = worker_auth_mod.normalize_auth_state(auth_state) if auth_state is not None else None
+        auth_event: Optional[tuple[str, Dict[str, Any]]] = None
         now = int(time.time())
         with self._lock:
             conn = self._connect()
@@ -115,8 +120,14 @@ class WorkersStoreMixin:
                     last_act = last_action if last_action else existing["last_action"]
                     last_act_at = now if last_action else existing["last_action_at"]
                     existing_meta = existing["meta_json"] if "meta_json" in existing.keys() else "{}"
-                    new_meta_json = meta_str if meta_str is not None else (existing_meta or "{}")
-                    eff_meta = routing_mod.parse_worker_meta(new_meta_json)
+                    eff_meta = worker_auth_mod.merge_worker_meta_preserving_auth(existing_meta, meta)
+                    existing_auth = (existing["auth_state"] or "ok") if "auth_state" in existing.keys() else "ok"
+                    eff_auth, eff_meta, transitioned = worker_auth_mod.apply_heartbeat_auth_state(
+                        existing_auth, eff_meta, norm_auth, now, is_admin=is_admin
+                    )
+                    if transitioned:
+                        auth_event = ("worker.auth_required", {"worker_id": worker_id, "harness": harness or existing["harness"], "task_id": "", "reason": last_act or "sign-in required"})
+                    new_meta_json = json.dumps(eff_meta)
                     force_pause = eff_pm == "maintenance_only" or (
                         eff_profile["cost_model"] == "metered"
                         and routing_mod.meta_indicates_budget_exhausted(eff_meta, now)[0]
@@ -126,7 +137,7 @@ class WorkersStoreMixin:
                     conn.execute(
                         "UPDATE workers SET hostname=?, harness=?, agent_type=?, roles_json=?, fallbacks_json=?, status=?, "
                         "paused=?, current_task_id=?, last_action=?, last_action_at=?, mem_avail_mb=?, version=?, "
-                        "last_seen_at=?, meta_json=?, pull_mode=?, next_look_at=?, defer_reason=? WHERE id=?",
+                        "last_seen_at=?, meta_json=?, pull_mode=?, next_look_at=?, defer_reason=?, auth_state=? WHERE id=?",
                         (
                             hostname or existing["hostname"],
                             harness or existing["harness"],
@@ -145,6 +156,7 @@ class WorkersStoreMixin:
                             eff_pm,
                             eff_nla,
                             eff_def,
+                            eff_auth,
                             worker_id,
                         ),
                     )
@@ -152,7 +164,12 @@ class WorkersStoreMixin:
                     eff_pm = norm_pm if norm_pm is not None else ("session" if atype == "cloud" else "auto")
                     eff_nla = None if norm_next_look is _UNSET else norm_next_look
                     eff_def = "" if norm_defer is _UNSET else norm_defer
-                    eff_meta = meta if isinstance(meta, dict) else {}
+                    eff_meta = worker_auth_mod.merge_worker_meta_preserving_auth({}, meta)
+                    eff_auth, eff_meta, transitioned = worker_auth_mod.apply_heartbeat_auth_state(
+                        "ok", eff_meta, norm_auth, now, is_admin=is_admin
+                    )
+                    if transitioned:
+                        auth_event = ("worker.auth_required", {"worker_id": worker_id, "harness": harness or "custom", "task_id": "", "reason": last_action or "sign-in required"})
                     force_pause = eff_pm == "maintenance_only" or (
                         eff_profile["cost_model"] == "metered"
                         and routing_mod.meta_indicates_budget_exhausted(eff_meta, now)[0]
@@ -162,8 +179,8 @@ class WorkersStoreMixin:
                     conn.execute(
                         "INSERT INTO workers(id, hostname, harness, agent_type, roles_json, fallbacks_json, status, paused, "
                         "current_task_id, last_action, last_action_at, mem_avail_mb, version, started_at, last_seen_at, "
-                        "meta_json, pull_mode, next_look_at, defer_reason) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "meta_json, pull_mode, next_look_at, defer_reason, auth_state) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (
                             worker_id,
                             hostname or "unknown",
@@ -180,10 +197,11 @@ class WorkersStoreMixin:
                             version or "",
                             now,
                             now,
-                            meta_str if meta_str is not None else "{}",
+                            json.dumps(eff_meta),
                             eff_pm,
                             eff_nla,
                             eff_def,
+                            eff_auth,
                         ),
                     )
                 conn.execute("COMMIT")
@@ -191,12 +209,14 @@ class WorkersStoreMixin:
                 out = self._format_worker(row, now, profile=profiles_mod.get_worker_profile_conn(conn, worker_id))
                 out["harness_adapter"] = adapter_name
                 out["harness_default_cmd"] = default_cmd_val
-                return out
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
             finally:
                 conn.close()
+        if auth_event is not None:
+            emit_event(auth_event[0], auth_event[1])
+        return out
 
     def _format_worker(
         self, row: sqlite3.Row, now: int, profile: Optional[Dict[str, Any]] = None
@@ -212,7 +232,10 @@ class WorkersStoreMixin:
         is_paused = bool(row["paused"]) or pull_mode == "maintenance_only"
         raw_status = row["status"] or "idle"
         display_status = "offline" if not online else ("paused" if (is_paused and raw_status != "running") else raw_status)
-        meta_obj = routing_mod.parse_worker_meta(row)
+        raw_meta_json = row["meta_json"] if "meta_json" in keys else "{}"
+        meta_obj = worker_auth_mod.strip_internal_auth_meta(routing_mod.parse_worker_meta(row))
+        auth_state_val = (row["auth_state"] or "ok") if "auth_state" in keys else "ok"
+        auth_fields = worker_auth_mod.compute_auth_recheck_fields(auth_state_val, raw_meta_json, now)
         prof_dict = profile if isinstance(profile, dict) else {}
         return {
             "id": row["id"],
@@ -239,7 +262,9 @@ class WorkersStoreMixin:
             "pull_mode": pull_mode,
             "next_look_at": row["next_look_at"] if "next_look_at" in keys else None,
             "defer_reason": (row["defer_reason"] or "") if "defer_reason" in keys else "",
-            "auth_state": (row["auth_state"] or "ok") if "auth_state" in keys else "ok",
+            "auth_state": auth_state_val,
+            "auth_recheck_requested": auth_fields["auth_recheck_requested"],
+            "auth_recheck_retry_after_sec": auth_fields["auth_recheck_retry_after_sec"],
             "bench_until": row["bench_until"] if "bench_until" in keys else None,
             "bench_count": int(row["bench_count"] or 0) if "bench_count" in keys else 0,
             "cost_model": prof_dict.get("cost_model") or "flat",
@@ -340,6 +365,42 @@ class WorkersStoreMixin:
                 )
             finally:
                 conn.close()
+
+    def recheck_worker_auth(
+        self,
+        worker_id: str,
+        *,
+        is_admin: bool = False,
+        request_only: bool = False,
+        auth_state: Optional[str] = None,
+        auth_ok: Optional[bool] = None,
+        actor: str = "",
+        now: Optional[int] = None,
+        min_interval_sec: int = worker_auth_mod.AUTH_RECHECK_MIN_INTERVAL_SEC,
+    ) -> Dict[str, Any]:
+        """Trigger or report a worker auth recheck (admin immediate clear or 15m throttled)."""
+        from board.webhooks import emit_event
+
+        now_ts = int(time.time()) if now is None else int(now)
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                res, ev, audit_action = worker_auth_mod.recheck_worker_auth_conn(
+                    self, conn, worker_id, now=now_ts, is_admin=is_admin,
+                    request_only=request_only, auth_state=auth_state, auth_ok=auth_ok,
+                    actor=actor, min_interval_sec=min_interval_sec,
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+        if ev is not None:
+            emit_event(ev[0], ev[1])
+        res["_audit_action"] = audit_action
+        return res
 
     def delete_worker(self, worker_id: str) -> Dict[str, Any]:
         with self._lock:

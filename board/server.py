@@ -41,6 +41,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from board import __version__, admin_cards as admin_cards_mod, auth_guards, installs as installs_mod, profiles as profiles_mod
 from board.admin_routes import handle_admin_route
 from board.install_routes import handle_install_route
+from board.worker_auth import handle_worker_auth_route
 from board.discovery import (
     DEFAULT_DISCOVERY_PORT,
     DiscoveryBeacon,
@@ -776,6 +777,8 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     return
             if handle_install_route(self, "POST", path, {}, ident):
                 return
+            if handle_worker_auth_route(self, "POST", path, {}, ident):
+                return
             if handle_admin_route(self, "POST", path, {}, ident):
                 return
             body = self._read_json()
@@ -940,7 +943,8 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                             task_id=task_id, author=author, kind=str(body.get("kind") or "needs_input"),
                             reason=str(body.get("reason") or ""), run_id=run_id,
                             worker_id=auth_guards.assert_bound_worker_id(ident, body.get("worker_id")),
-                            log_tail=str(body.get("log_tail") or ""),
+                            log_tail=str(body.get("log_tail") or ""), failure_class=str(body.get("failure_class") or ""),
+                            exit_code=_parse_int(body["exit_code"], "exit_code", minimum=0) if body.get("exit_code") not in (None, "") else None,
                         )
                     elif verb == "reroute":
                         res = self.server.store.reroute_task(
@@ -998,7 +1002,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     last_action=str(body.get("last_action") or ""),
                     mem_avail_mb=_parse_int(body["mem_avail_mb"], "mem_avail_mb", minimum=0) if body.get("mem_avail_mb") not in (None, "") else None,
                     version=str(body.get("version") or ""),
-                    agent_type=str(body.get("agent_type") or "cli"),
+                    agent_type=str(body.get("agent_type") or "cli"), is_admin=is_admin,
                     **routing_mod.extract_heartbeat_kwargs(body),
                 )
                 self._send_json(HTTPStatus.OK, {"worker": worker})

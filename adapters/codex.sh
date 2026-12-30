@@ -6,9 +6,12 @@ set -euo pipefail
 
 ADAPTER_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")" && pwd)"
 source "$ADAPTER_DIR/../scripts/adapter-timeout.sh"
+source "$ADAPTER_DIR/../scripts/adapter-auth.sh"
 resolve_adapter_timeout "codex"
 
 CODEX_BIN="$(command -v codex || echo "codex")"
+if [[ "${1:-}" == "--auth-check" ]]; then adapter_check_auth "codex" "$CODEX_BIN"; exit $?; fi
+adapter_preflight_auth "codex" "$CODEX_BIN" || exit $?
 PROMPT="$(cat "$PROMPT_FILE")"
 
 EXTRA_FLAGS=()

@@ -381,6 +381,7 @@ class TestV010SwarmsSecurityWorktree(unittest.TestCase):
                 "PATH": f"{fake_bin}:/usr/bin:/bin", "PROMPT_FILE": str(prompt_file), "CARD_ID": "t_ad1",
                 "CARD_PRIORITY": "2", "CARD_TIER": "notify", "RUN_LOG": str(run_log),
                 "EFFECTIVE_MODEL_TIER": "deep", "CARD_THINKING_LEVEL": "high",
+                "ADAPTER_AUTH_CHECK": "0",
             })
 
             rg = subprocess.run(["bash", str(REPO_DIR / "adapters/grok.sh")], env=dict(ad_env, GROK_MODEL_DEEP="grok-deep-test", GROK_SKIP_PERMISSIONS="1"), capture_output=True, text=True, check=False)

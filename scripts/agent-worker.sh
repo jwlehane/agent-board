@@ -30,6 +30,7 @@ WORKER_BOARD_TOKEN="${AGENT_BOARD_TOKEN:-}"
 unset AGENT_BOARD_TOKEN
 source "$REPO_DIR/scripts/worker-worktree.sh"
 source "$REPO_DIR/scripts/worker-sandbox.sh"
+source "$REPO_DIR/scripts/worker-auth-telemetry.sh"
 CFG_FILE="${AGENT_BOARD_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/agent-board/worker.json}"
 FORCE_ENROLL=0
 ENROLL_WAIT_SEC="${AGENT_BOARD_ENROLL_WAIT:-300}"
@@ -137,112 +138,7 @@ if ! flock -n 200; then
   exit 0
 fi
 
-get_mem_avail_mb() {
-  awk '/MemAvailable/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo "2048"
-}
-
-collect_host_telemetry() {
-  REPO_DIR="$REPO_DIR" "$PYTHON_BIN" - << 'PYEOF'
-import json, os, re, shutil
-from pathlib import Path
-from urllib.request import urlopen
-
-meta = {"supports_install_v1": True}
-meta["cgroup_version"] = 2 if Path("/sys/fs/cgroup/cgroup.controllers").is_file() else 1
-try:
-    init_py = Path(os.environ.get("REPO_DIR", ".")).joinpath("board/__init__.py")
-    mv = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', init_py.read_text(encoding="utf-8"))
-    if mv:
-        meta["worker_version"] = mv.group(1)
-except OSError:
-    pass
-
-swap_mb = 0
-try:
-    for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace").splitlines():
-        if line.startswith("SwapTotal:"):
-            parts = line.split()
-            if len(parts) >= 2 and parts[1].isdigit():
-                swap_mb = int(parts[1]) // 1024
-            break
-except OSError:
-    pass
-meta["swap_total_mb"] = swap_mb
-
-heap_mb = None
-node_opts = os.environ.get("NODE_OPTIONS", "")
-m = re.search(r"--max-old-space-size=(\d+)", node_opts)
-if m:
-    heap_mb = int(m.group(1))
-elif (os.environ.get("AGY_HEAP_CAP_MB") or "").isdigit():
-    heap_mb = int(os.environ["AGY_HEAP_CAP_MB"])
-
-agy_bin = ""
-if shutil.which("agy-headless"):
-    agy_bin = "agy-headless"
-elif shutil.which("agy"):
-    agy_bin = "agy"
-if agy_bin:
-    meta["agy_bin"] = agy_bin
-
-defer_reason = ""
-avmc_url = os.environ.get("AVMC_STATUS_URL", "http://127.0.0.1:8765/api/status").strip()
-enforce = os.environ.get("AVMC_ADMISSION_ENFORCE", "1") != "0"
-if avmc_url and avmc_url.lower() not in ("0", "off", "false", "none"):
-    try:
-        with urlopen(avmc_url, timeout=1) as resp:
-            if resp.status == 200:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
-                if isinstance(data, dict):
-                    prof = data.get("system_profile") or {}
-                    rec = prof.get("recommended") or {}
-                    eff = prof.get("effective") or {}
-                    if rec.get("tier"):
-                        meta["avmc_tier"] = str(rec["tier"])
-                    if heap_mb is None and isinstance(eff.get("heap_cap_mb"), int):
-                        heap_mb = eff["heap_cap_mb"]
-                    iss_sum = data.get("issues_summary") or {}
-                    if isinstance(iss_sum.get("open_count"), int):
-                        meta["avmc_open_issues"] = iss_sum["open_count"]
-                    if enforce:
-                        for iss in data.get("issues") or []:
-                            if (
-                                isinstance(iss, dict)
-                                and iss.get("status") == "open"
-                                and iss.get("severity") == "danger"
-                                and iss.get("fingerprint") in ("live:ram_pressure", "live:disk_pressure")
-                            ):
-                                defer_reason = str(iss.get("title") or iss.get("fingerprint"))
-                                break
-    except Exception:
-        pass
-
-if heap_mb is not None:
-    meta["node_heap_cap_mb"] = heap_mb
-
-print(json.dumps({"meta": meta, "defer_reason": defer_reason}))
-PYEOF
-}
-
-refresh_telemetry() {
-  MEM_MB="$(get_mem_avail_mb)"
-  TELEMETRY_JSON="$(collect_host_telemetry 2>/dev/null || echo '{"meta":{},"defer_reason":""}')"
-  WORKER_META_JSON="{}"
-  AVMC_DEFER_REASON=""
-  eval "$("$PYTHON_BIN" -c 'import json,shlex,sys
-d=json.loads(sys.stdin.read() or "{}")
-print("WORKER_META_JSON=" + shlex.quote(json.dumps(d.get("meta") or {})))
-print("AVMC_DEFER_REASON=" + shlex.quote(str(d.get("defer_reason") or "")))' <<< "$TELEMETRY_JSON" 2>/dev/null || true)"
-}
 refresh_telemetry
-
-run_board_cli() {
-  if [[ -n "${WORKER_BOARD_TOKEN:-}" ]]; then
-    AGENT_BOARD_TOKEN="$WORKER_BOARD_TOKEN" "$REAL_BOARD_CLI" "$@"
-  else
-    "$REAL_BOARD_CLI" "$@"
-  fi
-}
 
 BASE_PATH="$PATH"
 # 0. Zero-token auto-enrollment when no board token/URL is configured yet
@@ -261,7 +157,7 @@ if [[ "$FORCE_ENROLL" -eq 1 ]] || { [[ "$AUTO_ENROLL" != "0" ]] && [[ -z "${AGEN
     fi
     load_worker_json 1
   else
-    ENROLL_OUT="$(run_board_cli "${ENROLL_GLOBAL[@]}" --json enroll "${ENROLL_ARGS[@]}" --once 2>/dev/null || echo '{}')"
+    ENROLL_OUT="$(run_board_cli_json "${ENROLL_GLOBAL[@]}" --json enroll "${ENROLL_ARGS[@]}" --once)"
     ENROLL_STATUS="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("status",""))' <<< "$ENROLL_OUT" 2>/dev/null || echo "")"
     if [[ "$ENROLL_STATUS" == "approved" ]]; then
       echo "[$(date -Iseconds)] Worker '${WORKER_ID}' enrolled via board approval. Reloading config."
@@ -282,10 +178,12 @@ fi
 
 send_heartbeat() {
   local st="$1"; shift
-  run_board_cli --json worker-heartbeat \
+  local def_val="${HB_DEFER_REASON:-}"
+  [[ "$st" == "running" ]] && def_val=""
+  run_board_cli_json --json worker-heartbeat \
     --worker-id "$WORKER_ID" --hostname "$HOST_SHORT" --harness "$WORKER_HARNESS" \
     --roles "$WORKER_ROLES" --fallbacks "$WORKER_FALLBACKS" --supports-install-v1 \
-    --status "$st" --mem-avail-mb "${MEM_MB:-$(get_mem_avail_mb)}" --meta-json "$WORKER_META_JSON" "$@" 2>/dev/null || echo "{}"
+    --status "$st" --defer-reason "$def_val" --mem-avail-mb "${MEM_MB:-$(get_mem_avail_mb)}" --meta-json "$WORKER_META_JSON" "$@"
 }
 
 stop_heartbeat() {
@@ -304,11 +202,13 @@ case "${WORKER_AUTO_UPDATE:-0}" in
     ;;
 esac
 
-# 1. Worker heartbeat & remote config sync (pause / role updates)
+# 1. Worker heartbeat & remote config sync (pause / role updates / auth state)
 HB_OUT="$(send_heartbeat idle)"
 
 PAUSED="0" SERVER_ROLES="" HB_HARNESS_ADAPTER="" HB_DEFAULT_CMD=""
-eval "$("$PYTHON_BIN" -c 'import json,os,shlex,sys
+SERVER_AUTH_STATE="ok" AUTH_RECHECK_REQUESTED="0" AUTH_RECHECK_RETRY_AFTER="0"
+_parse_hb_out() {
+  eval "$("$PYTHON_BIN" -c 'import json,os,shlex,sys
 d=json.loads(sys.stdin.read() or "{}")
 r=d.get("roles") or []; fb=d.get("fallbacks") or []
 pm=d.get("pull_mode") or "auto"
@@ -316,7 +216,12 @@ blocked=bool(d.get("paused") or d.get("paused_for_claims") or pm=="maintenance_o
 print("PAUSED=" + shlex.quote("1" if blocked else "0"))
 print("SERVER_ROLES=" + shlex.quote(",".join(r + [x for x in fb if x not in r])))
 print("HB_HARNESS_ADAPTER=" + shlex.quote((d.get("harness_adapter") or "").strip()))
-print("HB_DEFAULT_CMD=" + shlex.quote((d.get("harness_default_cmd") or "").strip()))' <<< "$HB_OUT" 2>/dev/null || true)"
+print("HB_DEFAULT_CMD=" + shlex.quote((d.get("harness_default_cmd") or "").strip()))
+print("SERVER_AUTH_STATE=" + shlex.quote(str(d.get("auth_state") or "ok")))
+print("AUTH_RECHECK_REQUESTED=" + shlex.quote("1" if d.get("auth_recheck_requested") else "0"))
+print("AUTH_RECHECK_RETRY_AFTER=" + shlex.quote(str(int(d.get("auth_recheck_retry_after_sec") or 0))))' <<< "$1" 2>/dev/null || true)"
+}
+_parse_hb_out "$HB_OUT"
 if [[ "$PAUSED" == "1" ]]; then
   echo "[$(date -Iseconds)] Worker '${WORKER_ID}' is paused from board UI. Skipping claim."
   exit 0
@@ -333,7 +238,7 @@ while (( CARDS_PROCESSED < WORKER_MAX_CARDS_PER_RUN )); do
   if (( CARDS_PROCESSED > 0 )); then
     refresh_telemetry
     HB_OUT="$(send_heartbeat idle)"
-    PAUSED="$("$PYTHON_BIN" -c 'import json,os,sys; d=json.loads(sys.stdin.read() or "{}"); pm=d.get("pull_mode") or "auto"; print("1" if (d.get("paused") or d.get("paused_for_claims") or pm=="maintenance_only" or (pm=="manual" and os.environ.get("WORKER_MANUAL_RUN")!="1")) else "0")' <<< "$HB_OUT" 2>/dev/null || echo "0")"
+    _parse_hb_out "$HB_OUT"
     if [[ "$PAUSED" == "1" ]]; then
       echo "[$(date -Iseconds)] Worker '${WORKER_ID}' paused mid-drain; stopping."
       exit 0
@@ -350,8 +255,14 @@ while (( CARDS_PROCESSED < WORKER_MAX_CARDS_PER_RUN )); do
     exit 0
   fi
 
+  # 2b. Zero-token local auth check before claiming (exit code 78, never greps transcripts)
+  resolve_worker_adapter
+  if ! worker_preclaim_auth_gate; then
+    exit 0
+  fi
+
   # 3. Atomic claim
-  CLAIM_JSON="$(run_board_cli --json next --roles "$CLAIM_ROLES" --harness "$WORKER_HARNESS" --worker-id "$WORKER_ID" --supports-install-v1 ${REVIEW_FLAG[@]+"${REVIEW_FLAG[@]}"} 2>/dev/null || echo "{}")"
+  CLAIM_JSON="$(run_board_cli_json --json next --roles "$CLAIM_ROLES" --harness "$WORKER_HARNESS" --worker-id "$WORKER_ID" --supports-install-v1 ${REVIEW_FLAG[@]+"${REVIEW_FLAG[@]}"})"
   CARD_ID=""
   CARD_ADMIN_GRANTED="0"
   CARD_ADMIN_POLICY_SOURCE="none"
@@ -437,15 +348,20 @@ if [[ "$CLAIM_KIND" != "review" && "${CARD_HAS_INSTALL:-0}" == "1" ]]; then
   set -e
   rm -f "$CLAIM_FILE"
   if [[ "$INSTALL_RC" -ne 0 ]]; then
-    INST_FINAL="$(run_board_cli --json show "$CARD_ID" 2>/dev/null || echo "{}")"
+    INST_FINAL="$(run_board_cli_json --json show "$CARD_ID")"
     INST_STATUS="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("task",{}).get("status",""))' <<< "$INST_FINAL" 2>/dev/null || echo "")"
     if [[ "$INST_STATUS" == "running" ]]; then
+      INST_TAIL="$(extract_redacted_log_tail "$RUN_LOG")"
       if [[ "$INSTALL_RC" -eq 30 ]]; then
-        run_board_cli block "$CARD_ID" ${RUN_ID:+--run-id "$RUN_ID"} --kind needs_input \
-          --reason "install_security_failed: pre-LLM installer exited ${INSTALL_RC} (S13)." >/dev/null 2>&1 || true
+        run_board_cli_action block "$CARD_ID" ${RUN_ID:+--run-id "$RUN_ID"} --kind needs_input \
+          --failure-class install_security_failed --exit-code "$INSTALL_RC" \
+          --reason "Pre-LLM installer rejected card for security (exit ${INSTALL_RC})." \
+          ${INST_TAIL:+--log-tail "$INST_TAIL"} || true
       else
-        run_board_cli block "$CARD_ID" ${RUN_ID:+--run-id "$RUN_ID"} --kind capability \
-          --reason "install_failed: pre-LLM installer exited ${INSTALL_RC} (S13)." >/dev/null 2>&1 || true
+        run_board_cli_action block "$CARD_ID" ${RUN_ID:+--run-id "$RUN_ID"} --kind capability \
+          --failure-class install_failed --exit-code "$INSTALL_RC" \
+          --reason "Pre-LLM installer failed (exit ${INSTALL_RC})." \
+          ${INST_TAIL:+--log-tail "$INST_TAIL"} || true
       fi
       INST_STATUS="blocked"
     fi
@@ -473,7 +389,7 @@ build_worker_prompt
     sleep "$HEARTBEAT_SEC" &
     SLEEP_PID=$!
     wait "$SLEEP_PID" 2>/dev/null || exit 0
-    run_board_cli heartbeat "$CARD_ID" ${RUN_ID:+--run-id "$RUN_ID"} >/dev/null 2>&1 || true
+    run_board_cli_action heartbeat "$CARD_ID" ${RUN_ID:+--run-id "$RUN_ID"} || true
     MEM_MB="$(get_mem_avail_mb)"
     send_heartbeat running --task-id "$CARD_ID" >/dev/null || true
   done
@@ -481,17 +397,7 @@ build_worker_prompt
 HB_PID=$!
 
 # 6. Execute harness adapter (close lock fd 200 so long-lived child processes never inherit flock)
-ADAPTER_NAME="$WORKER_HARNESS"
-if [[ "$ADAPTER_NAME" == "agy-headless" ]]; then
-  ADAPTER_NAME="agy"
-fi
-ADAPTER="$REPO_DIR/adapters/${ADAPTER_NAME}.sh"
-if [[ ! -x "$ADAPTER" && -n "$HB_HARNESS_ADAPTER" && -x "$REPO_DIR/adapters/${HB_HARNESS_ADAPTER}.sh" ]]; then
-  ADAPTER="$REPO_DIR/adapters/${HB_HARNESS_ADAPTER}.sh"
-fi
-if [[ ! -x "$ADAPTER" ]]; then
-  ADAPTER="$REPO_DIR/adapters/custom.sh"
-fi
+resolve_worker_adapter
 if [[ -z "${CUSTOM_AGENT_CMD:-}" && -n "$HB_DEFAULT_CMD" ]]; then
   export CUSTOM_AGENT_CMD="$HB_DEFAULT_CMD"
 fi
@@ -517,64 +423,61 @@ if [[ "$CLAIM_KIND" != "review" && "${CARD_ADMIN_GRANTED:-0}" == "1" ]]; then
 fi
 
 # 7. Dead-man's switch: inspect final task status on the board
-FINAL_JSON="$(run_board_cli --json show "$CARD_ID" 2>/dev/null || echo "{}")"
+FINAL_JSON="$(run_board_cli_json --json show "$CARD_ID")"
 FINAL_STATUS="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("task",{}).get("status",""))' <<< "$FINAL_JSON" 2>/dev/null || echo "")"
 FINAL_REVIEWER="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("task",{}).get("reviewer_worker") or "")' <<< "$FINAL_JSON" 2>/dev/null || echo "")"
 if [[ "$CLAIM_KIND" == "review" ]]; then
   if [[ "$FINAL_STATUS" == "review" && "$(printf '%s' "$FINAL_REVIEWER" | tr '[:upper:]' '[:lower:]')" == "$(printf '%s' "$WORKER_ID" | tr '[:upper:]' '[:lower:]')" ]]; then
-    if [[ "$ADAPTER_EXIT" -eq 124 ]]; then
+    if [[ "$ADAPTER_EXIT" -eq 78 ]]; then
+      REVIEW_RELEASE_MSG="Worker '${WORKER_ID}' (${WORKER_HARNESS}) requires sign-in (exit=78); released review."
+    elif [[ "$ADAPTER_EXIT" -eq 124 ]]; then
       REVIEW_RELEASE_MSG="Worker '${WORKER_ID}' (${WORKER_HARNESS}) timed out (exit=124) without a verdict."
     else
       REVIEW_RELEASE_MSG="Worker '${WORKER_ID}' (${WORKER_HARNESS}) exited (code ${ADAPTER_EXIT}) without a verdict."
     fi
     echo "[$(date -Iseconds)] Dead-man's switch: review of ${CARD_ID} left without a verdict (exit=${ADAPTER_EXIT}); releasing it."
-    run_board_cli review "$CARD_ID" ${RUN_ID:+--run-id "$RUN_ID"} --worker-id "$WORKER_ID" --harness "$WORKER_HARNESS" --release \
-      --notes "$REVIEW_RELEASE_MSG" >/dev/null 2>&1 || true
+    run_board_cli_action review "$CARD_ID" ${RUN_ID:+--run-id "$RUN_ID"} --worker-id "$WORKER_ID" --harness "$WORKER_HARNESS" --release \
+      --notes "$REVIEW_RELEASE_MSG" || true
     FINAL_STATUS="review (released)"
   fi
 elif [[ "$FINAL_STATUS" == "running" ]]; then
   echo "[$(date -Iseconds)] Dead-man's switch: ${CARD_ID} still running after exit=${ADAPTER_EXIT}; marking blocked (transient)."
-  if [[ "$ADAPTER_EXIT" -eq 124 ]]; then
-    DEADMAN_REASON="Worker '${WORKER_ID}' (${WORKER_HARNESS}) timed out (exit=124) without closing task."
-  else
-    DEADMAN_REASON="Worker '${WORKER_ID}' (${WORKER_HARNESS}) exited (code ${ADAPTER_EXIT}) without closing task."
-  fi
-  if [[ -s "$RUN_LOG" ]]; then
-    REDACTED_TAIL="$("$PYTHON_BIN" - "$RUN_LOG" << 'PYEOF' 2>/dev/null || true
-import re, sys
-from pathlib import Path
-try:
-    lines = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").splitlines()[-20:]
-except OSError:
-    lines = []
-text = "\n".join(lines).strip()
-if text:
-    text = re.sub(r"\b(ab[tor]_[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9_]{10,}|sk-[A-Za-z0-9_-]{10,}|AIza[0-9A-Za-z_-]{10,})\b", "[REDACTED]", text)
-    text = re.sub(r"(\bBearer\s+)[^\s'\"]+", r"\1[REDACTED]", text, flags=re.IGNORECASE)
-    text = re.sub(r"((?:[A-Za-z0-9_]*_)?(?:TOKEN|API_KEY|SECRET_KEY|ACCESS_KEY|SECRET|PASSWORD|PASSWD)=)[^\s'\"]+", r"\1[REDACTED]", text, flags=re.IGNORECASE)
-    text = re.sub(r"(--[A-Za-z0-9_-]*(?:token|api-key|secret|password)(?:=|\s+))[^\s'\"]+", r"\1[REDACTED]", text, flags=re.IGNORECASE)
-    print(text[-1500:])
-PYEOF
-)"
-    if [[ -n "$REDACTED_TAIL" ]]; then
-      DEADMAN_REASON="${DEADMAN_REASON}"$'\n\n'"Last log lines (redacted):"$'\n'"${REDACTED_TAIL}"
-    fi
-  else
+  DEADMAN_FC=""
+  case "$ADAPTER_EXIT" in
+    78) DEADMAN_FC="auth_required"; DEADMAN_REASON="Worker '${WORKER_ID}' (${WORKER_HARNESS}) requires sign-in (exit=78)." ;;
+    124) DEADMAN_FC="timeout"; DEADMAN_REASON="Worker '${WORKER_ID}' (${WORKER_HARNESS}) timed out (exit=124) without closing task." ;;
+    137) DEADMAN_FC="oom"; DEADMAN_REASON="Worker '${WORKER_ID}' (${WORKER_HARNESS}) was killed (exit=137) without closing task." ;;
+    0) DEADMAN_FC="agent_quit"; DEADMAN_REASON="Worker '${WORKER_ID}' (${WORKER_HARNESS}) exited (code 0) without closing task." ;;
+    *) DEADMAN_REASON="Worker '${WORKER_ID}' (${WORKER_HARNESS}) exited (code ${ADAPTER_EXIT}) without closing task." ;;
+  esac
+  DEADMAN_LOG_TAIL="$(extract_redacted_log_tail "$RUN_LOG")"
+  if [[ -z "$DEADMAN_LOG_TAIL" ]]; then
     case "$ADAPTER_EXIT" in
+      78) DIAG_HINT="harness sign-in required (exit=78)" ;;
       124) DIAG_HINT="adapter timed out (exit=124)" ;;
       137) DIAG_HINT="killed by SIGKILL/OOM (exit=137)" ;;
       143) DIAG_HINT="terminated by SIGTERM (exit=143)" ;;
       *) DIAG_HINT="exit_code=${ADAPTER_EXIT}" ;;
     esac
-    DEADMAN_REASON="${DEADMAN_REASON}"$'\n\n'"Diagnostics: run log was empty (${DIAG_HINT}, adapter=${ADAPTER:-unknown}, harness=${WORKER_HARNESS})."
+    DEADMAN_LOG_TAIL="Diagnostics: run log was empty (${DIAG_HINT}, adapter=${ADAPTER:-unknown}, harness=${WORKER_HARNESS})."
   fi
-  run_board_cli block "$CARD_ID" ${RUN_ID:+--run-id "$RUN_ID"} \
-    --kind transient \
-    --reason "$DEADMAN_REASON" >/dev/null 2>&1 || true
+  BLK_ARGS=(block "$CARD_ID")
+  [[ -n "${RUN_ID:-}" ]] && BLK_ARGS+=(--run-id "$RUN_ID")
+  BLK_ARGS+=(--kind transient --reason "$DEADMAN_REASON" --exit-code "$ADAPTER_EXIT")
+  [[ -n "$DEADMAN_FC" ]] && BLK_ARGS+=(--failure-class "$DEADMAN_FC")
+  [[ -n "$DEADMAN_LOG_TAIL" ]] && BLK_ARGS+=(--log-tail "$DEADMAN_LOG_TAIL")
+  run_board_cli_action "${BLK_ARGS[@]}" || true
   FINAL_STATUS="blocked"
 fi
 
 MEM_MB="$(get_mem_avail_mb)"
+if [[ "$ADAPTER_EXIT" -eq 78 ]]; then
+  worker_record_auth_check_ts
+  send_heartbeat idle --auth-state needs_signin --last-action "Harness auth required (exit=78) on ${CARD_ID}" >/dev/null || true
+  teardown_run_scratch
+  teardown_card_worktree
+  break
+fi
 send_heartbeat idle --last-action "Finished ${CARD_ID} -> ${FINAL_STATUS:-unknown}" >/dev/null || true
 
   teardown_run_scratch

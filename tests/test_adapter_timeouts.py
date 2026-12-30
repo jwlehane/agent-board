@@ -45,6 +45,7 @@ def _clean_adapter_env(fake_bin: Path, prompt_file: Path, run_log: Path | None =
     env["PATH"] = f"{fake_bin}:/usr/bin:/bin"
     env["PROMPT_FILE"] = str(prompt_file)
     env["CARD_ID"] = "t_timeout_test"
+    env["ADAPTER_AUTH_CHECK"] = "0"
     if run_log is not None:
         env["RUN_LOG"] = str(run_log)
     return env
@@ -413,13 +414,16 @@ class TestAdapterTimeouts(unittest.TestCase):
                     env=env, capture_output=True, text=True, timeout=15, check=False,
                 )
                 self.assertEqual(r_build.returncode, 0, r_build.stderr)
-                b_after = store.get_task_detail(build_card["id"])["task"]
+                b_detail = store.get_task_detail(build_card["id"])
+                b_after = b_detail["task"]
                 self.assertEqual(b_after["status"], "blocked")
                 self.assertEqual(b_after["block_kind"], "transient")
+                self.assertEqual(b_after["failure_class"], "timeout")
                 reason = b_after["block_reason"]
                 self.assertIn("timed out", reason.lower())
                 self.assertIn("124", reason)
-                self.assertIn("starting-long-job", reason)
+                self.assertNotIn("starting-long-job", reason)
+                self.assertIn("starting-long-job", b_detail["runs"][0]["notes"])
 
                 # Pair-review timeout releases the review slot with explicit timeout note
                 pair_card = store.create_task("Pair card for review timeout", role="general", tier="pair", priority=2)
