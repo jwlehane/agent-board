@@ -325,6 +325,35 @@ class CatalogStoreMixin:
             finally:
                 conn.close()
 
+    def expand_role_aliases(self, roles: List[str]) -> List[str]:
+        """Expand roles bidirectionally to include each matching lane's canonical name and aliases."""
+        cleaned = [str(r).strip() for r in roles if str(r).strip()]
+        if not cleaned or "*" in cleaned:
+            return cleaned
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute("SELECT name, aliases_json FROM lanes").fetchall()
+            finally:
+                conn.close()
+        out: List[str] = list(dict.fromkeys(cleaned))
+        seen = {r.lower() for r in out}
+        for r in cleaned:
+            low = r.lower()
+            for row in rows:
+                name = str(row["name"] or "").strip()
+                try:
+                    aliases = [str(a).strip() for a in json.loads(row["aliases_json"] or "[]") if str(a).strip()]
+                except ValueError:
+                    aliases = []
+                family = [name] + aliases
+                if any(f.lower() == low for f in family if f):
+                    for member in family:
+                        if member and member.lower() not in seen:
+                            seen.add(member.lower())
+                            out.append(member)
+        return out
+
     def delete_lane(self, name: str) -> Dict[str, Any]:
         from board.store import BoardError
 

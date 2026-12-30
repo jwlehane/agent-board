@@ -125,6 +125,11 @@ class ReviewsStoreMixin:
         from board.store import token_principal
 
         tid = row["id"]
+        conn.execute(
+            "UPDATE runs SET ended_at=?, outcome='superseded' "
+            "WHERE task_id=? AND ended_at IS NULL AND lower(COALESCE(notes, ''))='review'",
+            (now, tid),
+        )
         cur = conn.execute(
             "INSERT INTO runs(task_id, worker_id, harness, started_at, heartbeat_at, notes) VALUES (?, ?, ?, ?, ?, 'review')",
             (tid, worker_id, harness, now, now),
@@ -196,6 +201,10 @@ class ReviewsStoreMixin:
                 holder = (row["reviewer_worker"] or "").strip()
                 if holder and holder.lower() != worker.lower():
                     raise BoardError(f"Task '{task_id}' is being reviewed by '{holder}'.", 409)
+                if run_id is not None:
+                    self._verify_run_ownership_conn(
+                        conn, row, run_id=run_id, worker_id=worker, is_review_slot=True
+                    )
 
                 def _end_run(outcome: str) -> None:
                     if run_id is not None:
@@ -205,7 +214,8 @@ class ReviewsStoreMixin:
                         )
                     elif holder:
                         conn.execute(
-                            "UPDATE runs SET ended_at=?, outcome=?, notes=? WHERE task_id=? AND worker_id=? AND ended_at IS NULL",
+                            "UPDATE runs SET ended_at=?, outcome=?, notes=? "
+                            "WHERE task_id=? AND worker_id=? AND ended_at IS NULL AND lower(COALESCE(notes, ''))='review'",
                             (now, outcome, notes[:300], task_id, holder),
                         )
 

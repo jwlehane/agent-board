@@ -70,16 +70,9 @@ from board.security import SlidingRateLimiter, record_audit_event
 from board.webhooks import register_board_context, unregister_board_context
 from board.store import BoardError, BoardStore, default_archive_days, default_db_path
 from board.tokens import (
-    authorized_for_role,
-    authorized_to_read,
-    can_approve_role,
-    default_tokens_path,
-    is_advisor,
-    is_human,
-    list_tokens,
-    reads_all_lanes,
-    redeem_invite,
-    update_token,
+    allowed_roles_for_read, authorized_for_role, authorized_for_task_action, authorized_to_read,
+    can_approve_role, default_tokens_path, is_advisor, is_human, list_tokens, reads_all_lanes,
+    redeem_invite, update_token,
 )
 from board.updater import check_for_update
 
@@ -163,6 +156,8 @@ class AgentBoardServer(ThreadingHTTPServer):
         allow_remote_enroll: bool = False,
         discovery_port: int = 0,
         scheduler_interval_sec: float = 60.0,
+        stale_days: Optional[int] = None,
+        stale_sweep_interval_sec: Optional[int] = None,
     ):
         super().__init__(server_address, BoardHTTPHandler)
         self.store = store
@@ -191,20 +186,20 @@ class AgentBoardServer(ThreadingHTTPServer):
         register_board_context(store.db_path, board_url=self.public_url, board_name=self.board_name)
         self._scheduler_stop = threading.Event()
         self._scheduler_thread: Optional[threading.Thread] = None
+        self.stale_days, self.stale_sweep_interval_sec = stale_days, stale_sweep_interval_sec
         if scheduler_interval_sec and float(scheduler_interval_sec) > 0:
-            interval = float(scheduler_interval_sec)
-
+            interval, steps = float(scheduler_interval_sec), (
+                self.schedules.tick_due_schedules,
+                lambda: self.store.tick_stale_expiry(stale_days=self.stale_days, interval_sec=self.stale_sweep_interval_sec),
+                lambda: self.notifications.tick_stale_alerts(board_url=self.public_url, board_name=self.board_name),
+            )
             def _sched_loop() -> None:
                 while not self._scheduler_stop.wait(interval):
-                    try:
-                        self.schedules.tick_due_schedules()
-                    except Exception:
-                        pass
-                    try:
-                        self.notifications.tick_stale_alerts(board_url=self.public_url, board_name=self.board_name)
-                    except Exception:
-                        pass
-
+                    for step in steps:
+                        try:
+                            step()
+                        except Exception:
+                            pass
             self._scheduler_thread = threading.Thread(target=_sched_loop, name="agent-board-scheduler", daemon=True)
             self._scheduler_thread.start()
         self.beacon: Optional[DiscoveryBeacon] = None
@@ -449,7 +444,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 if not ident:
                     return
                 hours = _parse_int(qs["hours"], "hours", minimum=1) if "hours" in qs else 24
-                allowed = None if reads_all_lanes(ident) else list(ident.get("roles") or [])
+                allowed = allowed_roles_for_read(ident, expand_roles=self.server.store.expand_role_aliases)
                 self._send_json(HTTPStatus.OK, self.server.store.standup_summary(hours=hours, allowed_roles=allowed, workspace=qs.get("workspace")))
                 return
 
@@ -457,7 +452,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 ident = self._require_auth(allow_local_ui=True)
                 if not ident:
                     return
-                allowed = None if reads_all_lanes(ident) else list(ident.get("roles") or [])
+                allowed = allowed_roles_for_read(ident, expand_roles=self.server.store.expand_role_aliases)
                 visible = _parse_int(qs["visible"], "visible", minimum=1, maximum=50) if "visible" in qs else 5
                 toks = list_tokens(self.server.tokens_path)
                 self._send_json(HTTPStatus.OK, self.server.store.today(allowed_roles=allowed, visible=visible, active_tokens=toks, workspace=qs.get("workspace", ""), identity=ident))
@@ -468,11 +463,9 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 if not ident:
                     return
                 req_role = qs.get("role")
-                if req_role:
-                    resolved_req_role = self.server.store.resolve_lane(req_role)
-                    if not (authorized_to_read(ident, req_role) or authorized_to_read(ident, resolved_req_role)):
-                        raise BoardError(f"Token not authorized for role '{req_role}'.", 403)
-                allowed = None if reads_all_lanes(ident) else list(ident.get("roles") or [])
+                if req_role and not authorized_to_read(ident, req_role, resolve_lane=self.server.store.resolve_lane):
+                    raise BoardError(f"Token not authorized for role '{req_role}'.", 403)
+                allowed = allowed_roles_for_read(ident, expand_roles=self.server.store.expand_role_aliases)
                 limit = _parse_int(qs["limit"], "limit", minimum=1) if "limit" in qs else 200
                 include_archived = _parse_bool(qs["include_archived"], "include_archived") if "include_archived" in qs else False
                 tasks = self.server.store.list_tasks(
@@ -493,9 +486,9 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     if not ident:
                         return
                     task_id = unquote(parts[2])
-                    allowed = None if reads_all_lanes(ident) else list(ident.get("roles") or [])
+                    allowed = allowed_roles_for_read(ident, expand_roles=self.server.store.expand_role_aliases)
                     detail = self.server.store.get_task_detail(task_id, allowed_roles=allowed)
-                    if not authorized_to_read(ident, detail["task"]["role"]):
+                    if not authorized_for_task_action(ident, detail["task"], "read", resolve_lane=self.server.store.resolve_lane):
                         raise BoardError("Token not authorized for this task's role.", 403)
                     self._send_json(HTTPStatus.OK, detail)
                     return
@@ -572,25 +565,26 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
         self, ident: Dict[str, Any], body: Dict[str, Any], author: str, parent_id: Optional[str] = None
     ) -> None:
         pid = parent_id if parent_id is not None else (str(body.get("parent_id") or "").strip() or None)
+        resolve_fn = self.server.store.resolve_lane
         if pid:
             parent_role = self.server.store.get_task_detail(pid)["task"]["role"]
-            if not authorized_for_role(ident, parent_role):
+            if not authorized_for_role(ident, parent_role, resolve_lane=resolve_fn):
                 raise BoardError("Token not authorized for this parent task's role.", 403)
         else:
             parent_role = str(body.get("role") or ident.get("role") or "general")
-            if not (authorized_for_role(ident, parent_role) or authorized_for_role(ident, self.server.store.resolve_lane(parent_role))):
+            if not authorized_for_role(ident, parent_role, resolve_lane=resolve_fn):
                 raise BoardError(f"Token not authorized to spawn swarm in role '{parent_role}'.", 403)
         subtasks = body.get("subtasks")
         if isinstance(subtasks, list):
             for st in subtasks:
                 if isinstance(st, dict):
                     sr = str(st.get("role") or "").strip() or parent_role
-                    if not (authorized_for_role(ident, sr) or authorized_for_role(ident, self.server.store.resolve_lane(sr))):
+                    if not authorized_for_role(ident, sr, resolve_lane=resolve_fn):
                         raise BoardError(f"Token not authorized to create subtask in role '{sr}'.", 403)
         synthesis = body.get("synthesis")
         if isinstance(synthesis, dict):
             syn_r = str(synthesis.get("role") or "").strip() or parent_role
-            if not (authorized_for_role(ident, syn_r) or authorized_for_role(ident, self.server.store.resolve_lane(syn_r))):
+            if not authorized_for_role(ident, syn_r, resolve_lane=resolve_fn):
                 raise BoardError(f"Token not authorized to create synthesis task in role '{syn_r}'.", 403)
         prio = _parse_int(body["priority"], "priority") if "priority" in body and body["priority"] not in (None, "") else 3
         res = self.server.store.spawn_swarm(
@@ -790,8 +784,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
 
             if path == "/api/tasks":
                 role = str(body.get("role") or ident.get("role") or "general")
-                resolved_role = self.server.store.resolve_lane(role)
-                if not (authorized_for_role(ident, role) or authorized_for_role(ident, resolved_role)):
+                if not authorized_for_role(ident, role, resolve_lane=self.server.store.resolve_lane):
                     raise BoardError(f"Token not authorized to create tasks in role '{role}'.", 403)
                 priority = _parse_int(body["priority"], "priority") if "priority" in body else 1
                 task = self.server.store.create_task(
@@ -826,10 +819,8 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 else:
                     roles = ["*"] if is_admin else list(ident.get("roles") or ["general"])
                 for r in roles:
-                    if r != "*":
-                        resolved_r = self.server.store.resolve_lane(r)
-                        if not (authorized_for_role(ident, r) or authorized_for_role(ident, resolved_r)):
-                            raise BoardError(f"Token not authorized to claim role '{r}'.", 403)
+                    if r != "*" and not authorized_for_role(ident, r, resolve_lane=self.server.store.resolve_lane):
+                        raise BoardError(f"Token not authorized to claim role '{r}'.", 403)
                 lease_sec = _parse_int(body["lease_sec"], "lease_sec", minimum=1) if "lease_sec" in body else 900
                 include_reviews = _parse_bool(body["reviews"], "reviews") if "reviews" in body else False
                 card = self.server.store.claim_next(
@@ -866,14 +857,9 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                         self._handle_swarm_post(ident, body, author, parent_id=task_id)
                         return
                     detail = self.server.store.get_task_detail(task_id)
-                    # Commenting needs read access only (an advisor may comment); every other
-                    # verb needs the right to act in the card's lane.
-                    allowed_here = (
-                        authorized_to_read(ident, detail["task"]["role"])
-                        if verb == "comment"
-                        else authorized_for_role(ident, detail["task"]["role"])
-                    )
-                    if not allowed_here:
+                    # Commenting needs read access only; active claimers may work their claimed card.
+                    # Approve is governed by _require_human + can_approve_role below.
+                    if verb != "approve" and not authorized_for_task_action(ident, detail["task"], verb, resolve_lane=self.server.store.resolve_lane):
                         raise BoardError("Token not authorized for this task's role.", 403)
                     run_id = _parse_int(body["run_id"], "run_id", minimum=1) if body.get("run_id") not in (None, "") else None
 
@@ -953,7 +939,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     elif verb == "approve":
                         if not self._require_human(ident, "Approving a card"):
                             return
-                        if not can_approve_role(ident, detail["task"]["role"]):
+                        if not can_approve_role(ident, detail["task"]["role"], resolve_lane=self.server.store.resolve_lane):
                             self._send_json(HTTPStatus.FORBIDDEN, {"error": f"This human token is scoped to approver lanes {ident.get('approver_roles')} and cannot approve '{detail['task']['role']}'.", "needs_human_scope": True})
                             return
                         complete_if_review = _parse_bool(body["complete_if_review"], "complete_if_review") if "complete_if_review" in body else True
@@ -1316,14 +1302,13 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 task_id = unquote(parts[2])
                 detail = self.server.store.get_task_detail(task_id)
                 cur_role = detail["task"]["role"]
-                if not authorized_for_role(ident, cur_role):
+                if not authorized_for_role(ident, cur_role, resolve_lane=self.server.store.resolve_lane):
                     raise BoardError("Token not authorized for this task's role.", 403)
                 body = self._read_json()
                 author = ident.get("label") or ident.get("harness") or "agent"
                 if "role" in body and body["role"] is not None:
                     target_role = str(body["role"]).strip()
-                    resolved_target = self.server.store.resolve_lane(target_role)
-                    if not (authorized_for_role(ident, target_role) or authorized_for_role(ident, resolved_target)):
+                    if not authorized_for_role(ident, target_role, resolve_lane=self.server.store.resolve_lane):
                         raise BoardError(f"Token not authorized to move tasks into role '{target_role}'.", 403)
                 prio_val = _parse_int(body["priority"], "priority") if "priority" in body and body["priority"] not in (None, "") else None
                 res = self.server.store.update_task(
