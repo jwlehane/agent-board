@@ -16,7 +16,7 @@ Preview without making changes, or pin a specific version:
 
 ```bash
 bash scripts/bootstrap.sh --dry-run
-bash scripts/bootstrap.sh --version v1.3.0
+bash scripts/bootstrap.sh --version v1.4.0
 ```
 
 ### 2. Git Checkout (`agent-board update`)

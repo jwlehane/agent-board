@@ -203,7 +203,7 @@ class TestUpdatesAndDistributionV130(unittest.TestCase):
     def test_packaging_container_and_release_workflow_metadata(self) -> None:
         pyproject = tomllib.loads((REPO_DIR / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertEqual(pyproject["project"]["name"], "agent-board")
-        self.assertEqual(pyproject["project"]["version"], "1.3.0")
+        self.assertEqual(pyproject["project"]["version"], "1.4.0")
         self.assertEqual(pyproject["project"]["dependencies"], [])
         self.assertIn("agent-board", pyproject["project"]["scripts"])
         self.assertIn("agent-board-mcp", pyproject["project"]["scripts"])
