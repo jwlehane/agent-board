@@ -2,6 +2,29 @@
 
 All notable changes to `agent-board` are documented in this file.
 
+## v1.4.0 — 2026-12-31
+
+**Zero-theatre cross-agent collaboration, Calm Focus UI, Schema v18–v19 security foundation & HANDOFF-01 worker reliability:** delivers portable upstream dossiers and git patch proof across machines/vendors, introduces the 5-step oversight ladder (`review` — *Review Result*) and harness-agnostic `orchestrator` Lead tokens, hardens worker sandboxing and `S1`–`S14` security controls, adds pre-claim capability/ACL/auth/disk reliability guardrails, and ships the calm 4-tab Focus & Playbooks workflow UI.
+
+### Added
+- **Universal Upstream Dossiers & Portable Git Review Proof (`board/collaboration.py`, `board/schema_v19.py`, `scripts/worker-worktree.sh`, Migration 19):**
+  - Persists structured `result_summary` and `verification_summary` across both `complete` and `handoff` transitions, automatically injecting upstream outputs inside the untrusted-data prompt fence for downstream `depends_on` steps and MCP `claim_context`.
+  - Auto-captures `head_sha`, `changed_files`, `diff_stat`, and a 32 KiB secret-redacted `patch_snapshot` into `handoffs.evidence_json`; cross-machine pull-workers replay patches in detached worktrees without clobbering `branch_name`, and `pair` reviews reject empty rubber-stamp approvals.
+- **5-Step Oversight Ladder (`tier='review'`) & Lead Delegation (`board/lead_policy.py`, `board/playbook_guards.py`, `board/mcp_extra.py`):**
+  - Adds **`review` (*Review Result*)** between `pair` and `gate` (*Ask Before Starting*) so drafts, PRs, and research start immediately without pre-start friction and pause at `Focus` for one human decision on the finished output; `start_approved_by` prevents approved single-step `gate` cards from double-gating.
+  - Adds non-admin `orchestrator=True` Lead token capability plus MCP `board_playbook_save`, `board_lead_context`, and `board_task_heartbeat` while enforcing **Origin-Meet** policy boundaries, generation depth (`<= 3`), and root fan-out caps.
+- **Worker Reliability & Dispatch Guardrails — HANDOFF-01 Specs 1–4 (`board/reliability.py`, `board/reliability_routes.py`, `scripts/worker-health.sh`):**
+  - **Incomplete-Exit Quarantine:** Tracks repeated non-terminal adapter exits in `worker_card_quarantine`, automatically quarantining a `(worker_id, task_id)` pair after 3 strikes and surfacing `incomplete_exit_limit` after multi-worker exhaustion.
+  - **Capability & Token ACL Pre-Claim Filtering:** Filters `/api/tasks/next` against the caller's bearer token lane scope and declared worker `capabilities` versus task `required_capabilities`.
+  - **CLI Auth Preflight & Disk Space Gate:** Probes harness auth readiness before claiming (`auth_state`, exit-78 deferral without burning retry budget) and enforces `min_free_disk_mb` with optional `pre_claim_cleanup_hook`.
+- **Security & Autonomy Foundation (`board/migrations.py`, `board/installs.py`, `scripts/worker-sandbox.sh`, `scripts/adapter-timeout.sh`, Migration 18):**
+  - Adds `worker_profiles` (`pull_mode`, `cost_model`), `S1` origin trails, `S11` `bound_worker_id` & `run_id` lease ownership enforcement, `S12` `NoNewPrivileges` worker sandboxing, `S13` canonical full-card hash pre-LLM install gates, `S14` `needs_admin` audit trails, lane alias transforms, internal 10-day server stale-card sweeper, session names, and bounded process-group timeouts across all 8 adapters.
+- **Calm Focus & ScrollPulse-Inspired Workflow UI (`board/web/focus.css`, `board/web/workflow.css`, `board/web/decision-modal.js`, `board/web/playbook-editor.js`, `board/playbook_builtins.py`):**
+  - 4-destination top navigation (**`Focus`**, **`Playbooks`**, **`All Work`**, **`Team & Settings`**) with stepped Focus switcher, single-pane Team & Settings sub-tabs, searchable Agent Type combobox, clear human approver team roster & one-time invite link UX, atomic feedback-preserving decision modal, and 8 built-in Starter Playbooks (including `first-handoff`).
+
+### Changed
+- Bumped PWA shell cache to `CACHE_VERSION = 16` in `board/web/sw.js`, precaching `/focus.css`, `/workflow.css`, `/decision-modal.js`, and `/playbook-editor.js`.
+
 ## v1.3.0 — 2026-12-25
 
 **Effortless updates, version drift visibility & zero-git distribution:** upgrades `update.sh` with WAL-safe SQLite backups, multi-unit discovery, `--tagged` releases, and automatic `/health`-checked rollback; replaces the external update pill with an in-app **"What's New"** modal; adds worker version drift badges + opt-in auto-update; and ships a one-line curl bootstrapper, Docker/Compose image, `pyproject.toml`, and GitHub Release asset workflow.
