@@ -208,15 +208,7 @@ def maybe_mark_auth_required_conn(
         )
         eff_wid = target_wid
         eff_harness = target_harness
-    return (
-        "worker.auth_required",
-        {
-            "worker_id": eff_wid,
-            "harness": eff_harness,
-            "task_id": str(task_row["id"]),
-            "reason": (reason or "sign-in required")[:200],
-        },
-    )
+    return ("worker.auth_required", {"worker_id": eff_wid, "harness": eff_harness, "task_id": str(task_row["id"]), "reason": (reason or "sign-in required")[:200]})
 
 
 def recheck_worker_auth_conn(
@@ -305,13 +297,7 @@ def recheck_worker_auth_conn(
     return {"ok": True, "worker": _fmt(), "cleared": True, "recheck_requested": False}, None, "worker.auth_recheck"
 
 
-def handle_worker_auth_route(
-    handler: Any,
-    method: str,
-    path: str,
-    _qs: Dict[str, Any],
-    ident: Dict[str, Any],
-) -> bool:
+def handle_worker_auth_route(handler: Any, method: str, path: str, _qs: Dict[str, Any], ident: Dict[str, Any]) -> bool:
     """Handle ``POST /api/workers/<id>/recheck``."""
     if method != "POST":
         return False
@@ -336,25 +322,34 @@ def handle_worker_auth_route(
     auth_ok = _parse_bool(body["auth_ok"], "auth_ok") if body.get("auth_ok") not in (None, "") else None
     auth_state = str(body["auth_state"]) if body.get("auth_state") not in (None, "") else None
     actor = str(ident.get("label") or ident.get("prefix") or ident.get("harness") or "worker")
-    res = handler.server.store.recheck_worker_auth(
-        worker_id,
-        is_admin=is_admin,
-        request_only=req_only,
-        auth_state=auth_state,
-        auth_ok=auth_ok,
-        actor=actor,
-    )
+    res = handler.server.store.recheck_worker_auth(worker_id, is_admin=is_admin, request_only=req_only, auth_state=auth_state, auth_ok=auth_ok, actor=actor)
     audit_action = str(res.pop("_audit_action", "worker.auth_recheck"))
-    record_audit_event(
-        handler.server.store,
-        action=audit_action,
-        actor=actor,
-        target=worker_id,
-        client_ip=handler._client_ip(),
-        detail={"cleared": bool(res.get("cleared")), "recheck_requested": bool(res.get("recheck_requested"))},
-    )
+    record_audit_event(handler.server.store, action=audit_action, actor=actor, target=worker_id, client_ip=handler._client_ip(), detail={"cleared": bool(res.get("cleared")), "recheck_requested": bool(res.get("recheck_requested"))})
     handler._send_json(HTTPStatus.OK, res)
     return True
+
+
+def filter_heartbeat_profile_updates(
+    existing_profile: Optional[Dict[str, Any]], *, cost_model: Optional[str] = None,
+    budget_pool_id: Optional[str] = None, board_access: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Allow heartbeats to seed new profiles or tighten existing safety floors only (Ref: GBK-96207d2e)."""
+    from board import profiles as profiles_mod
+
+    allowed: Dict[str, Any] = {}
+    if cost_model is not None:
+        norm_cost = profiles_mod.normalize_cost_model(cost_model)
+        if existing_profile is None or (str(existing_profile.get("cost_model") or "flat").strip().lower() == "flat" and norm_cost == "metered"):
+            allowed["cost_model"] = norm_cost
+    if budget_pool_id is not None:
+        norm_pool = str(budget_pool_id or "").strip()[:128]
+        if existing_profile is None or (not str(existing_profile.get("budget_pool_id") or "").strip() and norm_pool):
+            allowed["budget_pool_id"] = norm_pool
+    if board_access is not None:
+        norm_access = profiles_mod.normalize_board_access(board_access)
+        if existing_profile is None:
+            allowed["board_access"] = norm_access
+    return allowed
 
 
 def add_worker_auth_subparsers(sub: Any) -> None:
@@ -377,13 +372,7 @@ def run_worker_auth_cli(args: Any, client: Any, store: Any) -> int:
     if client is not None:
         res = client._req("POST", f"/api/workers/{quote(args.worker_id, safe='')}/recheck", payload)
     else:
-        res = store.recheck_worker_auth(
-            args.worker_id,
-            is_admin=True,
-            request_only=bool(payload.get("request_only")),
-            auth_ok=payload.get("auth_ok"),
-            actor="local-cli",
-        )
+        res = store.recheck_worker_auth(args.worker_id, is_admin=True, request_only=bool(payload.get("request_only")), auth_ok=payload.get("auth_ok"), actor="local-cli")
         res.pop("_audit_action", None)
     if args.as_json:
         print(json.dumps(res, indent=2))
