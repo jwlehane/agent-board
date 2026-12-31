@@ -18,7 +18,7 @@ import inspect
 import json
 from typing import Any, Callable, Dict, List, Optional
 
-from board import __version__, auth_guards, playbook_guards, routing as routing_mod
+from board import __version__, auth_guards, playbook_guards, reliability as rel_mod, routing as routing_mod
 from board.playbooks import PlaybookManager
 from board.profiles import origin_from_identity
 from board.security import record_audit_event
@@ -29,7 +29,7 @@ from board.workers_store import _UNSET
 ADVISOR_EXTRA_TOOLS = frozenset({"board_standup"})
 
 _SUGGEST_CARD_KEYS = (
-    "role", "required_capabilities", "min_size", "allow_metered", "priority",
+    "role", "requires", "required_capabilities", "min_size", "allow_metered", "priority",
     "assigned_harness", "assigned_worker", "excluded_workers", "needs_admin",
 )
 
@@ -82,11 +82,13 @@ MCP_EXTRA_TOOLS: List[Dict[str, Any]] = [
                 "pull_mode": {"type": "string", "enum": list(routing_mod.VALID_PULL_MODES)},
                 "roles": {"type": "array", "items": {"type": "string"}},
                 "fallbacks": {"type": "array", "items": {"type": "string"}},
+                "capabilities": {"type": "array", "items": {"type": "string"}},
                 "status": {"type": "string", "default": "idle"},
                 "current_task_id": {"type": "string"},
                 "last_action": {"type": "string"},
                 "next_look_at": {"type": "integer", "description": "Unix timestamp of next scheduled check."},
                 "defer_reason": {"type": "string", "enum": list(routing_mod.VALID_DEFER_REASONS)},
+                "degraded_reason": {"type": "string", "enum": list(rel_mod.VALID_DEGRADED_REASONS)},
                 "cost_model": {"type": "string", "enum": ["flat", "metered"]},
                 "budget_pool_id": {"type": "string"},
                 "board_access": {"type": "string", "enum": ["mcp", "cli", "none"]},
@@ -108,6 +110,7 @@ MCP_EXTRA_TOOLS: List[Dict[str, Any]] = [
                 "task_id": {"type": "string"},
                 "card": {"type": "object"},
                 "role": {"type": "string"},
+                "requires": {"type": "array", "items": {"type": "string"}},
                 "required_capabilities": {"type": "array", "items": {"type": "string"}},
                 "min_size": {"type": "string", "enum": ["", "light", "standard", "heavy"]},
                 "allow_metered": {"type": "boolean"},
@@ -233,7 +236,7 @@ def execute_mcp_claim_next(
     req_role = args.get("role")
     roles = [str(req_role)] if req_role else (["*"] if is_admin else list(identity.get("roles") or ["general"]))
     for r in roles:
-        if r != "*" and not authorized_for_role(identity, r, resolve_lane=store.resolve_lane):
+        if not authorized_for_role(identity, r, resolve_lane=store.resolve_lane):
             raise BoardError(f"Token not authorized to claim role '{r}'.", 403)
     wid = auth_guards.assert_bound_worker_id(identity, args.get("worker_id"), default=author)
     req_lease = mcp_int_fn(args["lease_sec"], 0, "lease_sec") if args.get("lease_sec") not in (None, "") else None
@@ -250,6 +253,8 @@ def execute_mcp_claim_next(
         bound_worker_id=auth_guards.get_bound_worker_id(identity),
         manual=bool(args.get("manual", False)),
         is_mcp=True, session_name=str(args.get("session_name") or ""),
+        token_allowed_roles=rel_mod.token_allowed_roles_for_identity(store, identity),
+        capabilities=args.get("capabilities"),
     )
     if not card:
         return {"claimed": False, "message": "No ready tasks available for your role(s)."}
@@ -473,6 +478,7 @@ def execute_extra_mcp_tool(
         role = detail["task"]["role"]
         if not is_admin and not authorized_for_role(identity, role, resolve_lane=store.resolve_lane):
             raise BoardError(f"Token not authorized to unblock tasks in lane '{role}'.", 403)
+        rel_mod.assert_can_unblock_task(store, identity, detail["task"])
         return store.unblock_or_requeue(tid, author=author, note=str(args.get("note") or ""))
 
     if name == "board_reroute":
@@ -523,6 +529,8 @@ def execute_extra_mcp_tool(
             else None
         )
         defer_reason: Any = _UNSET if "defer_reason" not in args else args["defer_reason"]
+        degraded_reason: Any = _UNSET if "degraded_reason" not in args else args["degraded_reason"]
+        capabilities: Any = _UNSET if "capabilities" not in args else args["capabilities"]
         meta_obj = args.get("meta")
         if meta_obj is not None and not isinstance(meta_obj, dict):
             raise BoardError("Worker meta must be a JSON object.", 400)
@@ -537,6 +545,7 @@ def execute_extra_mcp_tool(
             current_task_id=args.get("current_task_id"), last_action=str(args.get("last_action") or ""),
             version=str(args.get("version") or ""), agent_type=agent_type, meta=meta_obj,
             pull_mode=pull_mode, next_look_at=next_look_at, defer_reason=defer_reason,
+            degraded_reason=degraded_reason, capabilities=capabilities,
             cost_model=str(args["cost_model"]) if ("cost_model" in args and args["cost_model"] is not None) else None,
             budget_pool_id=str(args["budget_pool_id"]) if ("budget_pool_id" in args and args["budget_pool_id"] is not None) else None,
             board_access=board_access,

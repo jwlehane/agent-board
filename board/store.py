@@ -23,7 +23,7 @@ import json, os, re, secrets, sqlite3, threading, time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from board import admin_cards as admin_cards_mod, collaboration as collab_mod, deliverables as deliverables_mod, hygiene_and_reroute as hr_mod, installs as installs_mod, profiles as profiles_mod, routing as routing_mod, sessions as sessions_mod, today as today_mod, worker_auth as worker_auth_mod
+from board import admin_cards as admin_cards_mod, collaboration as collab_mod, deliverables as deliverables_mod, hygiene_and_reroute as hr_mod, installs as installs_mod, profiles as profiles_mod, reliability as rel_mod, routing as routing_mod, schema_v19, sessions as sessions_mod, today as today_mod, worker_auth as worker_auth_mod
 from board.catalog_store import CatalogStoreMixin
 from board.initiatives import build_initiative_progress_conn, detect_secret_input_risk, is_in_initiative, redact_comment_conn
 from board.install_routes import InstallsStoreMixin
@@ -53,7 +53,7 @@ REVIEW_VERDICTS = {
     "reject": "changes",
     "release": "release",
 }
-VALID_BLOCK_KINDS = frozenset({"dependency", "needs_input", "capability", "transient", "stale", "exhausted"})
+VALID_BLOCK_KINDS = frozenset({"dependency", "needs_input", "capability", "transient", "stale", "exhausted", "auth_blocked"})
 VALID_AGENT_TYPES = frozenset({"cli", "gui", "cloud"})
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 DEFAULT_LEASE_SEC = 900  # 15 minutes; extended by worker heartbeats
@@ -112,11 +112,12 @@ class BoardError(Exception):
         self.status_code = status_code
 
 
-class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersStoreMixin, MaintenanceStoreMixin, profiles_mod.ProfilesStoreMixin, InstallsStoreMixin, admin_cards_mod.AdminCardsStoreMixin):
-    def __init__(self, db_path: Path | str | None = None, archive_days: Optional[int] = None):
+class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersStoreMixin, MaintenanceStoreMixin, profiles_mod.ProfilesStoreMixin, InstallsStoreMixin, admin_cards_mod.AdminCardsStoreMixin, rel_mod.ReliabilityStoreMixin):
+    def __init__(self, db_path: Path | str | None = None, archive_days: Optional[int] = None, auto_unblock_on_comment: Optional[bool] = None):
         self.db_path = Path(db_path) if db_path else default_db_path()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.archive_days = default_archive_days() if archive_days is None else max(0, int(archive_days))
+        self.auto_unblock_on_comment = auto_unblock_on_comment
         self._lock = threading.RLock()
         self._init_db()
 
@@ -132,6 +133,17 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
     def _init_db(self) -> None:
         with self._lock:
             run_migrations(self.db_path, SCHEMA_PATH)
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                schema_v19.ensure_v19_columns_and_tables(conn)
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
 
     def _log_event(
         self,
@@ -401,7 +413,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
         model_tier: str = "auto",
         thinking_level: str = "auto",
         branch_name: str = "", workspace: str = "", remote_ref: str = "",
-        origin: str = "human", required_capabilities: Any = None, min_size: str = "",
+        origin: str = "human", required_capabilities: Any = None, requires: Any = None, min_size: str = "",
         allow_metered: bool = False, max_cost_usd: Any = None,
         install_request: Any = None, install_requested_by: str = "", install_requested_origin: str = "",
         needs_admin: Any = False, admin_requested_by: str = "", admin_requested_origin: str = "",
@@ -445,9 +457,13 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                 )
                 if inst:
                     canon_w = inst["target_worker"]
+                merged_req_caps = rel_mod.merge_card_requires(
+                    requires, required_capabilities,
+                    has_requires=(requires is not None), has_required_capabilities=(required_capabilities is not None),
+                )
                 p1 = profiles_mod.prepare_create_task_conn(
                     conn, task_id=task_id, role=resolved_role, parent_id=clean_parent_id, assigned_worker=canon_w,
-                    origin=origin, required_capabilities=required_capabilities, min_size=min_size,
+                    origin=origin, required_capabilities=merged_req_caps, min_size=min_size,
                     allow_metered=allow_metered, max_cost_usd=max_cost_usd,
                 )
                 tier = enforce_creation_policy_conn(
@@ -613,6 +629,8 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                 if not row:
                     raise BoardError(f"Task '{task_id}' not found.", 404)
                 task_dict = self._enrich_tasks(conn, [dict(row)])[0]
+                q_workers = rel_mod.list_task_quarantined_workers_conn(conn, task_id)
+                task_dict["quarantined_workers"] = [q["worker_id"] for q in q_workers]
                 comments = [dict(r) for r in conn.execute("SELECT * FROM comments WHERE task_id=? ORDER BY id ASC", (task_id,)).fetchall()]
                 runs = [dict(r) for r in conn.execute("SELECT * FROM runs WHERE task_id=? ORDER BY id DESC LIMIT 20", (task_id,)).fetchall()]
                 handoffs = [dict(r) for r in conn.execute("SELECT * FROM handoffs WHERE task_id=? ORDER BY id DESC", (task_id,)).fetchall()]
@@ -627,6 +645,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                     "runs": runs,
                     "handoffs": handoffs,
                     "dead_ends": dead_ends,
+                    "quarantines": q_workers,
                     "subtasks": list_subtasks_conn(conn, task_id),
                     "initiative": build_initiative_progress_conn(conn, task_id, allowed_roles=expanded_roles),
                     "secret_input_warning": detect_secret_input_risk(task_dict),
@@ -643,6 +662,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
         include_reviews: bool = False, principal: str = "",
         bound_worker_id: Optional[str] = None, supports_install_v1: bool = False,
         manual: bool = False, is_mcp: bool = False, session_name: str = "",
+        token_allowed_roles: Optional[List[str]] = None, capabilities: Any = None,
     ) -> Optional[Dict[str, Any]]:
         """Atomically claim the highest-priority ready task (or pair review when include_reviews=True)."""
         role_order = [r.strip() for r in roles if r and r.strip()] or ["general"]
@@ -652,6 +672,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
         claimer_worker = (worker_id or harness or "").strip().lower()
         ready_guards = (
             "AND COALESCE(created_by, '') != 'setup-wizard' "
+            "AND COALESCE(needs_input_locked, 0) = 0 "
             "AND (tier != 'gate' OR COALESCE(start_approved_by, approved_by) IS NOT NULL) "
             "AND (install_request_json IS NULL OR (install_approved_by IS NOT NULL AND install_approval_hash IS NOT NULL)) "
             "AND (COALESCE(needs_admin, 0) = 0 OR (admin_approval_state = 'approved' AND admin_approved_by IS NOT NULL AND admin_approval_hash IS NOT NULL)) "
@@ -680,39 +701,51 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                 seen_lanes: set[str] = set()
                 chosen = None
                 review_pick = None
-                if claimer_worker:
-                    direct_sql = "SELECT * FROM tasks WHERE status='ready' AND lower(COALESCE(assigned_worker, '')) = ? " + ready_guards + "ORDER BY priority DESC, created_at ASC"
-                    chosen = admin_cards_mod.pick_claimable_task_conn(
-                        conn, routing_mod.filter_claimable_rows_conn(conn, conn.execute(direct_sql, (claimer_worker, claimer_harness)).fetchall(), worker_id or harness, is_mcp=is_mcp, now=now), worker_id or harness,
-                        is_direct_pin=True, bound_worker_id=bound_worker_id, supports_install_v1=supports_install_v1,
-                        allowed_roles=role_order, board_id=installs_mod.resolve_board_id(self), now=now,
+                eff_wid = worker_id or harness
+                def _prefilter(raw_rows: List[sqlite3.Row], *, direct: bool, lane: str = "") -> List[sqlite3.Row]:
+                    cand = routing_mod.filter_claimable_rows_conn(conn, raw_rows, eff_wid, is_mcp=is_mcp, now=now)
+                    return rel_mod.filter_claimable_for_worker_conn(
+                        conn, cand, eff_wid, is_direct_pin=direct, token_allowed_roles=token_allowed_roles,
+                        bound_worker_id=bound_worker_id, principal=principal,
                     )
-                for rname in ([] if chosen else role_order):
-                    canon_lane = "*" if rname == "*" else self._resolve_lane_conn(conn, rname)
-                    if canon_lane.lower() in seen_lanes:
-                        continue
-                    seen_lanes.add(canon_lane.lower())
-                    if rname == "*":
-                        sql = "SELECT * FROM tasks WHERE status='ready' " + filters + order
-                        q_params: tuple[Any, ...] = (claimer_harness, claimer_worker)
-                    else:
-                        fam = [m.lower() for m in hr_mod.expand_role_family_conn(conn, [rname])]
-                        sql = f"SELECT * FROM tasks WHERE status='ready' AND LOWER(role) IN ({','.join('?' for _ in fam)}) " + filters + order
-                        q_params = (*fam, claimer_harness, claimer_worker)
-                    chosen = admin_cards_mod.pick_claimable_task_conn(
-                        conn, routing_mod.filter_claimable_rows_conn(conn, conn.execute(sql, q_params).fetchall(), worker_id or harness, is_mcp=is_mcp, now=now), worker_id or harness,
-                        is_direct_pin=False, claim_lane=canon_lane, bound_worker_id=bound_worker_id,
-                        supports_install_v1=supports_install_v1, allowed_roles=role_order,
-                        board_id=installs_mod.resolve_board_id(self), now=now,
-                    )
-                    if include_reviews:
-                        review_pick = self._next_review_conn(conn, canon_lane, claimer_worker, claimer_harness, principal, now)
-                        if review_pick is not None and (chosen is None or review_pick["priority"] >= chosen["priority"]):
-                            chosen = None
+
+                with rel_mod.bind_inline_claim_capabilities(conn, eff_wid, capabilities):
+                    if claimer_worker:
+                        direct_sql = "SELECT * FROM tasks WHERE status='ready' AND lower(COALESCE(assigned_worker, '')) = ? " + ready_guards + "ORDER BY priority DESC, created_at ASC"
+                        chosen = admin_cards_mod.pick_claimable_task_conn(
+                            conn, _prefilter(conn.execute(direct_sql, (claimer_worker, claimer_harness)).fetchall(), direct=True), eff_wid,
+                            is_direct_pin=True, bound_worker_id=bound_worker_id, supports_install_v1=supports_install_v1,
+                            allowed_roles=role_order, board_id=installs_mod.resolve_board_id(self), now=now,
+                        )
+                    for rname in ([] if chosen else role_order):
+                        canon_lane = "*" if rname == "*" else self._resolve_lane_conn(conn, rname)
+                        if canon_lane.lower() in seen_lanes:
+                            continue
+                        seen_lanes.add(canon_lane.lower())
+                        if rname == "*":
+                            sql = "SELECT * FROM tasks WHERE status='ready' " + filters + order
+                            q_params: tuple[Any, ...] = (claimer_harness, claimer_worker)
+                        else:
+                            fam = [m.lower() for m in hr_mod.expand_role_family_conn(conn, [rname])]
+                            sql = f"SELECT * FROM tasks WHERE status='ready' AND LOWER(role) IN ({','.join('?' for _ in fam)}) " + filters + order
+                            q_params = (*fam, claimer_harness, claimer_worker)
+                        chosen = admin_cards_mod.pick_claimable_task_conn(
+                            conn, _prefilter(conn.execute(sql, q_params).fetchall(), direct=False, lane=canon_lane), eff_wid,
+                            is_direct_pin=False, claim_lane=canon_lane, bound_worker_id=bound_worker_id,
+                            supports_install_v1=supports_install_v1, allowed_roles=role_order,
+                            board_id=installs_mod.resolve_board_id(self), now=now,
+                        )
+                        if include_reviews:
+                            review_pick = self._next_review_conn(
+                                conn, canon_lane, claimer_worker, claimer_harness, principal, now,
+                                token_allowed_roles=token_allowed_roles, worker_capabilities=capabilities,
+                            )
+                            if review_pick is not None and (chosen is None or review_pick["priority"] >= chosen["priority"]):
+                                chosen = None
+                                break
+                            review_pick = None
+                        if chosen:
                             break
-                        review_pick = None
-                    if chosen:
-                        break
 
                 if review_pick is not None:
                     return self._claim_review_conn(conn, review_pick, worker_id or harness, harness, principal, lease_exp, now, session_name=session_name)
@@ -896,16 +929,22 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
             finally:
                 conn.close()
 
-    def add_comment(self, task_id: str, author: str, body: str) -> Dict[str, Any]:
+    def add_comment(
+        self, task_id: str, author: str, body: str, *,
+        is_human_comment: bool = False, auto_unblock_on_comment: Optional[bool] = None,
+    ) -> Dict[str, Any]:
         body = hr_mod.strip_url_query_strings(body or "").strip()
         if not body:
             raise BoardError("Comment body is required.")
         now = int(time.time())
+        auto_en = rel_mod.auto_unblock_on_comment_enabled(auto_unblock_on_comment, store=self)
+        unblock_ev = None
         with self._lock:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
-                if not conn.execute("SELECT 1 FROM tasks WHERE id=?", (task_id,)).fetchone():
+                row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+                if not row:
                     raise BoardError(f"Task '{task_id}' not found.", 404)
                 cur = conn.execute(
                     "INSERT INTO comments(task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
@@ -913,13 +952,22 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                 )
                 conn.execute("UPDATE tasks SET updated_at=? WHERE id=?", (now, task_id))
                 self._log_event(conn, task_id, "commented", {"author": author})
+                unblocked, unblock_ev = rel_mod.maybe_auto_unblock_on_comment_conn(
+                    self, conn, row, author=author or "human",
+                    is_human_comment=is_human_comment, auto_unblock_enabled=auto_en, now=now,
+                )
                 conn.execute("COMMIT")
-                return {"id": int(cur.lastrowid), "task_id": task_id, "author": author, "body": body, "created_at": now}
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
             finally:
                 conn.close()
+        if unblock_ev is not None:
+            emit_event(unblock_ev[0], unblock_ev[1])
+        out: Dict[str, Any] = {"id": int(cur.lastrowid), "task_id": task_id, "author": author, "body": body, "created_at": now}
+        if unblocked:
+            out.update({"unblocked": True, "task_status": "ready"})
+        return out
 
     def redact_comment(
         self,
@@ -1176,11 +1224,12 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                     raise BoardError(f"Task '{task_id}' not found.", 404)
                 if run_id is not None or worker_id:
                     self._verify_run_ownership_conn(conn, row, run_id=run_id, worker_id=worker_id)
+                lock_val = 1 if kind == "needs_input" else int(row["needs_input_locked"] or 0 if "needs_input_locked" in row.keys() else 0)
                 conn.execute(
-                    "UPDATE tasks SET status='blocked', block_kind=?, block_reason=?, failure_class=?, lease_expires_at=NULL, "
+                    "UPDATE tasks SET status='blocked', block_kind=?, block_reason=?, failure_class=?, needs_input_locked=?, lease_expires_at=NULL, "
                     "reviewer_worker=NULL, reviewer_harness=NULL, reviewer_principal=NULL, review_lease_expires_at=NULL, "
                     "updated_at=?, status_changed_at=? WHERE id=?",
-                    (kind, reason_clean, eff_fc or None, now, now, task_id),
+                    (kind, reason_clean, eff_fc or None, lock_val, now, now, task_id),
                 )
                 conn.execute("INSERT INTO comments(task_id, author, body, created_at) VALUES (?, ?, ?, ?)", (task_id, author or "agent", comment_body, now))
                 if run_id is not None:
@@ -1238,7 +1287,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                     raise BoardError(f"Task '{task_id}' not found.", 404)
                 clear_exit_app = row["tier"] == "review" or (row["tier"] == "gate" and row["status"] == "review")
                 conn.execute(
-                    "UPDATE tasks SET status='ready', block_kind=NULL, block_reason=NULL, failure_class=NULL, lease_expires_at=NULL, "
+                    "UPDATE tasks SET status='ready', block_kind=NULL, block_reason=NULL, failure_class=NULL, needs_input_locked=0, lease_expires_at=NULL, "
                     "reviewer_worker=NULL, reviewer_harness=NULL, reviewer_principal=NULL, review_lease_expires_at=NULL, "
                     + ("approved_by=NULL, approved_at=NULL, " if clear_exit_app else "")
                     + "updated_at=?, status_changed_at=? WHERE id=?",
@@ -1685,6 +1734,10 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                     snapshots["cards"] = {"error": str(exc)}
 
                 try:
+                    qmap_today: Dict[str, int] = {}
+                    if profiles_mod._has_table(conn, "worker_card_quarantine"):
+                        for qr in conn.execute("SELECT lower(worker_id), COUNT(*) FROM worker_card_quarantine GROUP BY lower(worker_id)").fetchall():
+                            qmap_today[str(qr[0])] = int(qr[1] or 0)
                     workers_snap = [
                         {
                             "id": str(w["id"]),
@@ -1694,6 +1747,10 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                             "paused": bool(w["paused"]) or not routing_mod.worker_is_covering_conn(conn, w, now_ts, WORKER_OFFLINE_SEC),
                             "pull_mode": (w["pull_mode"] or "auto") if "pull_mode" in w.keys() else "auto",
                             "next_look_at": w["next_look_at"] if "next_look_at" in w.keys() else None,
+                            "defer_reason": (w["defer_reason"] or "") if "defer_reason" in w.keys() else "",
+                            "degraded_reason": (w["degraded_reason"] or "") if "degraded_reason" in w.keys() else "",
+                            "meta": routing_mod.parse_worker_meta(w),
+                            "quarantined_count": qmap_today.get(str(w["id"]).lower(), 0),
                         }
                         for w in conn.execute("SELECT * FROM workers").fetchall()
                     ]

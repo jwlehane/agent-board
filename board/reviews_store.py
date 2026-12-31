@@ -114,8 +114,13 @@ class ReviewsStoreMixin:
         harness: str,
         principal: str,
         now: int,
+        *,
+        token_allowed_roles: Optional[List[str]] = None,
+        worker_capabilities: Any = None,
     ) -> Optional[sqlite3.Row]:
         """The highest-priority pair card in ``lane`` waiting for a reviewer this agent may be."""
+        from board import profiles as profiles_mod, reliability as rel_mod
+
         base = (
             "SELECT * FROM tasks WHERE status='review' AND tier='pair' "
             "AND (COALESCE(reviewer_worker, '') = '' OR review_lease_expires_at IS NULL OR review_lease_expires_at < ?) "
@@ -125,11 +130,15 @@ class ReviewsStoreMixin:
             rows = conn.execute(base + order, (now,)).fetchall()
         else:
             rows = conn.execute(base + "AND role=? " + order, (now, lane)).fetchall()
+        eff_wid = worker_id or harness
         for r in rows:
+            if not rel_mod.is_card_authorized_for_token_conn(conn, r, token_allowed_roles=token_allowed_roles, is_direct_pin=False):
+                continue
+            if rel_mod.is_worker_quarantined_conn(conn, r, eff_wid, token_allowed_roles=token_allowed_roles, principal=principal):
+                continue
             if self._review_block_reason(r, worker_id, harness, principal) is None:
-                from board import profiles as profiles_mod
                 if profiles_mod.check_worker_task_eligibility_conn(
-                    conn, worker_id or harness, r, is_direct_pin=False, claim_lane=lane
+                    conn, eff_wid, r, is_direct_pin=False, claim_lane=lane, worker_capabilities=worker_capabilities
                 ) is None:
                     return r
         return None
@@ -383,9 +392,10 @@ class ReviewsStoreMixin:
                         f"Builder {builder} and reviewer {worker} did not agree after {review_round} review round(s). "
                         "A person needs to decide: approve it, or requeue it with guidance."
                     )
+                    lock_sql = ", needs_input_locked=1" if "needs_input_locked" in row.keys() else ""
                     conn.execute(
                         f"UPDATE tasks SET status='blocked', block_kind='needs_input', block_reason=?, review_round=?, "
-                        f"{clear_reviewer}, updated_at=?, status_changed_at=? WHERE id=?",
+                        f"{clear_reviewer}{lock_sql}, updated_at=?, status_changed_at=? WHERE id=?",
                         (block_reason, review_round, now, now, task_id),
                     )
                     self._log_event(

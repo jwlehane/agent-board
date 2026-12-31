@@ -36,6 +36,7 @@ class TestWorkerAndScripts(unittest.TestCase):
             REPO_DIR / "scripts/adapter-auth.sh",
             REPO_DIR / "scripts/adapter-session.sh",
             REPO_DIR / "scripts/worker-auth-telemetry.sh",
+            REPO_DIR / "scripts/worker-health.sh",
             REPO_DIR / "scripts/worker-worktree.sh",
             REPO_DIR / "scripts/worker-sandbox.sh",
             *sorted((REPO_DIR / "adapters").glob("*.sh")),

@@ -21,8 +21,9 @@ This file tracks current size baselines and soft ceilings so `agent-board` stays
 | `board/mcp.py` | 923 | 960 | OK (delegates extra tools to `board/mcp_extra.py`) |
 | `board/tokens.py` | 744 | 750 | Watch (`orchestrator` & `lead_persona` scopes) |
 | `board/installs.py` | 599 | 600 | Hard ceiling `< 600` |
+| `board/profiles.py` | 597 | 600 | OK (`card.requires` <-> `worker.capabilities` subset preflight) |
+| `board/reliability.py` | 594 | 600 | OK (`incomplete_exit` 2-retry cap, sticky `needs_input`, auth quarantine rules) |
 | `board/admin_cards.py` | 592 | 600 | OK |
-| `board/profiles.py` | 585 | 600 | OK |
 | `board/playbooks.py` | 582 | 600 | OK (`step_key`, worker/harness templates, 5-tier DAG & Origin-Meet) |
 | `board/initiatives.py` | 574 | 600 | OK |
 | `board/mcp_extra.py` | 571 | 600 | OK (`board_lead_context`, `board_playbook_save`, heartbeat/reroute parity) |
@@ -34,6 +35,7 @@ This file tracks current size baselines and soft ceilings so `agent-board` stays
 | `board/workers_store.py` | 537 | 600 | OK |
 | `board/swarms.py` | 518 | 600 | OK (goal parent container dependency guard & `step_key`) |
 | `board/admin_routes.py` | 496 | 600 | OK |
+| `board/reliability_routes.py` | 497 | 600 | OK (quarantine/incomplete-exit routes, mixin, Today health & CLI) |
 | `board/backup.py` | 487 | 600 | OK |
 | `board/migrations.py` | 486 | 500 | Hard ceiling `< 500` (v19 extracted to `board/schema_v19.py`) |
 | `board/federation.py` | 478 | 600 | OK |
@@ -116,6 +118,7 @@ This file tracks current size baselines and soft ceilings so `agent-board` stays
 | `scripts/worker-auth-telemetry.sh` | 299 | 350 | OK |
 | `scripts/tunnel.sh` | 296 | 350 | OK |
 | `scripts/adapter-timeout.sh` | 274 | 350 | OK |
+| `scripts/worker-health.sh` | 249 | 350 | OK (pre-claim disk gate, `agy -p` single-session rule & post-exit checks) |
 | `scripts/adapter-session.sh` | 227 | 350 | OK |
 | `scripts/adapter-auth.sh` | 210 | 350 | OK |
 | `scripts/worker-worktree.sh` | 170 | 200 | OK (detached-HEAD review worktree & patch_snapshot replay) |

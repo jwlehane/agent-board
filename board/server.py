@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
-from board import __version__, admin_cards as admin_cards_mod, auth_guards, installs as installs_mod, profiles as profiles_mod
+from board import __version__, admin_cards as admin_cards_mod, auth_guards, installs as installs_mod, profiles as profiles_mod, reliability as rel_mod
 from board.admin_routes import handle_admin_route
 from board.discovery import DEFAULT_DISCOVERY_PORT, DiscoveryBeacon, EnrollmentManager, is_private_client
 from board.install_routes import handle_install_route
@@ -484,6 +484,10 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.OK, detail)
                     return
 
+            if path.startswith("/api/workers/") and path.endswith("/quarantines"):
+                ident = self._require_auth(allow_local_ui=True)
+                if not ident or rel_mod.handle_reliability_route(self, "GET", path, qs, ident):
+                    return
             if path == "/api/workers":
                 ident = self._require_auth(allow_local_ui=True)
                 if not ident:
@@ -549,6 +553,8 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})
         except BoardError as exc:
+            if exc.status_code == 403:
+                rel_mod.maybe_auto_quarantine_on_http_403(self.server.store, locals().get("ident"), path, str(exc))
             self._send_json(exc.status_code, {"error": str(exc)})
         except Exception as exc:
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
@@ -689,6 +695,8 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                         store=self.server.store,
                         board_url=self._base_url(),
                     )
+                    if res.get("status") == "approved" and "capabilities" in body and res.get("worker_id"):
+                        self.server.store.update_worker_config(str(res["worker_id"]), capabilities=body.get("capabilities"))
                     status_code = HTTPStatus.OK if res.get("status") == "approved" else HTTPStatus.CREATED
                     self._send_json(status_code, res)
                     return
@@ -728,6 +736,8 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     store=self.server.store,
                     board_url=self._base_url(),
                 )
+                if res.get("status") == "approved" and "capabilities" in body and res.get("worker_id"):
+                    self.server.store.update_worker_config(str(res["worker_id"]), capabilities=body.get("capabilities"))
                 status_code = HTTPStatus.OK if res.get("status") == "approved" else HTTPStatus.CREATED
                 self._send_json(status_code, res)
                 return
@@ -762,6 +772,8 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
             if handle_install_route(self, "POST", path, {}, ident):
                 return
             if handle_worker_auth_route(self, "POST", path, {}, ident):
+                return
+            if rel_mod.handle_reliability_route(self, "POST", path, {}, ident):
                 return
             if handle_admin_route(self, "POST", path, {}, ident):
                 return
@@ -800,7 +812,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 req_roles = body.get("roles")
                 roles = [str(r) for r in req_roles] if (isinstance(req_roles, list) and req_roles) else ([str(body["role"])] if body.get("role") else (["*"] if is_admin else list(ident.get("roles") or ["general"])))
                 for r in roles:
-                    if r != "*" and not authorized_for_role(ident, r, resolve_lane=self.server.store.resolve_lane):
+                    if not authorized_for_role(ident, r, resolve_lane=self.server.store.resolve_lane):
                         raise BoardError(f"Token not authorized to claim role '{r}'.", 403)
                 lease_sec = _parse_int(body["lease_sec"], "lease_sec", minimum=1) if "lease_sec" in body else 900
                 include_reviews = _parse_bool(body["reviews"], "reviews") if "reviews" in body else False
@@ -812,6 +824,8 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     principal=str(ident.get("prefix") or ""),
                     bound_worker_id=auth_guards.get_bound_worker_id(ident), supports_install_v1=installs_mod.parse_supports_install_v1(body, self.headers),
                     manual=manual_claim, session_name=str(body.get("session_name") or ""),
+                    token_allowed_roles=rel_mod.token_allowed_roles_for_identity(self.server.store, ident),
+                    capabilities=body.get("capabilities"),
                 )
                 self._send_json(HTTPStatus.OK, {"task": card})
                 return
@@ -855,7 +869,12 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                         hb_sn = body.get("session_name") if "session_name" in body else None
                         res = self.server.store.heartbeat_task(task_id, run_id=run_id, lease_sec=lease_sec, worker_id=hb_wid, session_name=hb_sn)
                     elif verb == "comment":
-                        res = self.server.store.add_comment(task_id, author=author, body=str(body.get("body") or ""))
+                        auto_unblk = _parse_bool(body["auto_unblock_on_comment"], "auto_unblock_on_comment") if body.get("auto_unblock_on_comment") is not None else None
+                        is_hum_cmt = bool(is_human(ident) or str(ident.get("prefix") or "") == "local-admin")
+                        res = self.server.store.add_comment(
+                            task_id, author=author, body=str(body.get("body") or ""),
+                            is_human_comment=is_hum_cmt, auto_unblock_on_comment=auto_unblk,
+                        )
                     elif verb == "dead-end":
                         res = self.server.store.record_dead_end(
                             task_id,
@@ -922,6 +941,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                             harness=harness,
                         )
                     elif verb == "unblock":
+                        rel_mod.assert_can_unblock_task(self.server.store, ident, detail["task"])
                         res = self.server.store.unblock_or_requeue(task_id, author=author, note=str(body.get("note") or ""))
                     elif verb == "approve":
                         if not self._require_human(ident, "Approving a card"):
@@ -944,12 +964,10 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                             is_admin=is_admin,
                         )
                     elif verb == "unarchive":
-                        res = self.server.store.unarchive_task(
-                            task_id,
-                            author=author,
-                            target_status=str(body.get("status") or "done"),
-                            note=str(body.get("note") or ""),
-                        )
+                        tgt_st = str(body.get("status") or "done")
+                        if tgt_st.strip().lower() == "ready":
+                            rel_mod.assert_can_unblock_task(self.server.store, ident, detail["task"])
+                        res = self.server.store.unarchive_task(task_id, author=author, target_status=tgt_st, note=str(body.get("note") or ""))
                     else:
                         self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown task verb: {verb}"})
                         return
@@ -1262,6 +1280,8 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})
         except BoardError as exc:
+            if exc.status_code == 403:
+                rel_mod.maybe_auto_quarantine_on_http_403(self.server.store, locals().get("ident"), path, str(exc))
             self._send_json(exc.status_code, {"error": str(exc)})
         except Exception as exc:
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
@@ -1330,6 +1350,8 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})
         except BoardError as exc:
+            if exc.status_code == 403:
+                rel_mod.maybe_auto_quarantine_on_http_403(self.server.store, locals().get("ident"), path, str(exc))
             self._send_json(exc.status_code, {"error": str(exc)})
         except Exception as exc:
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
@@ -1348,6 +1370,8 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
             if not self._require_admin(ident):
                 return
             parts = path.strip("/").split("/")
+            if rel_mod.handle_reliability_route(self, "DELETE", path, {}, ident):
+                return
             if handle_admin_route(self, "DELETE", path, {}, ident):
                 return
             if path.startswith("/api/workers/join-codes/") and len(parts) == 4:
@@ -1367,6 +1391,8 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})
         except BoardError as exc:
+            if exc.status_code == 403:
+                rel_mod.maybe_auto_quarantine_on_http_403(self.server.store, locals().get("ident"), path, str(exc))
             self._send_json(exc.status_code, {"error": str(exc)})
         except Exception as exc:
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})

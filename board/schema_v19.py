@@ -23,6 +23,12 @@ TASKS_V19_COLUMNS: Sequence[Tuple[str, str]] = (
     ("step_key", "TEXT NOT NULL DEFAULT ''"),
     ("result_summary", "TEXT NOT NULL DEFAULT ''"),
     ("verification_summary", "TEXT NOT NULL DEFAULT ''"),
+    ("needs_input_locked", "INTEGER NOT NULL DEFAULT 0"),
+)
+
+WORKERS_V19_COLUMNS: Sequence[Tuple[str, str]] = (
+    ("capabilities_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("degraded_reason", "TEXT NOT NULL DEFAULT ''"),
 )
 
 HANDOFFS_V19_COLUMNS: Sequence[Tuple[str, str]] = (
@@ -98,8 +104,8 @@ def sync_builtin_playbooks(conn: sqlite3.Connection) -> None:
         )
 
 
-def ensure_v19_schema(conn: sqlite3.Connection) -> None:
-    """Apply all v19 schema additions and backfills idempotently."""
+def ensure_v19_columns_and_tables(conn: sqlite3.Connection) -> None:
+    """Apply additive v19 columns and quarantine table idempotently (safe on already-v19 DBs)."""
     if _add_missing_columns(conn, "tasks", TASKS_V19_COLUMNS):
         cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
         if "approved_by" in cols and "approved_at" in cols:
@@ -107,9 +113,28 @@ def ensure_v19_schema(conn: sqlite3.Connection) -> None:
                 "UPDATE tasks SET start_approved_by = approved_by, start_approved_at = approved_at "
                 "WHERE tier = 'gate' AND approved_by IS NOT NULL AND start_approved_by IS NULL"
             )
+        if "needs_input_locked" in cols and "block_kind" in cols:
+            conn.execute(
+                "UPDATE tasks SET needs_input_locked = 1 "
+                "WHERE status = 'blocked' AND block_kind = 'needs_input' AND COALESCE(needs_input_locked, 0) = 0"
+            )
     _add_missing_columns(conn, "handoffs", HANDOFFS_V19_COLUMNS)
+    _add_missing_columns(conn, "workers", WORKERS_V19_COLUMNS)
     if _add_missing_columns(conn, "playbooks", PLAYBOOKS_V19_COLUMNS):
         conn.execute("UPDATE playbooks SET origin='system', approved_by='system' WHERE builtin=1")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS worker_card_quarantine ("
+        "task_id TEXT NOT NULL, worker_id TEXT NOT NULL, http_status INTEGER NOT NULL DEFAULT 403, "
+        "reason TEXT NOT NULL DEFAULT '', card_role TEXT NOT NULL DEFAULT '', "
+        "token_roles_json TEXT NOT NULL DEFAULT '[]', token_prefix TEXT NOT NULL DEFAULT '', "
+        "created_at INTEGER NOT NULL, PRIMARY KEY (task_id, worker_id))"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_quarantine_worker ON worker_card_quarantine(worker_id)")
+
+
+def ensure_v19_schema(conn: sqlite3.Connection) -> None:
+    """Apply all v19 schema additions and backfills idempotently."""
+    ensure_v19_columns_and_tables(conn)
     sync_builtin_playbooks(conn)
 
 

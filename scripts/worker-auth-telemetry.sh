@@ -37,6 +37,26 @@ except OSError:
     pass
 meta["swap_total_mb"] = swap_mb
 
+disk_p = os.environ.get("WORKER_DISK_CHECK_PATH") or os.environ.get("TARGET_REPO_DIR") or os.environ.get("REPO_DIR") or "/"
+try:
+    st_d = os.statvfs(disk_p if os.path.exists(disk_p) else "/")
+    d_tot, d_av = st_d.f_blocks * st_d.f_frsize, st_d.f_bavail * st_d.f_frsize
+    meta["disk_free_mb"] = int(d_av // (1024 * 1024))
+    meta["disk_used_pct"] = int(round(((d_tot - d_av) * 100.0) / d_tot)) if d_tot > 0 else 0
+except OSError:
+    pass
+if (os.environ.get("WORKER_TEST_DISK_FREE_MB") or "").strip().lstrip("-").isdigit():
+    meta["disk_free_mb"] = max(0, int(os.environ["WORKER_TEST_DISK_FREE_MB"]))
+if (os.environ.get("WORKER_TEST_DISK_USED_PCT") or "").strip().lstrip("-").isdigit():
+    meta["disk_used_pct"] = max(0, min(100, int(os.environ["WORKER_TEST_DISK_USED_PCT"])))
+st_file = (os.environ.get("WORKER_TEST_DISK_STATE_FILE") or "").strip()
+if st_file and Path(st_file).is_file():
+    pts = Path(st_file).read_text(encoding="utf-8", errors="replace").split()
+    if len(pts) >= 1 and pts[0].lstrip("-").isdigit():
+        meta["disk_free_mb"] = max(0, int(pts[0]))
+    if len(pts) >= 2 and pts[1].lstrip("-").isdigit():
+        meta["disk_used_pct"] = max(0, min(100, int(pts[1])))
+
 heap_mb = None
 node_opts = os.environ.get("NODE_OPTIONS", "")
 m = re.search(r"--max-old-space-size=(\d+)", node_opts)
@@ -102,6 +122,15 @@ d=json.loads(sys.stdin.read() or "{}")
 print("WORKER_META_JSON=" + shlex.quote(json.dumps(d.get("meta") or {})))
 print("AVMC_DEFER_REASON=" + shlex.quote(str(d.get("defer_reason") or "")))' <<< "$TELEMETRY_JSON" 2>/dev/null || true)"
   HB_DEFER_REASON=""
+  if [[ -z "${PRE_CLAIM_CLEANUP_HOOK:-}" ]] && declare -F probe_host_disk_usage >/dev/null 2>&1; then
+    probe_host_disk_usage
+    if worker_disk_is_breached; then
+      HB_DEGRADED_REASON="disk_low"
+      HB_DEFER_REASON="disk_low"
+    elif [[ "${HB_DEGRADED_REASON:-}" == "disk_low" ]]; then
+      HB_DEGRADED_REASON=""
+    fi
+  fi
   if (( MEM_MB < MIN_MEM_MB )); then
     HB_DEFER_REASON="low_mem"
   elif [[ -n "$AVMC_DEFER_REASON" ]]; then
@@ -137,7 +166,15 @@ _log_cli_failure() {
   local clean_err
   clean_err="$(_redact_cli_err "$err_text")"
   local line=""
-  if printf '%s' "$err_text" | grep -qiE 'HTTP 403|\b403\b.*forbidden|not authorized'; then
+  if printf '%s' "$err_text" | grep -qiE 'HTTP 401|\b401\b.*unauthorized'; then
+    LAST_CLI_HTTP_AUTH_ERR="401"
+    LAST_CLI_HTTP_AUTH_MSG="$clean_err"
+    line="[$(date -Iseconds)] ERROR [HTTP 401] agent-board ${cmd_label} rejected (worker=${WORKER_ID:-unknown}): ${clean_err}"
+    echo "$line" >&2
+    [[ -n "${RUN_LOG:-}" ]] && { echo "$line" >> "$RUN_LOG" 2>/dev/null || true; }
+  elif printf '%s' "$err_text" | grep -qiE 'HTTP 403|\b403\b.*forbidden|not authorized'; then
+    LAST_CLI_HTTP_AUTH_ERR="403"
+    LAST_CLI_HTTP_AUTH_MSG="$clean_err"
     line="[$(date -Iseconds)] ERROR [HTTP 403] agent-board ${cmd_label} rejected (worker=${WORKER_ID:-unknown}): ${clean_err}"
     echo "$line" >&2
     if [[ -n "${RUN_LOG:-}" ]]; then

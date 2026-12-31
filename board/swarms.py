@@ -184,12 +184,14 @@ def _create_node_conn(
     identity: Optional[Dict[str, Any]] = None,
     step_key: str = "",
     reviewer_type: str = "",
+    required_capabilities: Any = None,
     extra_event: Optional[Dict[str, Any]] = None,
 ) -> str:
     from board import profiles as profiles_mod
     from board.lead_policy import enforce_creation_policy_conn
 
     task_id = "t_" + secrets.token_hex(5)
+    req_caps = profiles_mod.normalize_cap_list(required_capabilities, "requires") if required_capabilities is not None else []
     c_origin, root_id, generation = profiles_mod.compute_origin_trail_conn(conn, task_id, origin=origin, parent_id=parent_id)
     tier = enforce_creation_policy_conn(
         conn, identity=identity, origin=c_origin, author=created_by, parent_id=parent_id,
@@ -216,6 +218,8 @@ def _create_node_conn(
     sk_clean = (step_key or "").strip()[:64]
     if sk_clean and "step_key" in cols:
         conn.execute("UPDATE tasks SET step_key=? WHERE id=?", (sk_clean, task_id))
+    if req_caps and "required_capabilities_json" in cols:
+        conn.execute("UPDATE tasks SET required_capabilities_json=? WHERE id=?", (json.dumps(req_caps), task_id))
     if deps:
         set_dependencies_conn(conn, task_id, deps)
     ev: Dict[str, Any] = {
@@ -269,10 +273,12 @@ def _spec_fields(
     eff_h = str(raw_h or "") or alias_tf.get("assigned_harness", "")
     canon_h, canon_w, _ = store._resolve_assignment_conn(conn, role, eff_h, str(spec.get("assigned_worker") or ""))
     canon_rt, _ = store._resolve_reviewer_type_conn(conn, role, tier, str(spec.get("reviewer_type") or ""))
+    from board import profiles as profiles_mod, reliability as rel_mod
+    _, req_caps = rel_mod.extract_body_requires(spec)
     if canon_w:
-        from board import profiles as profiles_mod
-
-        profiles_mod.assert_worker_assignment_allowed_conn(conn, canon_w, {"role": role})
+        profiles_mod.assert_worker_assignment_allowed_conn(
+            conn, canon_w, {"role": role, "required_capabilities_json": json.dumps(req_caps or [])}
+        )
     return {
         "title": title,
         "body": hr_mod.strip_url_query_strings(spec.get("body") or ""),
@@ -287,6 +293,7 @@ def _spec_fields(
         "assigned_worker": canon_w,
         "reviewer_type": canon_rt,
         "step_key": str(spec.get("step_key") or "").strip()[:64],
+        "required_capabilities": req_caps,
         "model_tier": normalize_model_tier(spec.get("model_tier") or default_mt),
         "thinking_level": normalize_thinking_level(spec.get("thinking_level") or default_tl),
     }
@@ -444,7 +451,7 @@ def add_swarm_subparsers(sub: Any) -> None:
     """Register task edit and swarm CLI subcommands."""
     sp_upd = sub.add_parser("edit", aliases=["task-update"], help="Update task fields, routing, model/thinking tiers, or parent")
     sp_upd.add_argument("task_id")
-    for flag in ("--title", "--body", "--role", "--tier", "--acceptance", "--repo", "--branch", "--workspace", "--remote-ref", "--agent-type", "--worker", "--depends-on", "--model-tier", "--thinking", "--parent"):
+    for flag in ("--title", "--body", "--role", "--tier", "--acceptance", "--repo", "--branch", "--workspace", "--remote-ref", "--agent-type", "--worker", "--depends-on", "--requires", "--model-tier", "--thinking", "--parent"):
         sp_upd.add_argument(flag, default=None)
     sp_upd.add_argument("--priority", type=int, default=None)
 
@@ -472,7 +479,7 @@ def run_swarm_cli(args: Any, store: Any, client: Any) -> int:
             ("tier", "tier"), ("acceptance", "acceptance"), ("repo", "repo"), ("branch", "branch_name"),
             ("workspace", "workspace"), ("remote_ref", "remote_ref"),
             ("agent_type", "assigned_harness"), ("worker", "assigned_worker"), ("depends_on", "depends_on"),
-            ("model_tier", "model_tier"), ("thinking", "thinking_level"), ("parent", "parent_id"),
+            ("requires", "requires"), ("model_tier", "model_tier"), ("thinking", "thinking_level"), ("parent", "parent_id"),
         )
         payload = {key: val for attr, key in mapping if (val := getattr(args, attr, None)) is not None}
         if client is not None:

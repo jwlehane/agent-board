@@ -237,11 +237,14 @@ def decision_items(cards: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 def input_items(cards: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     out = []
     for c in cards:
-        if c.get("status") != "blocked" or c.get("block_kind") not in ("needs_input", "capability"):
+        if c.get("status") != "blocked" or c.get("block_kind") not in ("needs_input", "capability", "auth_blocked"):
             continue
         wait = int(c.get("in_status_sec") or 0)
         reason = (c.get("block_reason") or "").strip() or "No reason given."
-        if c.get("block_kind") == "capability":
+        if c.get("block_kind") == "auth_blocked":
+            why = f"Permission mismatch: {reason}"
+            action = "Update worker token lanes, or move this card to an authorized lane"
+        elif c.get("block_kind") == "capability":
             why = f"No agent here can do this: {reason}"
             action = "Give an agent what it needs, or do it yourself"
         else:
@@ -510,6 +513,8 @@ def build(
     items: List[Dict[str, Any]] = []
     items += blind_items(snapshots)
     items += health_items(snapshots.get("health"), now_ts)
+    from board import reliability as rel_mod
+    items += rel_mod.degraded_worker_health_items(snapshots.get("workers"), now_ts)
     n15 = snapshots.get("admin_n15")
     if isinstance(n15, dict) and n15.get("ok") is False:
         items.append(_item(

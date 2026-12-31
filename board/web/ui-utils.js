@@ -205,35 +205,50 @@ export function compareSemver(a, b) {
   return 0;
 }
 
-export function renderWorkerMetaPills(meta, serverVersion = '') {
-  if (!meta || typeof meta !== 'object') return '';
+export function renderWorkerMetaPills(meta, serverVersion = '', capabilities = []) {
+  const hasMeta = meta && typeof meta === 'object';
+  const caps = Array.isArray(capabilities) ? capabilities : [];
+  if (!hasMeta && !caps.length) return '';
   const pills = [];
-  if (meta.worker_version) {
+  if (hasMeta && meta.worker_version) {
     const wv = String(meta.worker_version).replace(/^v/i, '');
     const behind = serverVersion && compareSemver(wv, serverVersion) < 0;
     pills.push(behind
       ? `<span class="pill" data-tone="warn" title="Worker v${esc(wv)} is behind board v${esc(String(serverVersion).replace(/^v/i, ''))} — run 'agent-board update --tagged' on this host">v${esc(wv)} · update</span>`
       : `<span class="pill" data-tone="ok" title="Worker code version">v${esc(wv)}</span>`);
   }
-  if (meta.cgroup_version != null) {
+  if (hasMeta && meta.cgroup_version != null) {
     pills.push(`<span class="pill" data-tone="${Number(meta.cgroup_version) >= 2 ? 'ok' : ''}" title="Host cgroup hierarchy">cg v${esc(meta.cgroup_version)}</span>`);
   }
-  if (meta.swap_total_mb != null) {
+  if (hasMeta && meta.swap_total_mb != null) {
     const gb = (Number(meta.swap_total_mb) / 1024).toFixed(1);
     pills.push(`<span class="pill" data-tone="${Number(meta.swap_total_mb) === 0 ? 'warn' : ''}" title="Total swap configured">swap ${gb}G</span>`);
   }
-  if (meta.avmc_tier) {
+  if (hasMeta && meta.avmc_tier) {
     pills.push(`<span class="pill" title="avmc memory tier">avmc:${esc(meta.avmc_tier)}</span>`);
   }
-  if (meta.avmc_open_issues != null) {
+  if (hasMeta && meta.avmc_open_issues != null) {
     const n = Number(meta.avmc_open_issues);
     pills.push(`<span class="pill" data-tone="${n > 0 ? 'warn' : 'ok'}" title="Open avmc host issues">avmc issues:${n}</span>`);
   }
-  if (meta.node_heap_cap_mb != null) {
+  if (hasMeta && meta.node_heap_cap_mb != null) {
     pills.push(`<span class="pill" title="NODE_OPTIONS max-old-space-size">heap ${esc(meta.node_heap_cap_mb)}M</span>`);
   }
-  if (meta.agy_bin) {
+  if (hasMeta && meta.agy_bin) {
     pills.push(`<span class="pill" data-tone="${meta.agy_bin === 'agy-headless' ? 'ok' : ''}" title="Detected AGY binary">${esc(meta.agy_bin)}</span>`);
+  }
+  if (hasMeta && meta.disk_free_mb != null) {
+    const freeMb = Number(meta.disk_free_mb);
+    const usedPct = meta.disk_used_pct != null ? Number(meta.disk_used_pct) : null;
+    const freeLbl = freeMb >= 1024 ? `${(freeMb / 1024).toFixed(1)}G free` : `${freeMb}M free`;
+    const diskLow = freeMb < 500 || (usedPct != null && usedPct > 90);
+    pills.push(`<span class="pill" data-tone="${diskLow ? 'danger' : ''}" title="Host free disk space">disk ${usedPct != null ? `${esc(usedPct)}% · ` : ''}${esc(freeLbl)}</span>`);
+  }
+  if (hasMeta && meta.last_auth_mismatch?.task_id) {
+    pills.push(`<span class="pill" data-tone="danger" title="${esc(meta.last_auth_mismatch.reason || 'HTTP 401/403 role mismatch')}">auth_mismatch:${esc(meta.last_auth_mismatch.task_id)}</span>`);
+  }
+  for (const cap of caps.slice(0, 4)) {
+    pills.push(`<span class="pill" title="Declared worker capability">cap:${esc(cap)}</span>`);
   }
   return pills.length ? `<div class="telemetry-pills">${pills.join('')}</div>` : '';
 }

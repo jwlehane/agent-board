@@ -32,6 +32,7 @@ source "$REPO_DIR/scripts/worker-worktree.sh"
 source "$REPO_DIR/scripts/worker-sandbox.sh"
 source "$REPO_DIR/scripts/worker-auth-telemetry.sh"
 source "$REPO_DIR/scripts/adapter-session.sh"
+source "$REPO_DIR/scripts/worker-health.sh"
 CFG_FILE="${AGENT_BOARD_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/agent-board/worker.json}"
 FORCE_ENROLL=0
 ENROLL_WAIT_SEC="${AGENT_BOARD_ENROLL_WAIT:-300}"
@@ -78,6 +79,10 @@ mapping = {
     "worktree_root": "WORKER_WORKTREE_ROOT",
     "auto_update": "WORKER_AUTO_UPDATE",
     "adapter_timeout_sec": "ADAPTER_TIMEOUT_SEC",
+    "min_free_disk_mb": "MIN_FREE_DISK_MB",
+    "max_disk_used_pct": "MAX_DISK_USED_PCT",
+    "pre_claim_cleanup_hook": "PRE_CLAIM_CLEANUP_HOOK",
+    "max_auto_retries": "WORKER_MAX_AUTO_RETRIES",
 }
 for k, env_k in mapping.items():
     if d.get(k) not in (None, ""):
@@ -98,6 +103,10 @@ if isinstance(d.get("roles"), list) and d["roles"]:
 if isinstance(d.get("fallbacks"), list) and d["fallbacks"]:
     val = shlex.quote(",".join(d["fallbacks"]))
     print(f'export WORKER_FALLBACKS={val}' if override else f'export WORKER_FALLBACKS="${{WORKER_FALLBACKS:-{val}}}"')
+caps_raw = ",".join(str(x).strip() for x in d["capabilities"] if str(x).strip()) if isinstance(d.get("capabilities"), list) else str(d.get("capabilities") or "").strip()
+if caps_raw:
+    val = shlex.quote(caps_raw)
+    print(f'export WORKER_CAPABILITIES={val}' if override else f'export WORKER_CAPABILITIES="${{WORKER_CAPABILITIES:-{val}}}"')
 PYEOF
 )"
   fi
@@ -122,6 +131,12 @@ REVIEW_HEAD_SHA=""
 REVIEW_BASE_SHA=""
 REVIEW_PATCH_FILE=""
 MIN_MEM_MB="${MIN_MEM_MB:-512}"
+MIN_FREE_DISK_MB="${MIN_FREE_DISK_MB:-500}"
+MAX_DISK_USED_PCT="${MAX_DISK_USED_PCT:-90}"
+WORKER_MAX_AUTO_RETRIES="${WORKER_MAX_AUTO_RETRIES:-2}"
+WORKER_CAPABILITIES="${WORKER_CAPABILITIES:-}"
+DISK_CLEANUP_RAN=0
+HB_DEGRADED_REASON=""
 HEARTBEAT_SEC="${HEARTBEAT_SEC:-240}"
 WORKER_MAX_CARDS_PER_RUN="${WORKER_MAX_CARDS_PER_RUN:-1}"
 if ! [[ "$WORKER_MAX_CARDS_PER_RUN" =~ ^[0-9]+$ ]] || (( WORKER_MAX_CARDS_PER_RUN < 1 )); then
@@ -152,6 +167,7 @@ if [[ "$FORCE_ENROLL" -eq 1 ]] || { [[ "$AUTO_ENROLL" != "0" ]] && [[ -z "${AGEN
     --roles "$WORKER_ROLES" --fallbacks "$WORKER_FALLBACKS" --mem-avail-mb "$MEM_MB" \
     --meta-json "$WORKER_META_JSON" --config "$CFG_FILE")
   if [[ -n "${TARGET_REPO_DIR:-}" ]]; then ENROLL_ARGS+=(--repo "$TARGET_REPO_DIR"); fi
+  if [[ -n "${WORKER_CAPABILITIES:-}" ]]; then ENROLL_ARGS+=(--capabilities "$WORKER_CAPABILITIES"); fi
   if [[ -n "$ENROLL_JOIN_CODE" ]]; then ENROLL_ARGS+=(--join-code "$ENROLL_JOIN_CODE"); fi
   ENROLL_GLOBAL=()
   if [[ -n "${AGENT_BOARD_URL:-}" ]]; then ENROLL_GLOBAL=(--url "$AGENT_BOARD_URL"); fi
@@ -182,12 +198,14 @@ fi
 
 send_heartbeat() {
   local st="$1"; shift
-  local def_val="${HB_DEFER_REASON:-}"
+  local def_val="${HB_DEFER_REASON:-}" deg_val="${HB_DEGRADED_REASON:-}"
   [[ "$st" == "running" ]] && def_val=""
   run_board_cli_json --json worker-heartbeat \
     --worker-id "$WORKER_ID" --hostname "$HOST_SHORT" --harness "$WORKER_HARNESS" \
     --roles "$WORKER_ROLES" --fallbacks "$WORKER_FALLBACKS" --supports-install-v1 \
-    --status "$st" --defer-reason "$def_val" --mem-avail-mb "${MEM_MB:-$(get_mem_avail_mb)}" --meta-json "$WORKER_META_JSON" "$@"
+    ${WORKER_CAPABILITIES:+--capabilities "$WORKER_CAPABILITIES"} \
+    --status "$st" --defer-reason "$def_val" --degraded-reason "$deg_val" \
+    --mem-avail-mb "${MEM_MB:-$(get_mem_avail_mb)}" --meta-json "$WORKER_META_JSON" "$@"
 }
 
 stop_heartbeat() {
@@ -258,6 +276,9 @@ while (( CARDS_PROCESSED < WORKER_MAX_CARDS_PER_RUN )); do
     echo "[$(date -Iseconds)] Deferring claim (avmc admission): ${AVMC_DEFER_REASON}"
     exit 0
   fi
+  if ! worker_preclaim_disk_gate; then
+    exit 0
+  fi
 
   # 2b. Zero-token local auth check before claiming (exit code 78, never greps transcripts)
   resolve_worker_adapter
@@ -266,7 +287,7 @@ while (( CARDS_PROCESSED < WORKER_MAX_CARDS_PER_RUN )); do
   fi
 
   # 3. Atomic claim
-  CLAIM_JSON="$(run_board_cli_json --json next --roles "$CLAIM_ROLES" --harness "$WORKER_HARNESS" --worker-id "$WORKER_ID" --supports-install-v1 ${REVIEW_FLAG[@]+"${REVIEW_FLAG[@]}"})"
+  CLAIM_JSON="$(run_board_cli_json --json next --roles "$CLAIM_ROLES" --harness "$WORKER_HARNESS" --worker-id "$WORKER_ID" --supports-install-v1 ${WORKER_CAPABILITIES:+--capabilities "$WORKER_CAPABILITIES"} ${REVIEW_FLAG[@]+"${REVIEW_FLAG[@]}"})"
   CARD_ID=""
   CARD_BODY=""
   CARD_ACCEPTANCE=""
@@ -289,6 +310,9 @@ claim_kind = str(d.get("claim_kind") or ctx.get("claim_kind") or "build")
 lh = ctx.get("latest_handoff") if isinstance(ctx.get("latest_handoff"), dict) else {}
 ev = lh.get("evidence") if isinstance(lh.get("evidence"), dict) else {}
 lines = []
+pie = ctx.get("prior_incomplete_exit") if isinstance(ctx.get("prior_incomplete_exit"), dict) else {}
+if pie.get("diagnostic_note"):
+    lines.append("CRITICAL RETRY DIAGNOSTIC — " + str(pie["diagnostic_note"]))
 ups = ctx.get("upstream_outputs") or d.get("upstream_outputs") or d.get("upstream_handoffs") or []
 if ups:
     lines.append("Upstream dependency outputs:")
@@ -477,6 +501,8 @@ elif [[ -n "${TARGET_REPO_DIR:-}" && -d "$TARGET_REPO_DIR" ]]; then
   ADAPTER_WORK_DIR="$TARGET_REPO_DIR"
 fi
 ADMIN_RUN_START_TS="$(date +%s)"
+LAST_CLI_HTTP_AUTH_ERR=""
+LAST_CLI_HTTP_AUTH_MSG=""
 set +e
 run_adapter_sandboxed "$ADAPTER" "$ADAPTER_WORK_DIR" 200>&-
 ADAPTER_EXIT=$?
@@ -492,7 +518,12 @@ fi
 FINAL_JSON="$(run_board_cli_json --json show "$CARD_ID")"
 FINAL_STATUS="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("task",{}).get("status",""))' <<< "$FINAL_JSON" 2>/dev/null || echo "")"
 FINAL_REVIEWER="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("task",{}).get("reviewer_worker") or "")' <<< "$FINAL_JSON" 2>/dev/null || echo "")"
-if [[ "$CLAIM_KIND" == "review" ]]; then
+POST_EXIT_HANDLED=0
+POST_EXIT_ABORT_DRAIN=0
+worker_handle_post_exit
+if [[ "$POST_EXIT_HANDLED" -eq 1 ]]; then
+  :
+elif [[ "$CLAIM_KIND" == "review" ]]; then
   if [[ "$FINAL_STATUS" == "review" && "$(printf '%s' "$FINAL_REVIEWER" | tr '[:upper:]' '[:lower:]')" == "$(printf '%s' "$WORKER_ID" | tr '[:upper:]' '[:lower:]')" ]]; then
     if [[ "$ADAPTER_EXIT" -eq 78 ]]; then
       REVIEW_RELEASE_MSG="Worker '${WORKER_ID}' (${WORKER_HARNESS}) requires sign-in (exit=78); released review."
@@ -548,5 +579,6 @@ send_heartbeat idle --last-action "Finished ${CARD_ID} -> ${FINAL_STATUS:-unknow
 
   teardown_run_scratch
   teardown_card_worktree
+  if [[ "${POST_EXIT_ABORT_DRAIN:-0}" == "1" ]]; then break; fi
   CARDS_PROCESSED=$((CARDS_PROCESSED + 1))
 done

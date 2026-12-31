@@ -291,9 +291,11 @@ class MaintenanceStoreMixin:
                         (now, now, task_id),
                     )
                 else:
+                    clear_lock = ", needs_input_locked=0" if "needs_input_locked" in set(row.keys()) else ""
                     conn.execute(
-                        "UPDATE tasks SET status='ready', archived_at=NULL, completed_at=NULL, "
-                        "block_kind=NULL, block_reason=NULL, lease_expires_at=NULL, updated_at=?, status_changed_at=? WHERE id=?",
+                        f"UPDATE tasks SET status='ready', archived_at=NULL, completed_at=NULL, "
+                        f"block_kind=NULL, block_reason=NULL, failure_class=NULL, lease_expires_at=NULL{clear_lock}, "
+                        f"updated_at=?, status_changed_at=? WHERE id=?",
                         (now, now, task_id),
                     )
                 comment_body = f"[Unarchived -> {target}] {clean_note}" if clean_note else f"[Unarchived -> {target}]"

@@ -9,7 +9,14 @@ const TOKEN_SYSTEM_HARNESSES = new Set(['', 'web-ui', 'cli', 'generic']);
 const TYPE_LABELS = { cli: 'Background', gui: 'Desktop', cloud: 'Phone & Web' };
 
 const workerStatusBadge = (w) => {
-  if (w.online) return { label: `Live (${w.status || 'idle'})`, tone: 'ok' };
+  if (w.online) {
+    const deg = String(w.degraded_reason || w.defer_reason || '').toLowerCase();
+    if (deg === 'disk_low') return { label: 'Degraded (Disk Low)', tone: 'danger' };
+    if (w.auth_state === 'needs_signin') return { label: 'Needs Sign-In', tone: 'warn' };
+    if (Number(w.quarantined_count || 0) > 0 || deg === 'auth_mismatch') return { label: `Auth Mismatch (${w.quarantined_count || 1})`, tone: 'danger' };
+    if (deg === 'low_mem') return { label: 'Degraded (Low RAM)', tone: 'warn' };
+    return { label: `Live (${w.status || 'idle'})`, tone: 'ok' };
+  }
   if (w.paused) return { label: 'Paused', tone: 'warn' };
   if (Number(w.uptime_sec || 0) === 0 && String(w.last_action || '').startsWith('Enrolled')) return { label: 'Awaiting check-in', tone: 'warn' };
   if (w.last_seen_age_sec != null && Number(w.last_seen_age_sec) < 7200) return { label: `Scheduled (${fmtCompactAge(w.last_seen_age_sec)})`, tone: '' };
@@ -141,7 +148,7 @@ Authorization: Bearer abt_<your-scoped-token>`;
       harness: w.harness || 'custom', roles: w.roles || [], fallbacks: w.fallbacks || [], statusBadge: workerStatusBadge(w),
       seenText: w.online ? `up ${fmtDur(w.uptime_sec)} · seen ${fmtDur(w.last_seen_age_sec)} ago` : `seen ${fmtDur(w.last_seen_age_sec)} ago`,
       activityHtml: `${w.current_task_id ? `<span class="pill" data-tone="ok">${esc(w.current_task_id)}</span> ` : ''}<span style="font-size:0.78rem">${esc(w.last_action || '—')}</span>`,
-      memText: w.mem_avail_mb != null ? `${esc(w.mem_avail_mb)} MiB` : '—', metaPills: renderWorkerMetaPills(w.meta, getServerVersion()), raw: w,
+      memText: w.mem_avail_mb != null ? `${esc(w.mem_avail_mb)} MiB` : '—', metaPills: renderWorkerMetaPills(w.meta, getServerVersion(), w.capabilities), raw: w,
     }));
 
     for (const tok of getCurrentTokens()) {
@@ -166,9 +173,13 @@ Authorization: Bearer abt_<your-scoped-token>`;
       const liveN = unified.filter((x) => x.kind === 'worker' && x.raw.online).length;
       const mcpN = unified.filter((x) => x.kind === 'mcp' && x.raw.last_used_age_sec != null && Number(x.raw.last_used_age_sec) < 86400).length;
       const waitN = unified.filter((x) => x.statusBadge.label === 'Awaiting check-in').length;
+      const diskLowN = unified.filter((x) => x.kind === 'worker' && x.raw.online && (x.raw.degraded_reason === 'disk_low' || x.raw.defer_reason === 'disk_low')).length;
+      const authMisN = unified.filter((x) => x.kind === 'worker' && Number(x.raw.quarantined_count || 0) > 0).length;
       const offN = unified.filter((x) => x.statusBadge.label === 'Offline').length;
       summaryEl.innerHTML = `<span class="pill" data-tone="${liveN ? 'ok' : ''}">Live workers: ${liveN}</span>
         <span class="pill" data-tone="${mcpN ? 'pair' : ''}">Active MCP agents: ${mcpN}</span>
+        ${diskLowN ? `<span class="pill" data-tone="danger">Disk low: ${diskLowN}</span>` : ''}
+        ${authMisN ? `<span class="pill" data-tone="danger">Auth mismatch: ${authMisN}</span>` : ''}
         ${waitN ? `<span class="pill" data-tone="warn">Awaiting check-in: ${waitN}</span>` : ''}
         ${offN ? `<span class="pill" data-tone="danger">Offline: ${offN}</span>` : ''}`;
     }

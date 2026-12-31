@@ -76,7 +76,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     start_approved_by TEXT, start_approved_at INTEGER,
     step_key TEXT NOT NULL DEFAULT '',
     result_summary TEXT NOT NULL DEFAULT '',
-    verification_summary TEXT NOT NULL DEFAULT ''
+    verification_summary TEXT NOT NULL DEFAULT '',
+    needs_input_locked INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS comments (
@@ -164,7 +165,9 @@ CREATE TABLE IF NOT EXISTS workers (
     defer_reason    TEXT NOT NULL DEFAULT '',
     auth_state      TEXT NOT NULL DEFAULT 'ok',
     bench_until     INTEGER,
-    bench_count     INTEGER NOT NULL DEFAULT 0
+    bench_count     INTEGER NOT NULL DEFAULT 0,
+    capabilities_json TEXT NOT NULL DEFAULT '[]',
+    degraded_reason TEXT NOT NULL DEFAULT ''
 );
 
 -- UI-managed specialist lanes / roles with alias resolution and policy defaults
@@ -426,3 +429,16 @@ CREATE INDEX IF NOT EXISTS idx_install_runs_task ON install_runs(task_id, id DES
 CREATE INDEX IF NOT EXISTS idx_install_runs_executed ON install_runs(executed_at DESC);
 CREATE INDEX IF NOT EXISTS idx_admin_runs_task ON admin_runs(task_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_admin_runs_started ON admin_runs(started_at DESC);
+
+CREATE TABLE IF NOT EXISTS worker_card_quarantine (
+    task_id          TEXT NOT NULL,
+    worker_id        TEXT NOT NULL,
+    http_status      INTEGER NOT NULL DEFAULT 403,
+    reason           TEXT NOT NULL DEFAULT '',
+    card_role        TEXT NOT NULL DEFAULT '',
+    token_roles_json TEXT NOT NULL DEFAULT '[]',
+    token_prefix     TEXT NOT NULL DEFAULT '',
+    created_at       INTEGER NOT NULL,
+    PRIMARY KEY (task_id, worker_id)
+);
+CREATE INDEX IF NOT EXISTS idx_quarantine_worker ON worker_card_quarantine(worker_id);

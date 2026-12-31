@@ -56,6 +56,10 @@ export function formatStatus(status) {
 export function formatBlockKind(kind) {
   return ({
     needs_input: 'Question',
+    auth_blocked: 'Auth Mismatch',
+    capability: 'Capability',
+    dependency: 'Dependency',
+    transient: 'Transient',
     stale: 'Stalled',
     error: 'Error',
   })[String(kind || '').toLowerCase()] || 'Paused';

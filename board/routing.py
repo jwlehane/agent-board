@@ -28,7 +28,7 @@ from board import profiles as profiles_mod
 
 VALID_PULL_MODES = ("auto", "look_on_wake", "manual", "maintenance_only", "session", "scheduled")
 VALID_PULL_MODE_SET = frozenset(VALID_PULL_MODES)
-VALID_DEFER_REASONS = ("", "low_mem", "avmc_pressure")
+VALID_DEFER_REASONS = ("", "low_mem", "avmc_pressure", "disk_low")
 VALID_DEFER_REASON_SET = frozenset(VALID_DEFER_REASONS)
 
 SCHEDULED_LOOK_GRACE_SEC = 900
@@ -110,7 +110,7 @@ def normalize_defer_reason(val: Any) -> str:
     """Validate and normalize a worker ``defer_reason`` value."""
     s = "" if val is None else str(val).strip().lower()
     if s not in VALID_DEFER_REASON_SET:
-        raise _err(f"Invalid defer_reason '{val}'. Must be one of: '', low_mem, avmc_pressure.", 400)
+        raise _err(f"Invalid defer_reason '{val}'. Must be one of: '', low_mem, avmc_pressure, disk_low.", 400)
     return s
 
 
@@ -305,6 +305,9 @@ def check_worker_claim_gate_conn(
             return "pull_mode='manual' requires explicit manual claim"
         if str(_row_get(wrow, "auth_state", "ok") or "ok").strip().lower() == "needs_signin":
             return "auth_state='needs_signin'"
+        deg = str(_row_get(wrow, "degraded_reason", "") or _row_get(wrow, "defer_reason", "") or "").strip().lower()
+        if deg == "disk_low" and not manual:
+            return "degraded_reason='disk_low'"
         bu = _to_int(_row_get(wrow, "bench_until", None))
         if bu is not None and bu > now_ts:
             return "benched"
@@ -393,9 +396,11 @@ def suggest_owner_conn(
             raise _err(f"Task '{tid}' not found.", 404)
         spec = dict(trow)
 
+    from board import reliability as rel_mod
+
     card_role = profiles_mod._resolve_lane_safe(conn, str(spec.get("role") or "general"))
-    raw_caps = spec.get("required_capabilities") if "required_capabilities" in spec else spec.get("required_capabilities_json")
-    req_caps = profiles_mod.normalize_cap_list(raw_caps, "required_capabilities")
+    has_req, merged_req = rel_mod.extract_body_requires(spec)
+    req_caps = merged_req if has_req and merged_req is not None else []
     min_size = profiles_mod.normalize_size(spec.get("min_size", ""), allow_empty=True)
     allow_metered = bool(spec.get("allow_metered", False))
     try:
@@ -431,6 +436,7 @@ def suggest_owner_conn(
         benched = bench_until is not None and bench_until > now_ts
         online = worker_is_online(wrow, now_ts, offline_sec)
         defer_reason = str(_row_get(wrow, "defer_reason", "") or "").strip().lower()
+        degraded_reason = str(_row_get(wrow, "degraded_reason", "") or ("disk_low" if defer_reason == "disk_low" else "")).strip().lower()
         status = str(_row_get(wrow, "status", "idle") or "idle").strip().lower()
         wharness = str(_row_get(wrow, "harness", "") or "").strip().lower()
         cost_model = str(profile.get("cost_model") or "flat").strip().lower()
@@ -447,6 +453,10 @@ def suggest_owner_conn(
             reasons.append("paused")
         if auth_state == "needs_signin":
             reasons.append("auth_state='needs_signin'")
+        if degraded_reason == "disk_low":
+            reasons.append("degraded_reason='disk_low'")
+        if tid and rel_mod.is_worker_quarantined_conn(conn, {"id": tid, "role": card_role}, wid):
+            reasons.append("auth_quarantined")
         if benched:
             reasons.append("benched")
         if board_access == "none":
@@ -510,7 +520,7 @@ def suggest_owner_conn(
         "suggested_owner": ranked[0]["worker_id"] if ranked else None,
         "candidates": ranked, "filtered_out": filtered_out,
         "card": {
-            "task_id": tid or None, "role": card_role, "required_capabilities": req_caps,
+            "task_id": tid or None, "role": card_role, "required_capabilities": req_caps, "requires": list(req_caps),
             "min_size": min_size, "allow_metered": allow_metered, "priority": card_priority,
             "assigned_harness": req_harness or None, "assigned_worker": pinned_worker or None,
             "needs_admin": needs_admin,
@@ -519,11 +529,11 @@ def suggest_owner_conn(
 
 
 def extract_worker_config_kwargs(body: Dict[str, Any]) -> Dict[str, Any]:
-    """Extract optional Phase 1.6 worker config fields from an HTTP JSON body."""
+    """Extract optional Phase 1.6 & v0.2.0 worker config fields from an HTTP JSON body."""
     out: Dict[str, Any] = {}
     if body.get("pull_mode") not in (None, ""):
         out["pull_mode"] = str(body["pull_mode"])
-    for key in ("next_look_at", "defer_reason"):
+    for key in ("next_look_at", "defer_reason", "degraded_reason", "capabilities"):
         if key in body:
             out[key] = body[key]
     return out

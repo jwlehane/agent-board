@@ -200,6 +200,7 @@ def update_task_conn(
     assigned_worker: Optional[str] = None,
     depends_on: Any = None,
     has_depends_on: bool = False,
+    requires: Any = None,
     required_capabilities: Any = None,
     min_size: Optional[str] = None,
     allow_metered: Any = None,
@@ -246,6 +247,8 @@ def update_task_conn(
             changes.append(f"lane {new_role} -> {resolved}")
             new_role = resolved
             warnings.extend(store._check_lane_defined_conn(conn, new_role))
+            from board import reliability as rel_mod
+            rel_mod.clear_quarantine_for_task_conn(conn, task_id)
 
     new_title = str(row["title"])
     if title is not None:
@@ -403,12 +406,17 @@ def update_task_conn(
         extra_sets.append(", remote_ref=?")
         extra_vals.append(rr_clean)
 
+    from board import reliability as rel_mod
+    merged_req_caps = rel_mod.merge_card_requires(
+        requires, required_capabilities,
+        has_requires=(requires is not None), has_required_capabilities=(required_capabilities is not None),
+    )
     eff_req_caps_json = str(row["required_capabilities_json"] or "[]") if "required_capabilities_json" in row_keys else "[]"
-    if required_capabilities is not None and "required_capabilities_json" in row_keys:
-        req_caps_list = profiles_mod.normalize_cap_list(required_capabilities, "required_capabilities")
+    if merged_req_caps is not None and "required_capabilities_json" in row_keys:
+        req_caps_list = profiles_mod.normalize_cap_list(merged_req_caps, "requires")
         eff_req_caps_json = json.dumps(req_caps_list)
         if eff_req_caps_json != str(row["required_capabilities_json"] or "[]"):
-            changes.append(f"required_capabilities -> {','.join(req_caps_list) or '(none)'}")
+            changes.append(f"requires -> {','.join(req_caps_list) or '(none)'}")
         extra_sets.append(", required_capabilities_json=?")
         extra_vals.append(eff_req_caps_json)
 

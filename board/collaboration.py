@@ -277,6 +277,12 @@ def attach_claim_context_conn(
         "upstream_outputs": list(task_dict.get("upstream_outputs") or task_dict.get("upstream_handoffs") or []),
         "dead_ends": dead_ends, "prior_review_notes": prior_notes,
     }
+    if norm_kind == "build":
+        from board import reliability as rel_mod
+
+        prior_ie = rel_mod.get_prior_incomplete_exit_conn(conn, tid)
+        if prior_ie:
+            ctx["prior_incomplete_exit"] = prior_ie
     if norm_kind == "review":
         hr = conn.execute("SELECT * FROM handoffs WHERE task_id=? ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
         latest_ho, ev = None, {}

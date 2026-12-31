@@ -10,7 +10,7 @@ import {
   renderAntigravityInspectHelper, bindAntigravityInspectHelper,
 } from '/card-ui.js';
 
-const AUDIT_COMMENT_RE = /^\[(Completed|Blocked|Approved|Pair approved|Changes requested|Review released|Requeued|Assigned|Swarm|Archived|Unarchived|stale-sweep)\b/i;
+const AUDIT_COMMENT_RE = /^\[(Completed|Blocked|Approved|Pair approved|Changes requested|Review released|Requeued|Assigned|Swarm|Archived|Unarchived|stale-sweep|Incomplete exit)\b/i;
 const REDACTED_COMMENT_RE = /^\[Redacted by\b/i;
 
 function parseEvidenceJson(raw) {
@@ -66,8 +66,16 @@ function renderTopDecisionBox(detail, ctx) {
     kindPill = 'Ask Before Starting';
     headline = 'Paused before running — confirm this helper may start.';
   } else if (isBlocked) {
-    kindPill = t.block_kind === 'stale' ? 'Stalled Card' : 'Needs Your Answer';
-    boxTone = t.block_kind === 'error' ? 'danger' : 'warn';
+    if (t.block_kind === 'auth_blocked' || t.failure_class === 'auth_mismatch') {
+      kindPill = 'Permission Mismatch (401/403)';
+      boxTone = 'danger';
+    } else if (t.failure_class === 'incomplete_exit_limit') {
+      kindPill = 'Incomplete Exit Limit';
+      boxTone = 'danger';
+    } else {
+      kindPill = t.block_kind === 'stale' ? 'Stalled Card' : 'Needs Your Answer';
+      boxTone = t.block_kind === 'error' ? 'danger' : 'warn';
+    }
     headline = t.block_reason || 'A helper paused and asked for your input before continuing.';
   } else if (isReview) {
     kindPill = t.tier === 'pair' ? 'Double-Check in Review' : 'Review Result';
@@ -88,6 +96,12 @@ function renderTopDecisionBox(detail, ctx) {
     bullets.push(`<li><span class="pill" data-tone="warn">Unverified prose</span> No git commit SHA, diff snapshot, or PR link was attached for <code>${esc(t.repo)}</code>.</li>`);
   }
   if (latestHo?.caveats) bullets.push(`<li><strong>Risks / Open items:</strong> ${renderInlineMd(esc(latestHo.caveats))}</li>`);
+  if (Array.isArray(t.requires) && t.requires.length) {
+    bullets.push(`<li><strong>Requires capabilities:</strong> ${t.requires.map((c) => `<code>${esc(c)}</code>`).join(', ')}</li>`);
+  }
+  if (Array.isArray(t.quarantined_workers) && t.quarantined_workers.length) {
+    bullets.push(`<li><span class="pill" data-tone="danger">Quarantined</span> Workers blocked after 401/403 mismatch: <code>${esc(t.quarantined_workers.join(', '))}</code> (move lane or update token permissions to clear).</li>`);
+  }
 
   let disagreeHtml = '';
   if (Number(t.review_round || 0) > 0) {
@@ -243,6 +257,8 @@ export function renderAndBindTaskDetail(detail, ctx) {
       ${prioFmt.showOnCard ? `<span class="pill"${prioFmt.tone ? ` data-tone="${esc(prioFmt.tone)}"` : ''}>${esc(prioFmt.label)}</span>` : ''}
       ${t.approved_by ? `<span class="pill" data-tone="ok">Approved by ${esc(t.approved_by)}</span>` : (t.start_approved_by ? `<span class="pill" data-tone="ok">Start approved by ${esc(t.start_approved_by)}</span>` : '')}
       ${t.workspace ? `<span class="pill">${esc(t.workspace)}</span>` : ''}
+      ${t.needs_input_locked && t.status === 'blocked' ? '<span class="pill" data-tone="warn" title="Locked against headless auto-claims until human unblocks">Sticky needs_input</span>' : ''}
+      ${(Array.isArray(t.requires) ? t.requires : []).map((c) => `<span class="pill" title="Required worker capability">requires:${esc(c)}</span>`).join('')}
       ${t.remote_ref ? renderRemoteRefChip(t.remote_ref) : ''}
       <span class="td-summary-for">For: <strong>${esc(describeAssignment(t))}</strong></span>
     </div>
