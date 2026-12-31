@@ -87,7 +87,7 @@ class TestStoreAndTokens(unittest.TestCase):
     def test_worker_heartbeat_and_remote_config_override(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = BoardStore(Path(tmp) / "board.db")
-            w = store.worker_heartbeat("box-1", "chromebox", "agy", roles=["general"], fallbacks=[], mem_avail_mb=1200)
+            w = store.worker_heartbeat("box-1", "worker-host-1", "agy", roles=["general"], fallbacks=[], mem_avail_mb=1200)
             self.assertEqual(w["status"], "idle")
             self.assertTrue(w["online"])
             self.assertEqual(w["mem_avail_mb"], 1200)
@@ -98,7 +98,7 @@ class TestStoreAndTokens(unittest.TestCase):
             self.assertEqual(upd["roles"], ["backend"])
 
             # Subsequent worker heartbeat preserves server-side pause and role override
-            w2 = store.worker_heartbeat("box-1", "chromebox", "agy", roles=["general"], status="idle")
+            w2 = store.worker_heartbeat("box-1", "worker-host-1", "agy", roles=["general"], status="idle")
             self.assertTrue(w2["paused"])
             self.assertEqual(w2["status"], "paused")
             self.assertEqual(w2["roles"], ["backend"])
@@ -182,7 +182,7 @@ class TestStoreAndTokens(unittest.TestCase):
             self.assertEqual(ident["roles"], ["*"])
             self.assertEqual(ident["role"], "general")
             self.assertTrue(authorized_for_role(ident, "frontend"))
-            self.assertTrue(authorized_for_role(ident, "chromebox"))
+            self.assertTrue(authorized_for_role(ident, "ops"))
             self.assertFalse(ident["admin"])
 
             with self.assertRaises(ValueError):

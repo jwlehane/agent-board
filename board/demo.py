@@ -178,3 +178,88 @@ def seed_business_demo(store: BoardStore, plan_path: Optional[Path] = None) -> D
         "seeded_workers": len(DEMO_WORKERS),
         "lanes_created": imported.get("lanes_created") or [],
     }
+
+
+def seed_dev_demo(store: BoardStore) -> Dict[str, Any]:
+    """Seed the lightweight developer demo board (extracted from server.py)."""
+    for lane_name, lane_label, lane_desc in (
+        ("backend", "Backend", "Server, API and data work."),
+        ("review", "Review", "Plans and changes waiting on a human decision."),
+        ("ops", "Ops", "Infrastructure, certificates and deploys."),
+    ):
+        if store.get_lane(lane_name) is None:
+            store.create_lane(lane_name, display_name=lane_label, description=lane_desc)
+    store.create_task(
+        title="Add retry backoff to webhook client",
+        body="Implement exponential backoff with jitter for 429/5xx responses and add unit tests.",
+        role="backend",
+        tier="notify",
+        priority=3,
+        acceptance="Unit tests pass with 0 flaky retries.",
+        created_by="demo-seed",
+    )
+    t2 = store.create_task(
+        title="Review Q4 dependency upgrade plan",
+        body="Verify breaking changes before upgrading runtime libraries.",
+        role="review",
+        tier="gate",
+        priority=4,
+        acceptance="Human approval recorded on board.",
+        created_by="demo-seed",
+    )
+    store.handoff_task(
+        t2["id"],
+        author="laptop-claude",
+        harness="claude",
+        observation="Audited 14 packages; 2 minor version bumps have deprecated flags.",
+        conclusion="Safe to merge once flag migrations are reviewed.",
+        verification_method="Full pytest & smoke suite passed in isolated worktree.",
+    )
+    t3 = store.create_task(
+        title="Investigate staging TLS certificate renewal",
+        body="Confirm DNS-01 challenge credentials for staging subdomain.",
+        role="ops",
+        tier="notify",
+        priority=2,
+        created_by="demo-seed",
+    )
+    store.block_task(
+        t3["id"],
+        author="devbox-agy",
+        kind="needs_input",
+        reason="Waiting on staging DNS zone ID from team lead.",
+    )
+    t4 = store.create_task(
+        title="Bootstrap CI workflow and README quickstart",
+        body="Set up automated test execution on push and pull requests.",
+        role="general",
+        tier="silent",
+        priority=1,
+        created_by="demo-seed",
+    )
+    store.complete_task(t4["id"], author="devbox-agy", evidence="GitHub Actions workflow green.")
+    store.create_task(
+        title="Write release notes for the webhook retry change",
+        body="Any available Claude agent can pick this up; it is not tied to one machine.",
+        role="general",
+        tier="notify",
+        priority=2,
+        created_by="demo-seed",
+        assigned_harness="claude",
+    )
+    store.worker_heartbeat(
+        "laptop-claude", "macbook-pro", "claude-gui",
+        roles=["backend", "review"], fallbacks=["general"], status="idle",
+        last_action=f"Submitted handoff on {t2['id']}", mem_avail_mb=12400, agent_type="gui",
+    )
+    store.worker_heartbeat(
+        "devbox-agy", "linux-vm", "agy",
+        roles=["general", "ops"], fallbacks=[], status="idle",
+        last_action=f"Completed {t4['id']}", mem_avail_mb=4200, agent_type="cli",
+    )
+    store.worker_heartbeat(
+        "claude-duet-mobile", "claude.ai", "claude-duet",
+        roles=["review", "general"], fallbacks=[], status="idle",
+        last_action="Connected via Streamable HTTP MCP", mem_avail_mb=None, agent_type="cloud",
+    )
+    return {"ok": True, "seeded_tasks": 5, "seeded_workers": 3}

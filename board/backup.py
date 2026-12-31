@@ -247,12 +247,18 @@ def backup(
     return {"path": str(out), "manifest": manifest, "copied_with": copied, "pruned": pruned}
 
 
-def drill(db_path: Path, dest: Optional[Path] = None, scratch_root: Optional[Path] = None) -> Dict[str, Any]:
+def drill(
+    db_path: Path,
+    dest: Optional[Path] = None,
+    scratch_root: Optional[Path] = None,
+    tokens_path: Optional[Path] = None,
+) -> Dict[str, Any]:
     """Restore the newest backup into a scratch directory and compare it with the live board.
 
     Fails (``RuntimeError``) when there is no backup, the file no longer matches its
-    manifest, the restored copy fails SQLite's integrity check, or a card that was on
-    the live board when the backup was taken is missing from the restored copy.
+    manifest, the restored copy fails SQLite's integrity check, a card that was on
+    the live board when the backup was taken is missing from the restored copy, or
+    (when ``tokens_path`` is provided) pre-backup live tokens are missing from the backup.
     """
     dest = Path(dest) if dest else default_backup_dir()
     backups = list_backups(dest)
@@ -261,7 +267,44 @@ def drill(db_path: Path, dest: Optional[Path] = None, scratch_root: Optional[Pat
     newest = backups[-1]
     manifest = verified_manifest(newest)
     tok_raw = _verified_tokens(newest, manifest)
-    tok_count = len(_parse_registry(tok_raw, tokens_file_for(newest).name)["tokens"]) if tok_raw is not None else None
+    backup_toks = _parse_registry(tok_raw, tokens_file_for(newest).name)["tokens"] if tok_raw is not None else None
+    tok_count = len(backup_toks) if backup_toks is not None else None
+    if tok_count is not None and isinstance(manifest.get("tokens"), dict):
+        if manifest["tokens"].get("count") != tok_count:
+            raise RuntimeError(
+                f"Backup {newest.name} manifest token count ({manifest['tokens'].get('count')}) "
+                f"does not match token file count ({tok_count})."
+            )
+    warnings: List[str] = []
+    live_tok_count: Optional[int] = None
+    taken_at = int(manifest.get("taken_at") or 0)
+    if tokens_path is not None and Path(tokens_path).is_file():
+        live_raw = Path(tokens_path).read_bytes()
+        live_toks = _parse_registry(live_raw, str(tokens_path))["tokens"]
+        live_tok_count = len(live_toks)
+        if tok_raw is None and live_tok_count > 0 and any(
+            int(t.get("created_at") or 0) <= taken_at for t in live_toks if isinstance(t, dict)
+        ):
+            raise RuntimeError(
+                f"Live token registry has {live_tok_count} token(s), but backup {newest.name} "
+                "has no token file (check AGENT_BOARD_TOKENS)."
+            )
+        expected_prefixes = {
+            str(t["prefix"]) for t in live_toks
+            if isinstance(t, dict) and t.get("prefix") and int(t.get("created_at") or 0) < taken_at
+        }
+        backed_prefixes = {str(t["prefix"]) for t in (backup_toks or []) if isinstance(t, dict) and t.get("prefix")}
+        missing_toks = sorted(expected_prefixes - backed_prefixes)
+        if missing_toks:
+            raise RuntimeError(
+                f"Backup {newest.name} is missing {len(missing_toks)} live token(s) created before "
+                f"the backup: {', '.join(missing_toks[:5])}"
+            )
+        if live_tok_count != (tok_count or 0):
+            warnings.append(
+                f"Live tokens.json has {live_tok_count} token(s) vs {tok_count or 0} in backup "
+                f"{newest.name} (tokens changed since backup)."
+            )
 
     with tempfile.TemporaryDirectory(dir=str(scratch_root) if scratch_root else None, prefix="agent-board-drill-") as tmpd:
         restored = Path(tmpd) / "restored.db"
@@ -281,7 +324,7 @@ def drill(db_path: Path, dest: Optional[Path] = None, scratch_root: Optional[Pat
     live = sqlite3.connect(f"file:{Path(db_path)}?mode=ro", uri=True, timeout=15.0)
     try:
         # Cards created in the same second as the backup may or may not be in it; leave them out.
-        expected = set(_card_ids(live, created_before=int(manifest.get("taken_at") or 0)))
+        expected = set(_card_ids(live, created_before=taken_at))
     finally:
         live.close()
     missing = sorted(expected - restored_ids)
@@ -298,6 +341,8 @@ def drill(db_path: Path, dest: Optional[Path] = None, scratch_root: Optional[Pat
         "expected_cards": len(expected),
         "by_status": by_status,
         "tokens": tok_count,
+        "live_tokens": live_tok_count,
+        "warnings": warnings,
     }
 
 

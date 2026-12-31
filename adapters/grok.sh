@@ -3,7 +3,7 @@
 # Expected env: PROMPT_FILE, CARD_ID, CARD_PRIORITY, CARD_TIER, RUN_LOG,
 #               GROK_SKIP_PERMISSIONS (0|1), GROK_MODEL / GROK_MODEL_{FAST,STANDARD,DEEP} (optional),
 #               GROK_EFFORT (optional: auto|low|medium|high|...), CARD_THINKING_LEVEL, EFFECTIVE_THINKING_LEVEL
-set -euo pipefail
+set -euo pipefail; exec 200>&-
 
 GROK_BIN="$(command -v grok || echo "$HOME/.local/bin/grok")"
 PROMPT="$(cat "$PROMPT_FILE")"
@@ -43,7 +43,7 @@ if [[ "${GROK_SKIP_PERMISSIONS:-0}" == "1" ]]; then
   EXTRA_FLAGS+=("${GROK_AUTO_FLAG:---full-auto}")
 fi
 
-GROK_TIMEOUT_SEC="${GROK_TIMEOUT_SEC:-1500}"
+GROK_TIMEOUT_SEC="${GROK_TIMEOUT_SEC:-${ADAPTER_TIMEOUT_SEC:-1500}}"
 RUN_CMD=("$GROK_BIN" "${EXTRA_FLAGS[@]}" -p "$PROMPT")
 if command -v timeout >/dev/null 2>&1 && [[ "$GROK_TIMEOUT_SEC" =~ ^[0-9]+$ ]] && (( GROK_TIMEOUT_SEC > 0 )); then
   RUN_CMD=(timeout --signal=TERM --kill-after=30 "$GROK_TIMEOUT_SEC" "${RUN_CMD[@]}")

@@ -49,7 +49,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional
 
 _REGISTRY_LOCK = threading.Lock()
 _LAST_USED_CACHE: Dict[tuple[str, str], int] = {}
@@ -122,6 +122,18 @@ def _normalize_approver_roles(raw: Optional[List[str] | str]) -> Optional[List[s
     return out or None
 
 
+def _clean_bound_worker_id(raw: Optional[str]) -> Optional[str]:
+    """Validate optional bound_worker_id; empty/None clears binding."""
+    if raw is None:
+        return None
+    val = str(raw).strip()
+    if not val:
+        return None
+    if len(val) > 128 or any(ord(ch) < 32 for ch in val):
+        raise ValueError("bound_worker_id must be <= 128 printable characters.")
+    return val
+
+
 def issue_token(
     roles: List[str] | str,
     harness: str = "generic",
@@ -131,6 +143,7 @@ def issue_token(
     human: bool = False,
     advisor: bool = False,
     approver_roles: Optional[List[str] | str] = None,
+    bound_worker_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Mint a new scoped token, store its SHA-256 hash, and return the raw token once.
 
@@ -143,6 +156,9 @@ def issue_token(
     """
     if advisor and (admin or human):
         raise ValueError("An advisor token is read-only; it cannot also be admin or human.")
+    clean_bound = _clean_bound_worker_id(bound_worker_id)
+    if advisor and clean_bound:
+        raise ValueError("An advisor token is read-only; it cannot be bound to a worker.")
     if isinstance(roles, str):
         role_list = [r.strip() for r in roles.split(",") if r.strip()]
     else:
@@ -153,7 +169,10 @@ def issue_token(
         role_list = ["admin"] if admin else ["general"]
 
     app_roles = _normalize_approver_roles(approver_roles) if (human and not advisor) else None
-    raw_token, rec = _new_token_record(role_list, harness, label, admin, human, advisor, approver_roles=app_roles)
+    raw_token, rec = _new_token_record(
+        role_list, harness, label, admin, human, advisor,
+        approver_roles=app_roles, bound_worker_id=clean_bound,
+    )
     with _REGISTRY_LOCK:
         reg = load_registry(path)
         reg["tokens"].append(rec)
@@ -169,6 +188,7 @@ def _new_token_record(
     human: bool,
     advisor: bool,
     approver_roles: Optional[List[str]] = None,
+    bound_worker_id: Optional[str] = None,
 ) -> tuple[str, Dict[str, Any]]:
     raw_token = "abt_" + secrets.token_hex(24)
     rec = {
@@ -180,6 +200,7 @@ def _new_token_record(
         "human": bool(human),
         "advisor": bool(advisor),
         "approver_roles": None if (advisor or not human) else approver_roles,
+        "bound_worker_id": None if advisor else bound_worker_id,
         "label": label,
         "created_at": int(time.time()),
         "last_used_at": None,
@@ -367,6 +388,7 @@ def _record_to_identity(rec: Dict[str, Any]) -> Dict[str, Any]:
         "human": human,
         "advisor": advisor,
         "approver_roles": app_roles,
+        "bound_worker_id": None if advisor else _clean_bound_worker_id(rec.get("bound_worker_id")),
         "label": rec.get("label", ""),
     }
 
@@ -375,6 +397,7 @@ def _public_token_record(rec: Dict[str, Any], path: Path | str | None, now: int)
     item = {k: v for k, v in rec.items() if k != "sha256"}
     item["human"] = bool(item.get("human", False))
     item["advisor"] = bool(item.get("advisor", False))
+    item["bound_worker_id"] = None if item["advisor"] else _clean_bound_worker_id(item.get("bound_worker_id"))
     item["approver_roles"] = (
         _normalize_approver_roles(item.get("approver_roles"))
         if (item["human"] and not item["advisor"])
@@ -442,8 +465,9 @@ def update_token(
     path: Path | str | None = None,
     human: Optional[bool] = None,
     approver_roles: Optional[List[str] | str] = None,
+    bound_worker_id: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Update roles, admin/human flags, label, harness, or approver_roles of an existing token."""
+    """Update roles, admin/human flags, label, harness, approver_roles, or bound_worker_id of a token."""
     pref = (prefix or "").strip()
     if len(pref) < 6:
         return None
@@ -459,7 +483,10 @@ def update_token(
         if target is None:
             return None
 
-        if target.get("advisor") and (bool(admin) or bool(human) or roles is not None or approver_roles is not None):
+        if target.get("advisor") and (
+            bool(admin) or bool(human) or roles is not None or approver_roles is not None
+            or bool(_clean_bound_worker_id(bound_worker_id))
+        ):
             raise ValueError(
                 "An advisor token stays read-only: it cannot gain admin, human or lanes. "
                 "Mint a separate token for that."
@@ -481,6 +508,8 @@ def update_token(
             target["approver_roles"] = None
         elif approver_roles is not None:
             target["approver_roles"] = _normalize_approver_roles(approver_roles)
+        if bound_worker_id is not None:
+            target["bound_worker_id"] = _clean_bound_worker_id(bound_worker_id)
         if label is not None:
             target["label"] = str(label)
         if harness is not None and str(harness).strip():
@@ -488,6 +517,46 @@ def update_token(
 
         save_registry(reg, path)
         return _public_token_record(target, path, now)
+
+
+def matching_worker_token_prefixes(
+    worker_id: str,
+    *,
+    token_prefix: str = "",
+    path: Path | str | None = None,
+    exclude_prefix: str = "",
+    match_labels: Optional[List[str]] = None,
+) -> List[str]:
+    """Return non-admin, non-human, non-advisor token prefixes belonging to ``worker_id``.
+
+    Tier 1 matches exact ``token_prefix`` or ``bound_worker_id``. Tier 2 legacy fallback
+    runs ONLY when Tier 1 finds nothing and ``token_prefix`` is empty, matching unbound
+    tokens whose label equals ``worker_id`` (or an entry in ``match_labels``).
+    """
+    wid = (worker_id or "").strip().lower()
+    want_pref = (token_prefix or "").strip()
+    excl = (exclude_prefix or "").strip()
+    eligible = [
+        t for t in list_tokens(path)
+        if not (t.get("admin") or t.get("human") or t.get("advisor"))
+        and str(t.get("prefix") or "") not in ("", excl)
+    ]
+    tier1 = [
+        str(t["prefix"]) for t in eligible
+        if (want_pref and str(t["prefix"]) == want_pref)
+        or (wid and str(t.get("bound_worker_id") or "").strip().lower() == wid)
+    ]
+    if tier1 or want_pref:
+        return tier1
+    labels = {wid} if wid else set()
+    for lbl in match_labels or []:
+        clean = str(lbl or "").strip().lower()
+        if clean:
+            labels.add(clean)
+    return [
+        str(t["prefix"]) for t in eligible
+        if not t.get("bound_worker_id") and str(t.get("label") or "").strip().lower() in labels
+    ]
 
 
 def list_tokens(path: Path | str | None = None) -> List[Dict[str, Any]]:
@@ -593,31 +662,114 @@ def reads_all_lanes(identity: Optional[Dict[str, Any]]) -> bool:
     return bool(identity and (identity.get("admin") or identity.get("advisor")))
 
 
-def authorized_for_role(identity: Dict[str, Any], role: Optional[str]) -> bool:
+def enforce_bound_worker(
+    identity: Dict[str, Any],
+    requested_worker_id: Optional[str],
+    *,
+    fallback: str = "",
+) -> str:
+    """Validate requested_worker_id against identity['bound_worker_id']; return effective worker_id."""
+    bound = str(identity.get("bound_worker_id") or "").strip()
+    req = str(requested_worker_id or "").strip()
+    if bound:
+        if req and req.lower() != bound.lower():
+            raise PermissionError(f"Token is bound to worker '{bound}' and cannot act as '{req}'.")
+        return bound
+    return req or fallback
+
+
+def is_active_claimer(identity: Dict[str, Any], task: Optional[Mapping[str, Any]]) -> bool:
+    """True when non-advisor ``identity`` holds the active build or review claim on ``task``."""
+    if not identity or not task or identity.get("advisor"):
+        return False
+    status = str(task.get("status") or "")
+    pref = str(identity.get("prefix") or "").strip()
+    is_abt = pref.startswith("abt_")
+    bound_wid = str(identity.get("bound_worker_id") or "").strip().lower()
+    if status == "running":
+        if is_abt and pref == str(task.get("claim_principal") or "").strip():
+            return True
+        task_wid = str(task.get("worker_id") or "").strip().lower()
+        return bool(bound_wid and task_wid and bound_wid == task_wid)
+    if status == "review":
+        if is_abt and pref == str(task.get("reviewer_principal") or "").strip():
+            return True
+        rev_wid = str(task.get("reviewer_worker") or "").strip().lower()
+        return bool(bound_wid and rev_wid and bound_wid == rev_wid)
+    return False
+
+
+def _canon_role(role: Optional[str], resolve_role: Optional[Callable[[str], str]] = None) -> str:
+    clean = str(role or "").strip().lower()
+    if not clean or clean == "*" or resolve_role is None:
+        return clean
+    return str(resolve_role(clean) or clean).strip().lower()
+
+
+def authorized_for_role(
+    identity: Dict[str, Any],
+    role: Optional[str],
+    *,
+    resolve_role: Optional[Callable[[str], str]] = None,
+    task: Optional[Mapping[str, Any]] = None,
+) -> bool:
     """May this identity act on cards in ``role``? Advisors may not act anywhere."""
     if identity.get("advisor"):
         return False
     if identity.get("admin"):
         return True
-    if not role:
+    if task is not None and is_active_claimer(identity, task):
+        return True
+    target = str(role or "").strip().lower()
+    if not target:
         return False
-    roles = set(identity.get("roles") or [])
-    return "*" in roles or role in roles
+    raw_roles = {str(r).strip().lower() for r in (identity.get("roles") or []) if str(r).strip()}
+    if "*" in raw_roles or target in raw_roles:
+        return True
+    if resolve_role is None:
+        return False
+    canon_target = _canon_role(target, resolve_role)
+    if canon_target in raw_roles:
+        return True
+    return canon_target in {_canon_role(r, resolve_role) for r in raw_roles}
 
 
-def can_approve_role(identity: Optional[Dict[str, Any]], role: Optional[str]) -> bool:
+def can_approve_role(
+    identity: Optional[Dict[str, Any]],
+    role: Optional[str],
+    *,
+    resolve_role: Optional[Callable[[str], str]] = None,
+) -> bool:
     """May this human identity approve gate cards in ``role``?"""
     if not identity or not is_human(identity) or is_advisor(identity):
         return False
     app_roles = _normalize_approver_roles(identity.get("approver_roles"))
     if app_roles:
-        return "*" in app_roles or (bool(role) and str(role).strip().lower() in app_roles)
-    return authorized_for_role(identity, role)
+        if "*" in app_roles:
+            return True
+        if not role:
+            return False
+        target = str(role).strip().lower()
+        if target in app_roles:
+            return True
+        if resolve_role is None:
+            return False
+        canon_target = _canon_role(target, resolve_role)
+        return canon_target in {_canon_role(r, resolve_role) for r in app_roles}
+    return authorized_for_role(identity, role, resolve_role=resolve_role)
 
 
-def authorized_to_read(identity: Dict[str, Any], role: Optional[str]) -> bool:
+def authorized_to_read(
+    identity: Dict[str, Any],
+    role: Optional[str],
+    *,
+    resolve_role: Optional[Callable[[str], str]] = None,
+    task: Optional[Mapping[str, Any]] = None,
+) -> bool:
     """May this identity read (and comment on) cards in ``role``?"""
-    return reads_all_lanes(identity) or authorized_for_role(identity, role)
+    return reads_all_lanes(identity) or authorized_for_role(
+        identity, role, resolve_role=resolve_role, task=task,
+    )
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -639,6 +791,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         action="store_true",
         help="Read-only advisor token: reads every lane and can comment, nothing else",
     )
+    ai.add_argument("--bound-worker-id", "--bound-worker", dest="bound_worker_id", default=None, help="Bind token to one worker_id")
     ai.add_argument("--path", default=None, help="Path to tokens.json")
 
     av = sub.add_parser("invite", help="Create a one-time link that gives a person a human approver token (interactive terminal)")
@@ -661,7 +814,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 1
         try:
             res = issue_token(
-                args.roles, args.harness, args.label, args.admin, args.path, human=args.human, advisor=args.advisor
+                args.roles, args.harness, args.label, args.admin, args.path,
+                human=args.human, advisor=args.advisor, bound_worker_id=args.bound_worker_id,
             )
         except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)

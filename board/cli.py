@@ -857,6 +857,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_hb = sub.add_parser("heartbeat", help="Extend claim lease on a running task")
     sp_hb.add_argument("task_id")
     sp_hb.add_argument("--run-id", type=int, default=None)
+    sp_hb.add_argument("--worker-id", default=cfg.get("worker_id", ""))
+    sp_hb.add_argument("--branch", default="")
 
     sp_cmt = sub.add_parser("comment", help="Add a comment to a task")
     sp_cmt.add_argument("task_id")
@@ -873,6 +875,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_ho.add_argument("--deliverable", action="append", default=[])
     sp_ho.add_argument("--next-action", default="")
     sp_ho.add_argument("--run-id", type=int, default=None)
+    sp_ho.add_argument("--worker-id", default=cfg.get("worker_id", ""))
 
     sp_done = sub.add_parser("complete", help="Mark task done")
     sp_done.add_argument("task_id")
@@ -880,6 +883,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_done.add_argument("--deliverable", action="append", default=[])
     sp_done.add_argument("--next-action", default="")
     sp_done.add_argument("--run-id", type=int, default=None)
+    sp_done.add_argument("--worker-id", default=cfg.get("worker_id", ""))
 
     sp_ship = sub.add_parser("ship", help="Mark a done card shipped/cleared")
     sp_ship.add_argument("task_id")
@@ -890,6 +894,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_blk.add_argument("--kind", default="needs_input", choices=["dependency", "needs_input", "capability", "transient"])
     sp_blk.add_argument("--reason", required=True)
     sp_blk.add_argument("--run-id", type=int, default=None)
+    sp_blk.add_argument("--worker-id", default=cfg.get("worker_id", ""))
 
     sp_unblk = sub.add_parser("unblock", help="Return blocked/review task to ready")
     sp_unblk.add_argument("task_id")
@@ -1071,6 +1076,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="Read-only advisor token: reads every lane and can comment, nothing else.",
     )
     t_iss.add_argument("--approver-roles", default=None, help="Comma-separated lanes this human token may approve")
+    t_iss.add_argument("--bound-worker-id", "--bound-worker", dest="bound_worker_id", default=None, help="Bind token to one worker_id")
     t_inv = tok_sub.add_parser(
         "invite", help="Create a one-time link that gives a person a human approver token in their browser"
     )
@@ -1088,6 +1094,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     t_upd.add_argument("prefix")
     t_upd.add_argument("--roles", default=None)
     t_upd.add_argument("--approver-roles", default=None, help="Comma-separated lanes this human token may approve (empty clears)")
+    t_upd.add_argument("--bound-worker-id", "--bound-worker", dest="bound_worker_id", default=None, help="Bind token to one worker_id (empty clears)")
     t_upd.add_argument("--harness", default=None)
     t_upd.add_argument("--label", default=None)
     t_adm = t_upd.add_mutually_exclusive_group()
@@ -1187,11 +1194,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                         f", copied with {res_b['copied_with']}" if res_b["copied_with"] else ""
                     ))
                 else:
-                    res_b = backup_mod.drill(db_p, dest_p)
+                    res_b = backup_mod.drill(db_p, dest_p, tokens_path=default_tokens_path())
+                    tok_part = (
+                        f"; {res_b['tokens']} tokens backed up"
+                        if res_b.get("tokens") is not None
+                        else "; no token file in backup"
+                    )
                     detail = (
                         f"Restored {res_b['backup']}: {res_b['restored_cards']} cards; "
-                        f"all {res_b['expected_cards']} cards created before the backup are present"
+                        f"all {res_b['expected_cards']} cards created before the backup are present{tok_part}"
                     )
+                    for warn in res_b.get("warnings") or []:
+                        print(f"Warning: {warn}", file=sys.stderr)
+                        detail += f" ({warn})"
             except (RuntimeError, OSError, sqlite3.Error) as exc:
                 store_b.record_health_check(name, False, str(exc), label=label, max_age_sec=max_age)
                 print(f"Error: {label} failed: {exc}", file=sys.stderr)
@@ -1406,7 +1421,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                 res = client._req("POST", "/api/tasks/next", payload)
                 _print_out(res.get("task") or {}, args.as_json)
             elif args.cmd == "heartbeat":
-                _print_out(client._req("POST", f"/api/tasks/{quote(args.task_id, safe='')}/heartbeat", {"run_id": args.run_id}), args.as_json)
+                hb_task_payload: Dict[str, Any] = {"run_id": args.run_id}
+                if args.worker_id:
+                    hb_task_payload["worker_id"] = args.worker_id
+                if args.branch:
+                    hb_task_payload["branch_name"] = args.branch
+                _print_out(client._req("POST", f"/api/tasks/{quote(args.task_id, safe='')}/heartbeat", hb_task_payload), args.as_json)
             elif args.cmd == "comment":
                 _print_out(client._req("POST", f"/api/tasks/{quote(args.task_id, safe='')}/comment", {"body": args.body}), args.as_json)
             elif args.cmd == "handoff":
@@ -1424,6 +1444,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                             "deliverables": args.deliverable or None,
                             "next_human_action": args.next_action,
                             "run_id": args.run_id,
+                            **({"worker_id": args.worker_id} if args.worker_id else {}),
                         },
                     ),
                     args.as_json,
@@ -1433,6 +1454,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     client._req("POST", f"/api/tasks/{quote(args.task_id, safe='')}/complete", {
                         "evidence": args.evidence, "run_id": args.run_id,
                         "deliverables": args.deliverable or None, "next_human_action": args.next_action,
+                        **({"worker_id": args.worker_id} if args.worker_id else {}),
                     }),
                     args.as_json,
                 )
@@ -1456,7 +1478,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     client._req(
                         "POST",
                         f"/api/tasks/{quote(args.task_id, safe='')}/block",
-                        {"kind": args.kind, "reason": args.reason, "run_id": args.run_id},
+                        {"kind": args.kind, "reason": args.reason, "run_id": args.run_id,
+                         **({"worker_id": args.worker_id} if args.worker_id else {})},
                     ),
                     args.as_json,
                 )
@@ -1544,6 +1567,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                             "label": args.label,
                             "admin": args.admin, "human": args.human, "advisor": args.advisor,
                             **({"approver_roles": args.approver_roles} if args.approver_roles is not None else {}),
+                            **({"bound_worker_id": args.bound_worker_id} if args.bound_worker_id is not None else {}),
                         },
                     )
                     if args.as_json:
@@ -1579,6 +1603,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                         payload["human"] = args.human
                     if args.approver_roles is not None:
                         payload["approver_roles"] = args.approver_roles
+                    if args.bound_worker_id is not None:
+                        payload["bound_worker_id"] = args.bound_worker_id
                     res = client._req("PATCH", f"/api/tokens/{quote(args.prefix, safe='')}", payload)
                     _print_out(res.get("token", res), args.as_json)
                 elif args.tok_cmd == "revoke":
@@ -1655,7 +1681,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                     args.as_json,
                 )
             elif args.cmd == "heartbeat":
-                _print_out(store.heartbeat_task(args.task_id, run_id=args.run_id), args.as_json)
+                _print_out(
+                    store.heartbeat_task(
+                        args.task_id, run_id=args.run_id,
+                        worker_id=args.worker_id or "", branch_name=args.branch or "",
+                    ),
+                    args.as_json,
+                )
             elif args.cmd == "comment":
                 _print_out(store.add_comment(args.task_id, "local-cli", args.body), args.as_json)
             elif args.cmd == "handoff":
@@ -1673,6 +1705,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         args.run_id,
                         deliverables=args.deliverable or None,
                         next_human_action=args.next_action,
+                        worker_id=args.worker_id or "",
                     ),
                     args.as_json,
                 )
@@ -1681,6 +1714,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     store.complete_task(
                         args.task_id, "local-cli", args.evidence, args.run_id,
                         deliverables=args.deliverable or None, next_human_action=args.next_action,
+                        worker_id=args.worker_id or "",
                     ),
                     args.as_json,
                 )
@@ -1700,7 +1734,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                     args.as_json,
                 )
             elif args.cmd == "block":
-                _print_out(store.block_task(args.task_id, "local-cli", args.kind, args.reason, args.run_id), args.as_json)
+                _print_out(
+                    store.block_task(
+                        args.task_id, "local-cli", args.kind, args.reason, args.run_id,
+                        worker_id=args.worker_id or "",
+                    ),
+                    args.as_json,
+                )
             elif args.cmd == "unblock":
                 _print_out(store.unblock_or_requeue(args.task_id, "local-cli", args.note), args.as_json)
             elif args.cmd == "approve":
@@ -1780,7 +1820,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                     if args.human and not confirm_human_issuance():
                         raise BoardError("Human approver token not minted.", 403)
                     try:
-                        res = issue_token(args.roles, args.harness, args.label, args.admin, human=args.human, advisor=args.advisor, approver_roles=args.approver_roles)
+                        res = issue_token(
+                            args.roles, args.harness, args.label, args.admin,
+                            human=args.human, advisor=args.advisor,
+                            approver_roles=args.approver_roles, bound_worker_id=args.bound_worker_id,
+                        )
                     except ValueError as exc:
                         raise BoardError(str(exc), 400) from exc
                     if args.as_json:
@@ -1807,7 +1851,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                     if args.human and not confirm_human_issuance():
                         raise BoardError("Human approver flag not granted.", 403)
                     try:
-                        updated = update_token(args.prefix, roles=args.roles, admin=args.admin, label=args.label, harness=args.harness, human=args.human, approver_roles=args.approver_roles)
+                        updated = update_token(
+                            args.prefix, roles=args.roles, admin=args.admin, label=args.label,
+                            harness=args.harness, human=args.human, approver_roles=args.approver_roles,
+                            bound_worker_id=args.bound_worker_id,
+                        )
                     except ValueError as exc:
                         raise BoardError(str(exc), 400) from exc
                     if updated is None:

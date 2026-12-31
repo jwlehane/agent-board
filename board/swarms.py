@@ -441,6 +441,10 @@ def run_swarm_cli(args: Any, store: Any, client: Any) -> int:
                 kwargs["has_depends_on"] = True
             if "parent_id" in kwargs:
                 kwargs["has_parent_id"] = True
+            tok = getattr(args, "token", "") or ""
+            if tok:
+                from board.tokens import is_human, resolve_token
+                kwargs["is_human"] = is_human(resolve_token(tok, record_usage=False))
             res = store.update_task(args.task_id, **kwargs)
         print(json.dumps(res, indent=2))
         return 0

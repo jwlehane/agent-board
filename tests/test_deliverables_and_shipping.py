@@ -53,7 +53,7 @@ class TestDeliverablesAndShipping(unittest.TestCase):
             "CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'ready', "
             "role TEXT NOT NULL DEFAULT 'general', created_at INTEGER NOT NULL)"
         )
-        conn.execute("INSERT INTO tasks(id, title, status, role, created_at) VALUES ('t_old', 'Old', 'done', 'gb', 100)")
+        conn.execute("INSERT INTO tasks(id, title, status, role, created_at) VALUES ('t_old', 'Old', 'done', 'backend', 100)")
         conn.commit()
         deliverables.apply_migration_v14(conn)
         deliverables.apply_migration_v14(conn)  # idempotent

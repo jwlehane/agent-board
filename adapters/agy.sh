@@ -5,7 +5,7 @@
 #               AGY_EFFORT (optional: auto|low|medium|high|...), AGY_ALLOW_EFFORT (0|1),
 #               AGY_SERVER_MODE (optional: auto|isolated|shared),
 #               CARD_THINKING_LEVEL, EFFECTIVE_THINKING_LEVEL
-set -euo pipefail
+set -euo pipefail; exec 200>&-
 
 AGY_BIN="$(command -v agy-headless || command -v agy || echo "$HOME/.local/bin/agy")"
 PROMPT="$(cat "$PROMPT_FILE")"
@@ -67,7 +67,7 @@ build_flags() {
   fi
 }
 
-AGY_TIMEOUT_SEC="${AGY_TIMEOUT_SEC:-1500}"
+AGY_TIMEOUT_SEC="${AGY_TIMEOUT_SEC:-${ADAPTER_TIMEOUT_SEC:-1500}}"
 TMP_OUT="$(mktemp)"
 trap 'rm -f "$TMP_OUT"' EXIT
 

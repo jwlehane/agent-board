@@ -196,6 +196,10 @@ class ReviewsStoreMixin:
                 holder = (row["reviewer_worker"] or "").strip()
                 if holder and holder.lower() != worker.lower():
                     raise BoardError(f"Task '{task_id}' is being reviewed by '{holder}'.", 409)
+                if run_id is not None:
+                    self._verify_run_ownership_conn(
+                        conn, row, run_id=run_id, worker_id=worker, is_review_slot=True,
+                    )
 
                 def _end_run(outcome: str) -> None:
                     if run_id is not None:

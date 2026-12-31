@@ -3,10 +3,34 @@
 
 from __future__ import annotations
 
+import os
 import time
 from typing import Any, Dict, List, Optional
 
 from board.webhooks import emit_event
+
+DEFAULT_STALE_SWEEP_DAYS = 10
+DEFAULT_STALE_SWEEP_INTERVAL_SEC = 3600
+
+
+def default_stale_sweep_days() -> int:
+    raw = os.environ.get("AGENT_BOARD_STALE_SWEEP_DAYS")
+    if raw is None or not raw.strip():
+        return DEFAULT_STALE_SWEEP_DAYS
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return DEFAULT_STALE_SWEEP_DAYS
+
+
+def default_stale_sweep_interval_sec() -> float:
+    raw = os.environ.get("AGENT_BOARD_STALE_SWEEP_INTERVAL_SEC")
+    if raw is None or not raw.strip():
+        return float(DEFAULT_STALE_SWEEP_INTERVAL_SEC)
+    try:
+        return float(raw.strip())
+    except ValueError:
+        return float(DEFAULT_STALE_SWEEP_INTERVAL_SEC)
 
 
 class MaintenanceStoreMixin:
@@ -107,6 +131,26 @@ class MaintenanceStoreMixin:
                 raise
             finally:
                 conn.close()
+
+    def tick_stale_sweep(
+        self,
+        *,
+        stale_days: Optional[int] = None,
+        interval_sec: Optional[float] = None,
+        now_mono: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Run periodic stale-card sweep if enabled and due; safe for _sched_loop."""
+        days = default_stale_sweep_days() if stale_days is None else int(stale_days)
+        every = default_stale_sweep_interval_sec() if interval_sec is None else float(interval_sec)
+        if days <= 0 or every <= 0:
+            return {"disabled": True, "expired_count": 0}
+        mono = time.monotonic() if now_mono is None else float(now_mono)
+        with self._lock:
+            last = getattr(self, "_last_stale_sweep_mono", None)
+            if last is not None and (mono - last) < every:
+                return {"skipped": True, "expired_count": 0}
+            self._last_stale_sweep_mono = mono
+        return self.sweep_stale_tasks(stale_days=days, apply=True, author="scheduler")
 
     def archive_task(
         self,

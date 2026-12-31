@@ -59,7 +59,7 @@ setup_card_worktree() {
   fi
 
   if [[ -n "${BOARD_CLI:-}" && -n "${CARD_ID:-}" && -n "${WT_BRANCH:-}" ]]; then
-    "$BOARD_CLI" edit "$CARD_ID" --branch "$WT_BRANCH" >/dev/null 2>&1 || true
+    "$BOARD_CLI" heartbeat "$CARD_ID" ${RUN_ID:+--run-id "$RUN_ID"} ${WORKER_ID:+--worker-id "$WORKER_ID"} --branch "$WT_BRANCH" >/dev/null 2>&1 || true
   fi
 
   export CARD_WORK_DIR WT_BRANCH WT_BASE_SHA

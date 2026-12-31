@@ -583,6 +583,85 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
             finally:
                 conn.close()
 
+    def _expand_allowed_roles_conn(self, conn: sqlite3.Connection, allowed_roles: List[str]) -> List[str]:
+        """Expand allowed roles to include canonical names and all aliases of those lanes."""
+        out: List[str] = []
+        canon_targets: set[str] = set()
+        for r in allowed_roles:
+            raw = str(r or "").strip()
+            if not raw:
+                continue
+            canon = self._resolve_lane_conn(conn, raw)
+            canon_targets.add(canon.lower())
+            for cand in (raw, canon):
+                if cand and cand not in out:
+                    out.append(cand)
+        if canon_targets:
+            for lrow in conn.execute("SELECT name, aliases_json FROM lanes").fetchall():
+                lname = str(lrow["name"] or "").strip()
+                if lname.lower() not in canon_targets:
+                    continue
+                if lname not in out:
+                    out.append(lname)
+                try:
+                    aliases = json.loads(lrow["aliases_json"] or "[]")
+                except (TypeError, ValueError):
+                    aliases = []
+                for al in aliases if isinstance(aliases, list) else []:
+                    al_s = str(al or "").strip()
+                    if al_s and al_s not in out:
+                        out.append(al_s)
+        return out
+
+    def _verify_run_ownership_conn(
+        self,
+        conn: sqlite3.Connection,
+        row: sqlite3.Row,
+        *,
+        run_id: Optional[int],
+        worker_id: str = "",
+        allow_same_review_complete: bool = False,
+        is_review_slot: bool = False,
+    ) -> None:
+        tid = str(row["id"])
+        w_clean = (worker_id or "").strip().lower()
+        if run_id is not None:
+            rrow = conn.execute(
+                "SELECT id, worker_id, ended_at, outcome, notes FROM runs WHERE id=? AND task_id=?",
+                (int(run_id), tid),
+            ).fetchone()
+            if not rrow:
+                raise BoardError(f"Run '{run_id}' does not exist for task '{tid}'.", 409)
+            run_w = str(rrow["worker_id"] or "").strip().lower()
+            if w_clean and run_w and w_clean != run_w:
+                raise BoardError(f"Run '{run_id}' belongs to worker '{rrow['worker_id']}', not '{worker_id}'.", 409)
+            if rrow["ended_at"] is not None:
+                latest_id = conn.execute("SELECT MAX(id) FROM runs WHERE task_id=?", (tid,)).fetchone()[0]
+                if not (
+                    allow_same_review_complete
+                    and row["status"] == "review"
+                    and rrow["outcome"] == "review"
+                    and int(latest_id or 0) == int(run_id)
+                ):
+                    raise BoardError(
+                        f"Stale run_id '{run_id}' for task '{tid}' (already ended: {rrow['outcome'] or 'closed'}).",
+                        409,
+                    )
+            if is_review_slot or str(rrow["notes"] or "") == "review":
+                holder = str(row["reviewer_worker"] or "").strip().lower()
+                if row["status"] != "review" or (run_w and holder and holder != run_w):
+                    raise BoardError(f"Run '{run_id}' no longer holds the review slot on task '{tid}'.", 409)
+            elif not (allow_same_review_complete and row["status"] == "review"):
+                if row["status"] != "running":
+                    raise BoardError(f"Task '{tid}' is '{row['status']}', not 'running' for run '{run_id}'.", 409)
+                cur_w = str(row["worker_id"] or "").strip().lower()
+                if run_w and cur_w and cur_w != run_w:
+                    raise BoardError(f"Task '{tid}' is now claimed by '{row['worker_id']}', not run '{run_id}'.", 409)
+        elif w_clean and row["status"] == "running":
+            cur_w = str(row["worker_id"] or "").strip().lower()
+            if cur_w and w_clean != cur_w:
+                raise BoardError(f"Task '{tid}' is claimed by worker '{row['worker_id']}', not '{worker_id}'.", 409)
+
     def list_tasks(
         self,
         status: Optional[str] = None,
@@ -618,12 +697,9 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                 if allowed_roles is not None and "*" not in allowed_roles:
                     if not allowed_roles:
                         return []
-                    expanded_allowed = list(
-                        dict.fromkeys(
-                            [r for r in allowed_roles]
-                            + [self._resolve_lane_conn(conn, r) for r in allowed_roles]
-                        )
-                    )
+                    expanded_allowed = self._expand_allowed_roles_conn(conn, allowed_roles)
+                    if not expanded_allowed:
+                        return []
                     placeholders = ",".join("?" for _ in expanded_allowed)
                     clauses.append(f"role IN ({placeholders})")
                     params.extend(expanded_allowed)
@@ -675,7 +751,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                 expanded_roles = (
                     None
                     if (allowed_roles is None or "*" in allowed_roles)
-                    else list(dict.fromkeys(list(allowed_roles) + [self._resolve_lane_conn(conn, r) for r in allowed_roles]))
+                    else self._expand_allowed_roles_conn(conn, allowed_roles)
                 )
                 return {
                     "task": task_dict,
@@ -698,6 +774,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
         lease_sec: int = DEFAULT_LEASE_SEC,
         include_reviews: bool = False,
         principal: str = "",
+        allowed_roles: Optional[List[str]] = None,
     ) -> Optional[Dict[str, Any]]:
         """Atomically claim the highest-priority ready task matching ordered roles.
 
@@ -739,29 +816,42 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                 conn.execute("BEGIN IMMEDIATE")
                 self._sweep_expired_leases(conn)
 
+                expanded_allowed: Optional[List[str]] = None
+                if allowed_roles is not None and "*" not in allowed_roles:
+                    expanded_allowed = [r.lower() for r in self._expand_allowed_roles_conn(conn, allowed_roles)]
+                    if not expanded_allowed:
+                        conn.execute("COMMIT")
+                        return None
+
                 resolved_order: List[str] = []
                 for rname in role_order:
                     canon = self._resolve_lane_conn(conn, rname)
-                    if canon not in resolved_order:
+                    if canon not in resolved_order and (expanded_allowed is None or canon.lower() in expanded_allowed):
                         resolved_order.append(canon)
-                    if rname != "*" and rname not in resolved_order:
+                    if rname != "*" and rname not in resolved_order and (expanded_allowed is None or rname.lower() in expanded_allowed):
                         resolved_order.append(rname)
 
                 chosen = None
                 review_pick = None
-                # Direct worker assignments cross lane boundaries: if a card is
-                # explicitly assigned to this worker, claim it before lane scans.
+                # Direct worker assignments cross lane boundaries for unrestricted callers;
+                # scoped HTTP/MCP tokens remain restricted to expanded_allowed.
                 if claimer_worker:
+                    direct_params: List[Any] = [claimer_worker, claimer_harness]
+                    role_guard = ""
+                    if expanded_allowed is not None:
+                        role_guard = f"AND lower(role) IN ({','.join('?' for _ in expanded_allowed)}) "
+                        direct_params.extend(expanded_allowed)
                     direct_sql = (
                         "SELECT * FROM tasks WHERE status='ready' "
                         "AND lower(COALESCE(assigned_worker, '')) = ? "
                         "AND (tier != 'gate' OR approved_by IS NOT NULL) "
                         "AND (COALESCE(assigned_harness, '') = '' OR lower(assigned_harness) = ?) "
+                        f"{role_guard}"
                         "AND NOT EXISTS (SELECT 1 FROM task_dependencies d JOIN tasks up ON up.id=d.depends_on_id "
                         "WHERE d.task_id=tasks.id AND up.status NOT IN ('done','archived')) "
                         "ORDER BY priority DESC, created_at ASC LIMIT 1"
                     )
-                    chosen = conn.execute(direct_sql, (claimer_worker, claimer_harness)).fetchone()
+                    chosen = conn.execute(direct_sql, direct_params).fetchone()
                 for rname in ([] if chosen else resolved_order):
                     if rname == "*":
                         sql = "SELECT * FROM tasks WHERE status='ready' " + filters + order
@@ -832,31 +922,52 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
         task_id: str,
         run_id: Optional[int] = None,
         lease_sec: int = DEFAULT_LEASE_SEC,
+        *,
+        worker_id: str = "",
+        branch_name: str = "",
     ) -> Dict[str, Any]:
         now = int(time.time())
         lease_exp = now + max(60, min(7200, int(lease_sec)))
+        clean_branch = (branch_name or "").strip()
         with self._lock:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                self._sweep_expired_leases(conn)
                 row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
                 if not row:
                     raise BoardError(f"Task '{task_id}' not found.", 404)
-                if row["status"] == "review" and row["tier"] == "pair" and row["reviewer_worker"]:
-                    conn.execute(
-                        "UPDATE tasks SET review_lease_expires_at=?, updated_at=? WHERE id=?",
-                        (lease_exp, now, task_id),
-                    )
+                is_rev = bool(row["status"] == "review" and row["tier"] == "pair" and row["reviewer_worker"])
+                self._verify_run_ownership_conn(
+                    conn, row, run_id=run_id, worker_id=worker_id, is_review_slot=is_rev,
+                )
+                if is_rev:
+                    if clean_branch:
+                        conn.execute(
+                            "UPDATE tasks SET review_lease_expires_at=?, branch_name=?, updated_at=? WHERE id=?",
+                            (lease_exp, clean_branch, now, task_id),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE tasks SET review_lease_expires_at=?, updated_at=? WHERE id=?",
+                            (lease_exp, now, task_id),
+                        )
                     if run_id is not None:
                         conn.execute("UPDATE runs SET heartbeat_at=? WHERE id=? AND task_id=?", (now, int(run_id), task_id))
                     conn.execute("COMMIT")
                     return {"ok": True, "task_id": task_id, "heartbeat_at": now, "lease_expires_at": lease_exp, "claim_kind": "review"}
                 if row["status"] != "running":
                     raise BoardError(f"Task '{task_id}' is '{row['status']}', not 'running'.", 409)
-                conn.execute(
-                    "UPDATE tasks SET heartbeat_at=?, lease_expires_at=?, updated_at=? WHERE id=?",
-                    (now, lease_exp, now, task_id),
-                )
+                if clean_branch:
+                    conn.execute(
+                        "UPDATE tasks SET heartbeat_at=?, lease_expires_at=?, branch_name=?, updated_at=? WHERE id=?",
+                        (now, lease_exp, clean_branch, now, task_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE tasks SET heartbeat_at=?, lease_expires_at=?, updated_at=? WHERE id=?",
+                        (now, lease_exp, now, task_id),
+                    )
                 if run_id is not None:
                     conn.execute("UPDATE runs SET heartbeat_at=? WHERE id=? AND task_id=?", (now, int(run_id), task_id))
                 conn.execute("COMMIT")
@@ -938,6 +1049,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
         principal: str = "",
         deliverables: Any = None,
         next_human_action: str = "",
+        worker_id: str = "",
     ) -> Dict[str, Any]:
         """Submit findings and move the card to ``review``.
 
@@ -951,9 +1063,13 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                if run_id is not None or worker_id:
+                    self._sweep_expired_leases(conn)
                 row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
                 if not row:
                     raise BoardError(f"Task '{task_id}' not found.", 404)
+                if run_id is not None or worker_id:
+                    self._verify_run_ownership_conn(conn, row, run_id=run_id, worker_id=worker_id)
                 cur = conn.execute(
                     "INSERT INTO handoffs(task_id, run_id, harness, author, observation, logic_chain, caveats, conclusion, "
                     "verification_method, artifacts, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -999,6 +1115,11 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                         "UPDATE runs SET ended_at=?, outcome='review', notes=? WHERE id=? AND task_id=?",
                         (now, conclusion.strip()[:300], int(run_id), task_id),
                     )
+                elif row["status"] == "running":
+                    conn.execute(
+                        "UPDATE runs SET ended_at=?, outcome='review', notes=? WHERE task_id=? AND ended_at IS NULL AND COALESCE(notes, '') != 'review'",
+                        (now, conclusion.strip()[:300], task_id),
+                    )
                 self._log_event(conn, task_id, "handoff", {"author": author, "harness": harness}, run_id)
                 conn.execute("COMMIT")
                 emit_event("task.review", {"task_id": task_id, "title": row["title"], "role": row["role"], "author": author, "harness": harness})
@@ -1020,6 +1141,8 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
         run_id: Optional[int] = None,
         deliverables: Any = None,
         next_human_action: str = "",
+        *,
+        worker_id: str = "",
     ) -> Dict[str, Any]:
         """Mark a card done. An unapproved gate card is refused for every caller, admin included."""
         now = int(time.time())
@@ -1027,9 +1150,15 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                if run_id is not None or worker_id:
+                    self._sweep_expired_leases(conn)
                 row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
                 if not row:
                     raise BoardError(f"Task '{task_id}' not found.", 404)
+                if run_id is not None or worker_id:
+                    self._verify_run_ownership_conn(
+                        conn, row, run_id=run_id, worker_id=worker_id, allow_same_review_complete=True,
+                    )
                 if row["tier"] == "gate" and not row["approved_by"]:
                     raise BoardError(
                         "Gate-tier task needs a human approval before it can be completed. "
@@ -1066,6 +1195,11 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                     conn.execute(
                         "UPDATE runs SET ended_at=?, outcome='completed', notes=? WHERE id=? AND task_id=?",
                         (now, evidence[:300], int(run_id), task_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE runs SET ended_at=?, outcome='completed', notes=? WHERE task_id=? AND ended_at IS NULL AND COALESCE(notes, '') != 'review'",
+                        (now, evidence[:300], task_id),
                     )
                 self._log_event(conn, task_id, "completed", {"author": author, "evidence": evidence[:200]}, run_id)
                 newly_unblocked = find_newly_unblocked_conn(conn, task_id)
@@ -1111,6 +1245,8 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
         kind: str = "needs_input",
         reason: str = "",
         run_id: Optional[int] = None,
+        *,
+        worker_id: str = "",
     ) -> Dict[str, Any]:
         kind = (kind or "needs_input").strip().lower()
         if kind not in VALID_BLOCK_KINDS:
@@ -1121,9 +1257,13 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                if run_id is not None or worker_id:
+                    self._sweep_expired_leases(conn)
                 row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
                 if not row:
                     raise BoardError(f"Task '{task_id}' not found.", 404)
+                if run_id is not None or worker_id:
+                    self._verify_run_ownership_conn(conn, row, run_id=run_id, worker_id=worker_id)
                 conn.execute(
                     "UPDATE tasks SET status='blocked', block_kind=?, block_reason=?, lease_expires_at=NULL, "
                     "updated_at=?, status_changed_at=? WHERE id=?",
@@ -1137,6 +1277,11 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                     conn.execute(
                         "UPDATE runs SET ended_at=?, outcome='blocked', notes=? WHERE id=? AND task_id=?",
                         (now, f"{kind}: {reason}"[:300], int(run_id), task_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE runs SET ended_at=?, outcome='blocked', notes=? WHERE task_id=? AND ended_at IS NULL AND COALESCE(notes, '') != 'review'",
+                        (now, f"{kind}: {reason}"[:300], task_id),
                     )
                 self._log_event(conn, task_id, "blocked", {"kind": kind, "reason": reason[:200], "author": author}, run_id)
                 conn.execute("COMMIT")
@@ -1519,9 +1664,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                 if allowed_roles is not None and "*" not in allowed_roles:
                     if not allowed_roles:
                         return []
-                    expanded = list(
-                        dict.fromkeys([r for r in allowed_roles] + [self._resolve_lane_conn(conn, r) for r in allowed_roles])
-                    )
+                    expanded = self._expand_allowed_roles_conn(conn, allowed_roles)
                     clauses.append(f"role IN ({','.join('?' for _ in expanded)})")
                     params.extend(expanded)
                 sql = (
@@ -1609,7 +1752,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                         for w in conn.execute("SELECT * FROM workers").fetchall()
                     ]
                     online_ids = {w["id"].lower() for w in workers_snap if w.get("online")}
-                    for tok_entry in self._active_token_entries(active_tokens, now_ts):
+                    for tok_entry in self._active_token_entries(active_tokens, now_ts, include_wildcards=False):
                         if tok_entry["id"].lower() not in online_ids:
                             workers_snap.append(tok_entry)
                     snapshots["workers"] = workers_snap

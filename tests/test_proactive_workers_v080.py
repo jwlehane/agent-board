@@ -31,37 +31,37 @@ class ProactiveWorkersV080Tests(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_claim_next_picks_direct_assigned_worker_across_lanes(self) -> None:
-        # Card sits in 'muse' lane, assigned explicitly to worker 'gb-box' (harness 'agy').
+        # Card sits in 'muse' lane, assigned explicitly to worker 'dev-box' (harness 'agy').
         card = self.store.create_task(
             "Cross-lane voice card",
             role="muse",
             priority=1,
             assigned_harness="agy",
-            assigned_worker="gb-box",
+            assigned_worker="dev-box",
         )
-        # Another card sits in the worker's own lane ('gb') with higher priority or same lane.
-        self.store.create_task("Regular gb card", role="gb", priority=2)
+        # Another card sits in the worker's own lane ('backend') with higher priority or same lane.
+        self.store.create_task("Regular backend card", role="backend", priority=2)
 
-        claimed = self.store.claim_next(roles=["gb"], harness="agy", worker_id="gb-box")
+        claimed = self.store.claim_next(roles=["backend"], harness="agy", worker_id="dev-box")
         self.assertIsNotNone(claimed)
         assert claimed is not None
         self.assertEqual(claimed["id"], card["id"])
 
-        # A different worker on 'gb' does not get the card assigned to 'gb-box'.
-        self.store.create_task("Second muse card", role="muse", assigned_worker="gb-box")
-        other = self.store.claim_next(roles=["gb"], harness="agy", worker_id="other-box")
+        # A different worker on 'backend' does not get the card assigned to 'dev-box'.
+        self.store.create_task("Second muse card", role="muse", assigned_worker="dev-box")
+        other = self.store.claim_next(roles=["backend"], harness="agy", worker_id="other-box")
         self.assertIsNotNone(other)
         assert other is not None
-        self.assertEqual(other["role"], "gb")
+        self.assertEqual(other["role"], "backend")
 
     def test_claim_next_never_claims_unapproved_gate_even_if_assigned(self) -> None:
         self.store.create_task(
             "Gated assigned card",
             role="muse",
             tier="gate",
-            assigned_worker="gb-box",
+            assigned_worker="dev-box",
         )
-        claimed = self.store.claim_next(roles=["gb"], harness="agy", worker_id="gb-box")
+        claimed = self.store.claim_next(roles=["backend"], harness="agy", worker_id="dev-box")
         self.assertIsNone(claimed)
 
     def test_create_gate_task_emits_gate_pending_webhook(self) -> None:

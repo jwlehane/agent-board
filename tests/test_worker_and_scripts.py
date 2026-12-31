@@ -458,6 +458,19 @@ printf "%s\\n" "$@" > "{args_log}"
             "".join(["jlc", "-", "google", "book"]),
             "".join(["google", "book"]),
             "".join(["jlc", "/", "secrets"]),
+            "".join(["chrome", "box"]),
+            "".join(["gb", "-", "box"]),
+            "".join(["fail", "den"]),
+            "".join(["com", "center"]),
+            "".join(["jlc", "-", "machinery"]),
+            "".join(["jlc", "-", "live"]),
+            "".join(["jlc", "_", "harness"]),
+        ]
+        import re as _re
+        forbidden_patterns = [
+            ("hardcoded /home/<user>/ path", _re.compile(r"/home/(?!user\b|ubuntu\b|runner\b|agent\b)[a-z0-9_.-]+/", _re.I)),
+            ("non-doc Tailscale CGNAT IP", _re.compile(r"\b100\.(?:6[5-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b")),
+            ("full live abt_ token", _re.compile(r"\babt_[0-9a-f]{48}\b")),
         ]
         files_to_scan = [
             p
@@ -465,16 +478,27 @@ printf "%s\\n" "$@" > "{args_log}"
             if p.is_file()
             and ".git" not in p.parts
             and "__pycache__" not in p.parts
-            and p.suffix in {".py", ".sh", ".sql", ".html", ".md", ".yml", ".yaml", ""}
+            and ".pytest_cache" not in p.parts
+            and p.suffix in {
+                ".py", ".sh", ".sql", ".html", ".md", ".yml", ".yaml",
+                ".js", ".css", ".json", ".webmanifest", ".toml", ".svg", "",
+            }
         ]
         self.assertGreater(len(files_to_scan), 15)
         for path in files_to_scan:
-            text = path.read_text(encoding="utf-8", errors="replace").lower()
+            raw_text = path.read_text(encoding="utf-8", errors="replace")
+            text = raw_text.lower()
             for needle in forbidden_tokens:
                 self.assertNotIn(
                     needle.lower(),
                     text,
                     f"Personal/host leakage marker '{needle}' found in {path.relative_to(REPO_DIR)}",
+                )
+            for label, pat in forbidden_patterns:
+                m = pat.search(raw_text)
+                self.assertIsNone(
+                    m,
+                    f"Forbidden {label} matched in {path.relative_to(REPO_DIR)}: {m.group(0) if m else ''}",
                 )
 
 

@@ -65,7 +65,7 @@ class TestDiscoveryAndEnrollment(unittest.TestCase):
         self.assertTrue(is_private_client("::ffff:127.0.0.1"))
         self.assertTrue(is_private_client("192.168.1.42"))
         self.assertTrue(is_private_client("10.10.0.5"))
-        self.assertTrue(is_private_client("100.104.161.54"))  # Tailscale CGNAT
+        self.assertTrue(is_private_client("100.64.0.42"))  # Tailscale CGNAT
         self.assertTrue(is_private_client("fe80::1%eth0"))
 
         self.assertFalse(is_private_client("8.8.8.8"))

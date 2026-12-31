@@ -56,7 +56,7 @@ from board.mcp import (
     render_consent_html,
     resolve_mcp_identity,
 )
-from board.demo import seed_business_demo
+from board.demo import seed_business_demo, seed_dev_demo
 from board.federation import FederationManager
 from board.federation_routes import handle_federation_route
 from board.importer import parse_sprint_plan
@@ -74,9 +74,11 @@ from board.tokens import (
     authorized_to_read,
     can_approve_role,
     default_tokens_path,
+    enforce_bound_worker,
     is_advisor,
     is_human,
     list_tokens,
+    matching_worker_token_prefixes,
     reads_all_lanes,
     redeem_invite,
     update_token,
@@ -196,14 +198,15 @@ class AgentBoardServer(ThreadingHTTPServer):
 
             def _sched_loop() -> None:
                 while not self._scheduler_stop.wait(interval):
-                    try:
-                        self.schedules.tick_due_schedules()
-                    except Exception:
-                        pass
-                    try:
-                        self.notifications.tick_stale_alerts(board_url=self.public_url, board_name=self.board_name)
-                    except Exception:
-                        pass
+                    for step in (
+                        self.schedules.tick_due_schedules,
+                        lambda: self.notifications.tick_stale_alerts(board_url=self.public_url, board_name=self.board_name),
+                        self.store.tick_stale_sweep,
+                    ):
+                        try:
+                            step()
+                        except Exception:
+                            pass
 
             self._scheduler_thread = threading.Thread(target=_sched_loop, name="agent-board-scheduler", daemon=True)
             self._scheduler_thread.start()
@@ -241,6 +244,12 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
         proto = self.headers.get("X-Forwarded-Proto") or "http"
         host = self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "127.0.0.1:8731"
         return f"{proto}://{host}"
+
+    def _bound_wid(self, ident: Dict[str, Any], raw: Any, fallback: str = "") -> str:
+        try:
+            return enforce_bound_worker(ident, None if raw is None else str(raw), fallback=fallback)
+        except PermissionError as exc:
+            raise BoardError(str(exc), 403) from exc
 
     def _is_loopback(self) -> bool:
         ip = self.client_address[0] if self.client_address else ""
@@ -495,7 +504,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     task_id = unquote(parts[2])
                     allowed = None if reads_all_lanes(ident) else list(ident.get("roles") or [])
                     detail = self.server.store.get_task_detail(task_id, allowed_roles=allowed)
-                    if not authorized_to_read(ident, detail["task"]["role"]):
+                    if not authorized_to_read(ident, detail["task"]["role"], resolve_role=self.server.store.resolve_lane, task=detail["task"]):
                         raise BoardError("Token not authorized for this task's role.", 403)
                     self._send_json(HTTPStatus.OK, detail)
                     return
@@ -790,8 +799,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
 
             if path == "/api/tasks":
                 role = str(body.get("role") or ident.get("role") or "general")
-                resolved_role = self.server.store.resolve_lane(role)
-                if not (authorized_for_role(ident, role) or authorized_for_role(ident, resolved_role)):
+                if not authorized_for_role(ident, role, resolve_role=self.server.store.resolve_lane):
                     raise BoardError(f"Token not authorized to create tasks in role '{role}'.", 403)
                 priority = _parse_int(body["priority"], "priority") if "priority" in body else 1
                 task = self.server.store.create_task(
@@ -826,19 +834,20 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 else:
                     roles = ["*"] if is_admin else list(ident.get("roles") or ["general"])
                 for r in roles:
-                    if r != "*":
-                        resolved_r = self.server.store.resolve_lane(r)
-                        if not (authorized_for_role(ident, r) or authorized_for_role(ident, resolved_r)):
-                            raise BoardError(f"Token not authorized to claim role '{r}'.", 403)
+                    if r != "*" and not authorized_for_role(ident, r, resolve_role=self.server.store.resolve_lane):
+                        raise BoardError(f"Token not authorized to claim role '{r}'.", 403)
                 lease_sec = _parse_int(body["lease_sec"], "lease_sec", minimum=1) if "lease_sec" in body else 900
                 include_reviews = _parse_bool(body["reviews"], "reviews") if "reviews" in body else False
+                eff_wid = self._bound_wid(ident, body.get("worker_id"), fallback=author)
+                allowed_claim = None if (is_admin or "*" in (ident.get("roles") or [])) else list(ident.get("roles") or [])
                 card = self.server.store.claim_next(
                     roles=roles,
                     harness=harness,
-                    worker_id=str(body.get("worker_id") or author),
+                    worker_id=eff_wid,
                     lease_sec=lease_sec,
                     include_reviews=include_reviews,
                     principal=str(ident.get("prefix") or ""),
+                    allowed_roles=allowed_claim,
                 )
                 self._send_json(HTTPStatus.OK, {"task": card})
                 return
@@ -867,19 +876,24 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                         return
                     detail = self.server.store.get_task_detail(task_id)
                     # Commenting needs read access only (an advisor may comment); every other
-                    # verb needs the right to act in the card's lane.
+                    # verb needs the right to act in the card's lane (or active claim ownership).
+                    res_lane = self.server.store.resolve_lane
                     allowed_here = (
-                        authorized_to_read(ident, detail["task"]["role"])
+                        authorized_to_read(ident, detail["task"]["role"], resolve_role=res_lane, task=detail["task"])
                         if verb == "comment"
-                        else authorized_for_role(ident, detail["task"]["role"])
+                        else authorized_for_role(ident, detail["task"]["role"], resolve_role=res_lane, task=detail["task"])
                     )
                     if not allowed_here:
                         raise BoardError("Token not authorized for this task's role.", 403)
                     run_id = _parse_int(body["run_id"], "run_id", minimum=1) if body.get("run_id") not in (None, "") else None
+                    req_wid = self._bound_wid(ident, body.get("worker_id"))
 
                     if verb == "heartbeat":
                         lease_sec = _parse_int(body["lease_sec"], "lease_sec", minimum=1) if "lease_sec" in body else 900
-                        res = self.server.store.heartbeat_task(task_id, run_id=run_id, lease_sec=lease_sec)
+                        res = self.server.store.heartbeat_task(
+                            task_id, run_id=run_id, lease_sec=lease_sec,
+                            worker_id=req_wid, branch_name=str(body.get("branch_name") or ""),
+                        )
                     elif verb == "comment":
                         res = self.server.store.add_comment(task_id, author=author, body=str(body.get("body") or ""))
                     elif verb == "dead-end":
@@ -906,6 +920,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                             principal=str(ident.get("prefix") or ""),
                             deliverables=body.get("deliverables"),
                             next_human_action=str(body.get("next_human_action") or ""),
+                            worker_id=req_wid,
                         )
                     elif verb == "review":
                         res = self.server.store.review_task(
@@ -913,7 +928,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                             reviewer=author,
                             verdict=str(body.get("verdict") or ""),
                             notes=str(body.get("notes") or ""),
-                            worker_id=str(body.get("worker_id") or author),
+                            worker_id=req_wid or author,
                             harness=harness,
                             principal=str(ident.get("prefix") or ""),
                             run_id=run_id,
@@ -926,6 +941,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                             run_id=run_id,
                             deliverables=body.get("deliverables"),
                             next_human_action=str(body.get("next_human_action") or ""),
+                            worker_id=req_wid,
                         )
                     elif verb == "ship":
                         res = self.server.store.ship_task(
@@ -947,13 +963,14 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                             kind=str(body.get("kind") or "needs_input"),
                             reason=str(body.get("reason") or ""),
                             run_id=run_id,
+                            worker_id=req_wid,
                         )
                     elif verb == "unblock":
                         res = self.server.store.unblock_or_requeue(task_id, author=author, note=str(body.get("note") or ""))
                     elif verb == "approve":
                         if not self._require_human(ident, "Approving a card"):
                             return
-                        if not can_approve_role(ident, detail["task"]["role"]):
+                        if not can_approve_role(ident, detail["task"]["role"], resolve_role=res_lane):
                             self._send_json(HTTPStatus.FORBIDDEN, {"error": f"This human token is scoped to approver lanes {ident.get('approver_roles')} and cannot approve '{detail['task']['role']}'.", "needs_human_scope": True})
                             return
                         complete_if_review = _parse_bool(body["complete_if_review"], "complete_if_review") if "complete_if_review" in body else True
@@ -999,7 +1016,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 elif isinstance(body.get("meta_json"), dict):
                     meta_payload = body["meta_json"]
                 worker = self.server.store.worker_heartbeat(
-                    worker_id=str(body.get("worker_id") or author),
+                    worker_id=self._bound_wid(ident, body.get("worker_id"), fallback=author),
                     hostname=str(body.get("hostname") or "unknown"),
                     harness=harness,
                     roles=body.get("roles") if isinstance(body.get("roles"), list) else list(ident.get("roles") or ["general"]),
@@ -1123,12 +1140,13 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                             )
                         )
                         if merged_roles:
-                            for tok_rec in list_tokens(self.server.tokens_path):
-                                if tok_rec.get("admin") or tok_rec.get("human") or tok_rec.get("advisor"):
-                                    continue
-                                if str(tok_rec.get("label") or "").strip().lower() == worker_id.lower():
-                                    update_token(tok_rec["prefix"], roles=merged_roles, path=self.server.tokens_path)
-                                    synced_tokens.append(tok_rec["prefix"])
+                            for pref in matching_worker_token_prefixes(
+                                worker_id,
+                                token_prefix=str(body.get("token_prefix") or ""),
+                                path=self.server.tokens_path,
+                            ):
+                                update_token(pref, roles=merged_roles, path=self.server.tokens_path)
+                                synced_tokens.append(pref)
                     self._send_json(HTTPStatus.OK, {"worker": worker, "synced_tokens": synced_tokens})
                     return
 
@@ -1191,109 +1209,7 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
             if path == "/api/demo/seed":
                 if not self._require_admin(ident):
                     return
-                for lane_name, lane_label, lane_desc in (
-                    ("backend", "Backend", "Server, API and data work."),
-                    ("review", "Review", "Plans and changes waiting on a human decision."),
-                    ("ops", "Ops", "Infrastructure, certificates and deploys."),
-                ):
-                    if self.server.store.get_lane(lane_name) is None:
-                        self.server.store.create_lane(lane_name, display_name=lane_label, description=lane_desc)
-                t1 = self.server.store.create_task(
-                    title="Add retry backoff to webhook client",
-                    body="Implement exponential backoff with jitter for 429/5xx responses and add unit tests.",
-                    role="backend",
-                    tier="notify",
-                    priority=3,
-                    acceptance="Unit tests pass with 0 flaky retries.",
-                    created_by="demo-seed",
-                )
-                t2 = self.server.store.create_task(
-                    title="Review Q4 dependency upgrade plan",
-                    body="Verify breaking changes before upgrading runtime libraries.",
-                    role="review",
-                    tier="gate",
-                    priority=4,
-                    acceptance="Human approval recorded on board.",
-                    created_by="demo-seed",
-                )
-                self.server.store.handoff_task(
-                    t2["id"],
-                    author="laptop-claude",
-                    harness="claude",
-                    observation="Audited 14 packages; 2 minor version bumps have deprecated flags.",
-                    conclusion="Safe to merge once flag migrations are reviewed.",
-                    verification_method="Full pytest & smoke suite passed in isolated worktree.",
-                )
-                t3 = self.server.store.create_task(
-                    title="Investigate staging TLS certificate renewal",
-                    body="Confirm DNS-01 challenge credentials for staging subdomain.",
-                    role="ops",
-                    tier="notify",
-                    priority=2,
-                    created_by="demo-seed",
-                )
-                self.server.store.block_task(
-                    t3["id"],
-                    author="devbox-agy",
-                    kind="needs_input",
-                    reason="Waiting on staging DNS zone ID from team lead.",
-                )
-                t4 = self.server.store.create_task(
-                    title="Bootstrap CI workflow and README quickstart",
-                    body="Set up automated test execution on push and pull requests.",
-                    role="general",
-                    tier="silent",
-                    priority=1,
-                    created_by="demo-seed",
-                )
-                self.server.store.complete_task(
-                    t4["id"],
-                    author="devbox-agy",
-                    evidence="GitHub Actions workflow green.",
-                )
-                self.server.store.create_task(
-                    title="Write release notes for the webhook retry change",
-                    body="Any available Claude agent can pick this up; it is not tied to one machine.",
-                    role="general",
-                    tier="notify",
-                    priority=2,
-                    created_by="demo-seed",
-                    assigned_harness="claude",
-                )
-                self.server.store.worker_heartbeat(
-                    "laptop-claude",
-                    "macbook-pro",
-                    "claude-gui",
-                    roles=["backend", "review"],
-                    fallbacks=["general"],
-                    status="idle",
-                    last_action=f"Submitted handoff on {t2['id']}",
-                    mem_avail_mb=12400,
-                    agent_type="gui",
-                )
-                self.server.store.worker_heartbeat(
-                    "devbox-agy",
-                    "linux-vm",
-                    "agy",
-                    roles=["general", "ops"],
-                    fallbacks=[],
-                    status="idle",
-                    last_action=f"Completed {t4['id']}",
-                    mem_avail_mb=4200,
-                    agent_type="cli",
-                )
-                self.server.store.worker_heartbeat(
-                    "claude-duet-mobile",
-                    "claude.ai",
-                    "claude-duet",
-                    roles=["review", "general"],
-                    fallbacks=[],
-                    status="idle",
-                    last_action="Connected via Streamable HTTP MCP",
-                    mem_avail_mb=None,
-                    agent_type="cloud",
-                )
-                self._send_json(HTTPStatus.CREATED, {"ok": True, "seeded_tasks": 5, "seeded_workers": 3})
+                self._send_json(HTTPStatus.CREATED, seed_dev_demo(self.server.store))
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})
@@ -1316,14 +1232,13 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 task_id = unquote(parts[2])
                 detail = self.server.store.get_task_detail(task_id)
                 cur_role = detail["task"]["role"]
-                if not authorized_for_role(ident, cur_role):
+                if not authorized_for_role(ident, cur_role, resolve_role=self.server.store.resolve_lane):
                     raise BoardError("Token not authorized for this task's role.", 403)
                 body = self._read_json()
                 author = ident.get("label") or ident.get("harness") or "agent"
                 if "role" in body and body["role"] is not None:
                     target_role = str(body["role"]).strip()
-                    resolved_target = self.server.store.resolve_lane(target_role)
-                    if not (authorized_for_role(ident, target_role) or authorized_for_role(ident, resolved_target)):
+                    if not authorized_for_role(ident, target_role, resolve_role=self.server.store.resolve_lane):
                         raise BoardError(f"Token not authorized to move tasks into role '{target_role}'.", 403)
                 prio_val = _parse_int(body["priority"], "priority") if "priority" in body and body["priority"] not in (None, "") else None
                 res = self.server.store.update_task(

@@ -151,6 +151,7 @@ def _handle_post(
         app_roles = body.get("approver_roles")
         if app_roles is not None and not isinstance(app_roles, (str, list)):
             raise BoardError("approver_roles must be a list or comma-separated string.", 400)
+        bound_wid = None if body.get("bound_worker_id") is None else str(body.get("bound_worker_id"))
         try:
             res = issue_token(
                 roles=body.get("roles") or "general",
@@ -161,6 +162,7 @@ def _handle_post(
                 human=is_tok_human,
                 advisor=is_tok_advisor,
                 approver_roles=app_roles,
+                bound_worker_id=bound_wid,
             )
         except ValueError as exc:
             raise BoardError(str(exc), 400) from exc
@@ -170,7 +172,7 @@ def _handle_post(
             detail={"label": rec.get("label", res.get("label", "")), "harness": rec.get("harness", res.get("harness", "")),
                     "roles": rec.get("roles", res.get("roles", [])), "admin": bool(rec.get("admin", res.get("admin"))),
                     "human": bool(rec.get("human", res.get("human"))), "advisor": bool(rec.get("advisor", res.get("advisor"))),
-                    "approver_roles": rec.get("approver_roles")},
+                    "approver_roles": rec.get("approver_roles"), "bound_worker_id": rec.get("bound_worker_id")},
         )
         handler._send_json(HTTPStatus.CREATED, res)
         return True
@@ -351,6 +353,7 @@ def _handle_patch(handler: Any, path: str, parts: List[str], ident: Dict[str, An
                 return True
         label_val = str(body["label"]) if "label" in body else None
         harness_val = str(body["harness"]) if "harness" in body else None
+        bound_val = ("" if body["bound_worker_id"] is None else str(body["bound_worker_id"])) if "bound_worker_id" in body else None
         try:
             updated = update_token(
                 prefix,
@@ -361,6 +364,7 @@ def _handle_patch(handler: Any, path: str, parts: List[str], ident: Dict[str, An
                 path=handler.server.tokens_path,
                 human=human_val,
                 approver_roles=app_roles_val,
+                bound_worker_id=bound_val,
             )
         except ValueError as exc:
             raise BoardError(str(exc), 400)
@@ -369,7 +373,8 @@ def _handle_patch(handler: Any, path: str, parts: List[str], ident: Dict[str, An
         record_audit_event(
             handler.server.store, action="token.updated", actor=actor, target=str(updated.get("prefix") or prefix), client_ip=cip,
             detail={"roles": updated.get("roles", []), "admin": bool(updated.get("admin")), "human": bool(updated.get("human")),
-                    "approver_roles": updated.get("approver_roles"), "label": updated.get("label", ""), "harness": updated.get("harness", "")},
+                    "approver_roles": updated.get("approver_roles"), "bound_worker_id": updated.get("bound_worker_id"),
+                    "label": updated.get("label", ""), "harness": updated.get("harness", "")},
         )
         handler._send_json(HTTPStatus.OK, {"ok": True, "token": updated})
         return True

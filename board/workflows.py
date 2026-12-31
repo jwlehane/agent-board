@@ -232,9 +232,15 @@ def update_task_conn(
     from board.store import BoardError, VALID_TIERS
     from board.swarms import normalize_model_tier, normalize_thinking_level
 
+    store._sweep_expired_leases(conn)
     row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
     if not row:
         raise BoardError(f"Task '{task_id}' not found.", 404)
+    if row["status"] == "running":
+        raise BoardError(
+            f"Task '{task_id}' is currently 'running' and cannot be edited until the run finishes or is blocked.",
+            409,
+        )
 
     now = int(time.time())
     warnings: List[str] = []
@@ -272,12 +278,18 @@ def update_task_conn(
             changes.append(f"priority {new_priority} -> {p_clean}")
             new_priority = p_clean
 
+    tier_rank = {"silent": 0, "notify": 1, "pair": 2, "gate": 3}
     old_tier = str(row["tier"])
     new_tier = old_tier
     if tier is not None:
         t_low = tier.strip().lower()
         if t_low not in VALID_TIERS:
             raise BoardError(f"Invalid tier '{tier}'. Must be one of: {', '.join(sorted(VALID_TIERS))}.", 400)
+        if tier_rank.get(t_low, 1) < tier_rank.get(old_tier, 1) and not is_human:
+            raise BoardError(
+                f"Downgrading task tier from '{old_tier}' to '{t_low}' requires a human approver token.",
+                403,
+            )
         if t_low != new_tier:
             changes.append(f"tier {new_tier} -> {t_low}")
             new_tier = t_low
@@ -347,7 +359,7 @@ def update_task_conn(
         or (body is not None and new_body != str(row["body"] or ""))
         or (acceptance is not None and new_acceptance != str(row["acceptance"] or ""))
     )
-    if (new_tier == "gate" and old_tier != "gate") or (new_tier == "gate" and content_changed and not is_human):
+    if (new_tier in ("gate", "pair") and new_tier != old_tier) or (new_tier == "gate" and content_changed and not is_human):
         if new_approved_by is not None:
             new_approved_by = None
             new_approved_at = None

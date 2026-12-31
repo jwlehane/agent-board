@@ -17,11 +17,13 @@ class WorkersStoreMixin:
         active_tokens: Optional[List[Dict[str, Any]]],
         now: int,
         window_sec: int = 86400,
+        *,
+        include_wildcards: bool = True,
     ) -> List[Dict[str, Any]]:
-        """Project recently used non-advisor agent tokens (MCP / CLI) as active coverage."""
+        """Project recently used non-advisor, non-admin, non-human agent tokens as active coverage."""
         out: List[Dict[str, Any]] = []
         for tok in active_tokens or []:
-            if tok.get("advisor"):
+            if tok.get("advisor") or tok.get("admin") or tok.get("human"):
                 continue
             lu = tok.get("last_used_at")
             if lu is None or (now - int(lu)) > window_sec:
@@ -30,6 +32,8 @@ class WorkersStoreMixin:
             if h in ("", "web-ui", "cli", "generic"):
                 continue
             roles = [str(r).strip().lower() for r in (tok.get("roles") or []) if str(r).strip()]
+            if not include_wildcards:
+                roles = [r for r in roles if r != "*"]
             if not roles:
                 continue
             ident_id = str(tok.get("label") or tok.get("prefix") or "").strip()
@@ -304,9 +308,10 @@ class WorkersStoreMixin:
                             "blocked": [],
                             "workers": {"total": 0, "online": 0, "paused": 0},
                         }
-                    placeholders = ",".join("?" for _ in allowed_roles)
+                    expanded_allowed = self._expand_allowed_roles_conn(conn, allowed_roles)
+                    placeholders = ",".join("?" for _ in expanded_allowed)
                     role_clause = f" AND role IN ({placeholders})"
-                    role_params = list(allowed_roles)
+                    role_params = expanded_allowed
                 ws_filter = (workspace or "").strip()
                 if ws_filter:
                     role_clause += " AND LOWER(COALESCE(workspace, '')) = LOWER(?)"

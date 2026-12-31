@@ -72,6 +72,8 @@ mapping = {
     "worktree": "WORKER_USE_WORKTREE",
     "worktree_root": "WORKER_WORKTREE_ROOT",
     "auto_update": "WORKER_AUTO_UPDATE",
+    "git_author_name": "WORKER_GIT_AUTHOR_NAME",
+    "git_author_email": "WORKER_GIT_AUTHOR_EMAIL",
 }
 for k, env_k in mapping.items():
     if d.get(k) not in (None, ""):
@@ -261,12 +263,27 @@ if [[ "$FORCE_ENROLL" -eq 1 ]] || { [[ "$AUTO_ENROLL" != "0" ]] && [[ -z "${AGEN
   fi
 fi
 
+run_board_json() {
+  local out err_file rc=0 err_msg
+  err_file="$(mktemp)"
+  out="$("$BOARD_CLI" --json "$@" 2>"$err_file")" || rc=$?
+  if (( rc != 0 )); then
+    err_msg="$(cat "$err_file" 2>/dev/null || true)"; rm -f "$err_file"
+    if [[ "$err_msg" =~ HTTP[[:space:]]+(401|403): ]]; then
+      echo "[$(date -Iseconds)] FATAL auth/permission error ($1): ${err_msg}" >&2; exit 1
+    fi
+    echo "{}"; return 0
+  fi
+  rm -f "$err_file"
+  if [[ -n "$out" ]]; then printf '%s\n' "$out"; else echo "{}"; fi
+}
+
 send_heartbeat() {
   local st="$1"; shift
-  "$BOARD_CLI" --json worker-heartbeat \
+  run_board_json worker-heartbeat \
     --worker-id "$WORKER_ID" --hostname "$HOST_SHORT" --harness "$WORKER_HARNESS" \
     --roles "$WORKER_ROLES" --fallbacks "$WORKER_FALLBACKS" \
-    --status "$st" --mem-avail-mb "${MEM_MB:-$(get_mem_avail_mb)}" --meta-json "$WORKER_META_JSON" "$@" 2>/dev/null || echo "{}"
+    --status "$st" --mem-avail-mb "${MEM_MB:-$(get_mem_avail_mb)}" --meta-json "$WORKER_META_JSON" "$@"
 }
 
 stop_heartbeat() {
@@ -330,7 +347,7 @@ while (( CARDS_PROCESSED < WORKER_MAX_CARDS_PER_RUN )); do
   fi
 
   # 3. Atomic claim
-  CLAIM_JSON="$("$BOARD_CLI" --json next --roles "$CLAIM_ROLES" --harness "$WORKER_HARNESS" --worker-id "$WORKER_ID" ${REVIEW_FLAG[@]+"${REVIEW_FLAG[@]}"} 2>/dev/null || echo "{}")"
+  CLAIM_JSON="$(run_board_json next --roles "$CLAIM_ROLES" --harness "$WORKER_HARNESS" --worker-id "$WORKER_ID" ${REVIEW_FLAG[@]+"${REVIEW_FLAG[@]}"})"
   CARD_ID=""
   eval "$("$PYTHON_BIN" -c '
 import json, shlex, sys
@@ -473,7 +490,7 @@ fi
     sleep "$HEARTBEAT_SEC" &
     SLEEP_PID=$!
     wait "$SLEEP_PID" 2>/dev/null || exit 0
-    "$BOARD_CLI" heartbeat "$CARD_ID" ${RUN_ID:+--run-id "$RUN_ID"} >/dev/null 2>&1 || true
+    "$BOARD_CLI" heartbeat "$CARD_ID" ${RUN_ID:+--run-id "$RUN_ID"} --worker-id "$WORKER_ID" >/dev/null 2>&1 || true
     MEM_MB="$(get_mem_avail_mb)"
     send_heartbeat running --task-id "$CARD_ID" >/dev/null || true
   done
@@ -500,6 +517,8 @@ export PROMPT_FILE CARD_ID RUN_ID CARD_ROLE CARD_PRIORITY CARD_TIER RUN_LOG BOAR
 export CARD_MODEL_TIER CARD_THINKING_LEVEL EFFECTIVE_MODEL_TIER EFFECTIVE_THINKING_LEVEL CARD_PARENT_ID CARD_BRANCH CARD_WORK_DIR
 set +e
 (
+  [[ -n "${WORKER_GIT_AUTHOR_NAME:-}" ]] && export GIT_AUTHOR_NAME="$WORKER_GIT_AUTHOR_NAME" GIT_COMMITTER_NAME="${WORKER_GIT_COMMITTER_NAME:-$WORKER_GIT_AUTHOR_NAME}"
+  [[ -n "${WORKER_GIT_AUTHOR_EMAIL:-}" ]] && export GIT_AUTHOR_EMAIL="$WORKER_GIT_AUTHOR_EMAIL" GIT_COMMITTER_EMAIL="${WORKER_GIT_COMMITTER_EMAIL:-$WORKER_GIT_AUTHOR_EMAIL}"
   if [[ -n "${CARD_WORK_DIR:-}" && -d "$CARD_WORK_DIR" ]]; then
     cd "$CARD_WORK_DIR" || exit 1
   elif [[ -n "${TARGET_REPO_DIR:-}" && -d "$TARGET_REPO_DIR" ]]; then
@@ -515,6 +534,7 @@ stop_heartbeat
 # 7. Dead-man's switch: inspect final task status on the board
 FINAL_JSON="$("$BOARD_CLI" --json show "$CARD_ID" 2>/dev/null || echo "{}")"
 FINAL_STATUS="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("task",{}).get("status",""))' <<< "$FINAL_JSON" 2>/dev/null || echo "")"
+FINAL_WORKER="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("task",{}).get("worker_id") or "")' <<< "$FINAL_JSON" 2>/dev/null || echo "")"
 FINAL_REVIEWER="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("task",{}).get("reviewer_worker") or "")' <<< "$FINAL_JSON" 2>/dev/null || echo "")"
 if [[ "$CLAIM_KIND" == "review" ]]; then
   if [[ "$FINAL_STATUS" == "review" && "$(printf '%s' "$FINAL_REVIEWER" | tr '[:upper:]' '[:lower:]')" == "$(printf '%s' "$WORKER_ID" | tr '[:upper:]' '[:lower:]')" ]]; then
@@ -523,7 +543,7 @@ if [[ "$CLAIM_KIND" == "review" ]]; then
       --notes "Worker '${WORKER_ID}' (${WORKER_HARNESS}) exited (code ${ADAPTER_EXIT}) without a verdict." >/dev/null 2>&1 || true
     FINAL_STATUS="review (released)"
   fi
-elif [[ "$FINAL_STATUS" == "running" ]]; then
+elif [[ "$FINAL_STATUS" == "running" ]] && [[ -z "$FINAL_WORKER" || "$(printf '%s' "$FINAL_WORKER" | tr '[:upper:]' '[:lower:]')" == "$(printf '%s' "$WORKER_ID" | tr '[:upper:]' '[:lower:]')" ]]; then
   echo "[$(date -Iseconds)] Dead-man's switch: ${CARD_ID} still running after exit=${ADAPTER_EXIT}; marking blocked (transient)."
   DEADMAN_REASON="Worker '${WORKER_ID}' (${WORKER_HARNESS}) exited (code ${ADAPTER_EXIT}) without closing task."
   if [[ -s "$RUN_LOG" ]]; then
@@ -555,7 +575,7 @@ PYEOF
     esac
     DEADMAN_REASON="${DEADMAN_REASON}"$'\n\n'"Diagnostics: run log was empty (${DIAG_HINT}, adapter=${ADAPTER:-unknown}, harness=${WORKER_HARNESS})."
   fi
-  "$BOARD_CLI" block "$CARD_ID" ${RUN_ID:+--run-id "$RUN_ID"} \
+  "$BOARD_CLI" block "$CARD_ID" ${RUN_ID:+--run-id "$RUN_ID"} --worker-id "$WORKER_ID" \
     --kind transient \
     --reason "$DEADMAN_REASON" >/dev/null 2>&1 || true
   FINAL_STATUS="blocked"

@@ -41,7 +41,7 @@ from board.security import (
     load_join_codes_db, record_audit_event, save_enroll_request_db, save_join_code_db,
 )
 from board.store import BoardError, BoardStore
-from board.tokens import issue_token, list_tokens, revoke_token
+from board.tokens import issue_token, list_tokens, matching_worker_token_prefixes, revoke_token
 
 DISCOVERY_MAGIC_REQ = "agent-board-discover-v1"
 DISCOVERY_MAGIC_RESP = "agent-board-beacon-v1"
@@ -351,26 +351,21 @@ class EnrollmentManager:
         token_roles = list(dict.fromkeys(eff_roles + eff_fb))
         minted = issue_token(
             roles=token_roles, harness=eff_harness, label=eff_label,
-            admin=False, human=False, path=tokens_path,
+            admin=False, human=False, path=tokens_path, bound_worker_id=eff_wid,
         )
         new_pref = minted["record"]["prefix"]
         revoked_prefixes: List[str] = []
         if matched.get("replace_tokens"):
-            match_names = {eff_wid.lower(), eff_label.lower()} - {""}
-            for tok in list_tokens(tokens_path):
-                if tok.get("admin") or tok.get("human") or tok.get("advisor"):
-                    continue
-                pref = str(tok.get("prefix") or "")
-                if not pref or pref == new_pref:
-                    continue
-                if str(tok.get("label") or "").strip().lower() in match_names:
-                    if revoke_token(pref, path=tokens_path):
-                        revoked_prefixes.append(pref)
-                    if eff_store is not None:
-                        try:
-                            eff_store.revoke_oauth_by_parent_prefix(pref)
-                        except Exception:
-                            pass
+            for pref in matching_worker_token_prefixes(
+                eff_wid, path=tokens_path, exclude_prefix=new_pref, match_labels=[eff_label],
+            ):
+                if revoke_token(pref, path=tokens_path):
+                    revoked_prefixes.append(pref)
+                if eff_store is not None:
+                    try:
+                        eff_store.revoke_oauth_by_parent_prefix(pref)
+                    except Exception:
+                        pass
         record_audit_event(
             eff_store, action="token.issued", actor=eff_wid, target=new_pref, client_ip=client_ip,
             detail={
@@ -565,7 +560,7 @@ class EnrollmentManager:
             token_roles = list(dict.fromkeys(assigned_roles + assigned_fallbacks))
             minted = issue_token(
                 roles=token_roles, harness=eff_harness, label=eff_label,
-                admin=False, human=False, path=tokens_path,
+                admin=False, human=False, path=tokens_path, bound_worker_id=rec["worker_id"],
             )
             prefix = minted["record"]["prefix"]
             rec["status"] = "approved"

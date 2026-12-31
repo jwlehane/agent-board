@@ -42,7 +42,7 @@ from board.oauth import (  # noqa: F401
     resolve_mcp_identity,
 )
 from board.store import BoardError, BoardStore
-from board.tokens import authorized_for_role, authorized_to_read, is_advisor, reads_all_lanes
+from board.tokens import authorized_for_role, authorized_to_read, enforce_bound_worker, is_advisor, reads_all_lanes
 from board.mcp_extra import ADVISOR_EXTRA_TOOLS, MCP_EXTRA_TOOLS, execute_extra_mcp_tool
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
@@ -515,16 +515,20 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
             403,
         )
 
+    rl = store.resolve_lane
+    def _bw(raw: Any, fb: str = "") -> str:
+        try:
+            return enforce_bound_worker(identity, None if raw is None else str(raw), fallback=fb)
+        except PermissionError as exc:
+            raise BoardError(str(exc), 403) from exc
     if name == "board_today":
         visible = _mcp_int(args.get("visible"), 5, "visible")
         return store.today(allowed_roles=allowed_roles, visible=max(1, min(visible, 50)), workspace=str(args.get("workspace") or ""), identity=identity)
 
     if name == "board_list":
         req_role = args.get("role")
-        if req_role:
-            resolved_req = store.resolve_lane(str(req_role))
-            if not (authorized_to_read(identity, str(req_role)) or authorized_to_read(identity, resolved_req)):
-                raise BoardError(f"Token not authorized for role '{req_role}'.", 403)
+        if req_role and not authorized_to_read(identity, str(req_role), resolve_role=rl):
+            raise BoardError(f"Token not authorized for role '{req_role}'.", 403)
         return store.list_tasks(
             status=args.get("status"),
             role=req_role,
@@ -536,14 +540,13 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
 
     if name == "board_show":
         detail = store.get_task_detail(str(args["task_id"]))
-        if not authorized_to_read(identity, detail["task"]["role"]):
+        if not authorized_to_read(identity, detail["task"]["role"], resolve_role=rl, task=detail["task"]):
             raise BoardError("Token not authorized to view this task's role.", 403)
         return detail
 
     if name == "board_create":
         role = str(args.get("role") or identity.get("role") or "general")
-        resolved_role = store.resolve_lane(role)
-        if not (authorized_for_role(identity, role) or authorized_for_role(identity, resolved_role)):
+        if not authorized_for_role(identity, role, resolve_role=rl):
             raise BoardError(f"Token not authorized to create tasks in role '{role}'.", 403)
         return store.create_task(
             title=str(args["title"]),
@@ -568,23 +571,23 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
         pid = str(args.get("parent_id") or "").strip() or None
         if pid:
             parent_role = store.get_task_detail(pid)["task"]["role"]
-            if not authorized_for_role(identity, parent_role):
+            if not authorized_for_role(identity, parent_role, resolve_role=rl):
                 raise BoardError("Token not authorized for this parent task's role.", 403)
         else:
             parent_role = str(args.get("role") or identity.get("role") or "general")
-            if not (authorized_for_role(identity, parent_role) or authorized_for_role(identity, store.resolve_lane(parent_role))):
+            if not authorized_for_role(identity, parent_role, resolve_role=rl):
                 raise BoardError(f"Token not authorized to spawn swarm in role '{parent_role}'.", 403)
         subtasks = args.get("subtasks")
         if isinstance(subtasks, list):
             for st in subtasks:
                 if isinstance(st, dict):
                     sr = str(st.get("role") or "").strip() or parent_role
-                    if not (authorized_for_role(identity, sr) or authorized_for_role(identity, store.resolve_lane(sr))):
+                    if not authorized_for_role(identity, sr, resolve_role=rl):
                         raise BoardError(f"Token not authorized to create subtask in role '{sr}'.", 403)
         synthesis = args.get("synthesis")
         if isinstance(synthesis, dict):
             syn_r = str(synthesis.get("role") or "").strip() or parent_role
-            if not (authorized_for_role(identity, syn_r) or authorized_for_role(identity, store.resolve_lane(syn_r))):
+            if not authorized_for_role(identity, syn_r, resolve_role=rl):
                 raise BoardError(f"Token not authorized to create synthesis task in role '{syn_r}'.", 403)
         return store.spawn_swarm(
             parent_id=pid,
@@ -639,73 +642,57 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
         req_role = args.get("role")
         roles = [str(req_role)] if req_role else (["*"] if is_admin else list(identity.get("roles") or ["general"]))
         for r in roles:
-            if r != "*":
-                resolved_r = store.resolve_lane(r)
-                if not (authorized_for_role(identity, r) or authorized_for_role(identity, resolved_r)):
-                    raise BoardError(f"Token not authorized to claim role '{r}'.", 403)
+            if r != "*" and not authorized_for_role(identity, r, resolve_role=rl):
+                raise BoardError(f"Token not authorized to claim role '{r}'.", 403)
         card = store.claim_next(
-            roles=roles,
-            harness=harness,
-            worker_id=str(args.get("worker_id") or author),
+            roles=roles, harness=harness, worker_id=_bw(args.get("worker_id"), author),
             include_reviews=bool(args.get("include_reviews", False)),
-            principal=str(identity.get("prefix") or ""),
+            principal=str(identity.get("prefix") or ""), allowed_roles=allowed_roles,
         )
         return card or {"claimed": False, "message": "No ready tasks available for your role(s)."}
 
     if name == "board_review":
         detail = store.get_task_detail(str(args["task_id"]))
-        if not authorized_for_role(identity, detail["task"]["role"]):
+        if not authorized_for_role(identity, detail["task"]["role"], resolve_role=rl, task=detail["task"]):
             raise BoardError("Token not authorized for this task's role.", 403)
         return store.review_task(
-            str(args["task_id"]),
-            reviewer=author,
-            verdict=str(args.get("verdict") or ""),
-            notes=str(args.get("notes") or ""),
-            worker_id=str(args.get("worker_id") or author),
-            harness=harness,
-            principal=str(identity.get("prefix") or ""),
+            str(args["task_id"]), reviewer=author, verdict=str(args.get("verdict") or ""),
+            notes=str(args.get("notes") or ""), worker_id=_bw(args.get("worker_id"), author),
+            harness=harness, principal=str(identity.get("prefix") or ""),
         )
 
     if name == "board_comment":
         detail = store.get_task_detail(str(args["task_id"]))
-        if not authorized_to_read(identity, detail["task"]["role"]):
+        if not authorized_to_read(identity, detail["task"]["role"], resolve_role=rl, task=detail["task"]):
             raise BoardError("Token not authorized for this task's role.", 403)
         return store.add_comment(str(args["task_id"]), author=author, body=str(args["body"]))
 
     if name == "board_handoff":
         detail = store.get_task_detail(str(args["task_id"]))
-        if not authorized_for_role(identity, detail["task"]["role"]):
+        if not authorized_for_role(identity, detail["task"]["role"], resolve_role=rl, task=detail["task"]):
             raise BoardError("Token not authorized for this task's role.", 403)
         return store.handoff_task(
-            task_id=str(args["task_id"]),
-            author=author,
-            harness=harness,
-            observation=str(args["observation"]),
-            conclusion=str(args["conclusion"]),
-            logic_chain=str(args.get("logic_chain") or ""),
-            caveats=str(args.get("caveats") or ""),
-            verification_method=str(args.get("verification_method") or ""),
-            artifacts=str(args.get("artifacts") or ""),
-            principal=str(identity.get("prefix") or ""),
-            deliverables=args.get("deliverables"),
-            next_human_action=str(args.get("next_human_action") or ""),
+            task_id=str(args["task_id"]), author=author, harness=harness,
+            observation=str(args["observation"]), conclusion=str(args["conclusion"]),
+            logic_chain=str(args.get("logic_chain") or ""), caveats=str(args.get("caveats") or ""),
+            verification_method=str(args.get("verification_method") or ""), artifacts=str(args.get("artifacts") or ""),
+            principal=str(identity.get("prefix") or ""), deliverables=args.get("deliverables"),
+            next_human_action=str(args.get("next_human_action") or ""), worker_id=_bw(args.get("worker_id")),
         )
 
     if name == "board_complete":
         detail = store.get_task_detail(str(args["task_id"]))
-        if not authorized_for_role(identity, detail["task"]["role"]):
+        if not authorized_for_role(identity, detail["task"]["role"], resolve_role=rl, task=detail["task"]):
             raise BoardError("Token not authorized for this task's role.", 403)
         return store.complete_task(
-            task_id=str(args["task_id"]),
-            author=author,
-            evidence=str(args.get("evidence") or ""),
-            deliverables=args.get("deliverables"),
-            next_human_action=str(args.get("next_human_action") or ""),
+            task_id=str(args["task_id"]), author=author, evidence=str(args.get("evidence") or ""),
+            deliverables=args.get("deliverables"), next_human_action=str(args.get("next_human_action") or ""),
+            worker_id=_bw(args.get("worker_id")),
         )
 
     if name == "board_ship":
         detail = store.get_task_detail(str(args["task_id"]))
-        if not authorized_for_role(identity, detail["task"]["role"]):
+        if not authorized_for_role(identity, detail["task"]["role"], resolve_role=rl):
             raise BoardError("Token not authorized for this task's role.", 403)
         return store.ship_task(
             task_id=str(args["task_id"]),
@@ -715,18 +702,16 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
 
     if name == "board_block":
         detail = store.get_task_detail(str(args["task_id"]))
-        if not authorized_for_role(identity, detail["task"]["role"]):
+        if not authorized_for_role(identity, detail["task"]["role"], resolve_role=rl, task=detail["task"]):
             raise BoardError("Token not authorized for this task's role.", 403)
         return store.block_task(
-            task_id=str(args["task_id"]),
-            author=author,
-            kind=str(args.get("kind") or "needs_input"),
-            reason=str(args["reason"]),
+            task_id=str(args["task_id"]), author=author, kind=str(args.get("kind") or "needs_input"),
+            reason=str(args["reason"]), worker_id=_bw(args.get("worker_id")),
         )
 
     if name == "board_archive":
         detail = store.get_task_detail(str(args["task_id"]))
-        if not authorized_for_role(identity, detail["task"]["role"]):
+        if not authorized_for_role(identity, detail["task"]["role"], resolve_role=rl):
             raise BoardError("Token not authorized for this task's role.", 403)
         return store.archive_task(
             task_id=str(args["task_id"]),
@@ -737,7 +722,7 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
 
     if name == "board_unarchive":
         detail = store.get_task_detail(str(args["task_id"]))
-        if not authorized_for_role(identity, detail["task"]["role"]):
+        if not authorized_for_role(identity, detail["task"]["role"], resolve_role=rl):
             raise BoardError("Token not authorized for this task's role.", 403)
         return store.unarchive_task(
             task_id=str(args["task_id"]),
@@ -751,12 +736,11 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
 
     if name == "board_update":
         detail = store.get_task_detail(str(args["task_id"]))
-        if not authorized_for_role(identity, detail["task"]["role"]):
+        if not authorized_for_role(identity, detail["task"]["role"], resolve_role=rl):
             raise BoardError("Token not authorized for this task's role.", 403)
         if "role" in args and args["role"] is not None:
             target_role = str(args["role"]).strip()
-            resolved_target = store.resolve_lane(target_role)
-            if not (authorized_for_role(identity, target_role) or authorized_for_role(identity, resolved_target)):
+            if not authorized_for_role(identity, target_role, resolve_role=rl):
                 raise BoardError(f"Token not authorized to move tasks into role '{target_role}'.", 403)
         return store.update_task(
             str(args["task_id"]),

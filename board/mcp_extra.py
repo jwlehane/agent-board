@@ -68,11 +68,7 @@ def execute_extra_mcp_tool(
             raise BoardError("task_id is required.", 400)
         detail = store.get_task_detail(tid)
         role = detail["task"]["role"]
-        if (
-            not is_admin
-            and not authorized_for_role(identity, role)
-            and not authorized_for_role(identity, store.resolve_lane(role))
-        ):
+        if not is_admin and not authorized_for_role(identity, role, resolve_role=store.resolve_lane):
             raise BoardError(f"Token not authorized to unblock tasks in lane '{role}'.", 403)
         return store.unblock_or_requeue(tid, author=author, note=str(args.get("note") or ""))
 
