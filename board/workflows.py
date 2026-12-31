@@ -88,7 +88,7 @@ def enrich_dependencies_conn(conn: sqlite3.Connection, tasks: List[Dict[str, Any
     # Upstream edges: task_id waits on depends_on_id
     up_rows = conn.execute(
         f"""
-        SELECT d.task_id, d.depends_on_id, u.title, u.status
+        SELECT d.task_id, d.depends_on_id, u.title, u.status, u.completed_at
         FROM task_dependencies d
         LEFT JOIN tasks u ON u.id = d.depends_on_id
         WHERE d.task_id IN ({placeholders})
@@ -110,57 +110,32 @@ def enrich_dependencies_conn(conn: sqlite3.Connection, tasks: List[Dict[str, Any
 
     deps_by_task: Dict[str, List[str]] = {}
     unmet_by_task: Dict[str, List[Dict[str, str]]] = {}
-    completed_upstreams = set()
     for r in up_rows:
         tid = str(r["task_id"])
         uid = str(r["depends_on_id"])
         ust = str(r["status"] or "missing")
         utitle = str(r["title"] or "")
         deps_by_task.setdefault(tid, []).append(uid)
-        if ust not in ("done", "archived"):
+        satisfied = ust == "done" or (ust == "archived" and r["completed_at"] is not None)
+        if not satisfied:
             unmet_by_task.setdefault(tid, []).append({"id": uid, "title": utitle, "status": ust})
-        else:
-            completed_upstreams.add(uid)
 
     blocks_by_task: Dict[str, List[str]] = {}
     for r in down_rows:
         blocks_by_task.setdefault(str(r["depends_on_id"]), []).append(str(r["task_id"]))
 
-    handoff_by_upstream: Dict[str, Dict[str, Any]] = {}
-    if completed_upstreams:
-        up_list = list(completed_upstreams)
-        u_ph = ",".join("?" for _ in up_list)
-        h_rows = conn.execute(
-            f"""
-            SELECT h.task_id, h.author, h.harness, h.observation, h.conclusion, h.artifacts, h.created_at, t.title
-            FROM handoffs h
-            JOIN tasks t ON t.id = h.task_id
-            WHERE h.task_id IN ({u_ph})
-            ORDER BY h.id DESC
-            """,
-            up_list,
-        ).fetchall()
-        for hr in h_rows:
-            uid = str(hr["task_id"])
-            if uid not in handoff_by_upstream:
-                handoff_by_upstream[uid] = {
-                    "task_id": uid,
-                    "title": str(hr["title"] or ""),
-                    "author": str(hr["author"] or ""),
-                    "harness": str(hr["harness"] or ""),
-                    "observation": str(hr["observation"] or ""),
-                    "conclusion": str(hr["conclusion"] or ""),
-                    "artifacts": str(hr["artifacts"] or ""),
-                    "created_at": int(hr["created_at"] or 0),
-                }
+    from board import collaboration as collab_mod
 
+    outputs_by_task = collab_mod.build_upstream_outputs_conn(conn, deps_by_task)
     for t in tasks:
         tid = str(t.get("id") or "")
         deps = deps_by_task.get(tid, [])
+        ups = outputs_by_task.get(tid, [])
         t["depends_on"] = deps
         t["unmet_dependencies"] = unmet_by_task.get(tid, [])
         t["blocks"] = blocks_by_task.get(tid, [])
-        t["upstream_handoffs"] = [handoff_by_upstream[u] for u in deps if u in handoff_by_upstream]
+        t["upstream_handoffs"] = ups
+        t["upstream_outputs"] = ups
 
     return tasks
 
@@ -179,7 +154,7 @@ def find_newly_unblocked_conn(conn: sqlite3.Connection, completed_task_id: str) 
               FROM task_dependencies d2
               JOIN tasks up ON up.id = d2.depends_on_id
               WHERE d2.task_id = t.id
-                AND up.status NOT IN ('done', 'archived')
+                AND NOT (up.status = 'done' OR (up.status = 'archived' AND up.completed_at IS NOT NULL))
           )
         """,
         (completed_task_id,),
@@ -225,6 +200,7 @@ def update_task_conn(
     assigned_worker: Optional[str] = None,
     depends_on: Any = None,
     has_depends_on: bool = False,
+    requires: Any = None,
     required_capabilities: Any = None,
     min_size: Optional[str] = None,
     allow_metered: Any = None,
@@ -271,6 +247,8 @@ def update_task_conn(
             changes.append(f"lane {new_role} -> {resolved}")
             new_role = resolved
             warnings.extend(store._check_lane_defined_conn(conn, new_role))
+            from board import reliability as rel_mod
+            rel_mod.clear_quarantine_for_task_conn(conn, task_id)
 
     new_title = str(row["title"])
     if title is not None:
@@ -397,7 +375,9 @@ def update_task_conn(
     # clears prior human approval so nothing slips past a gate unreviewed.
     new_approved_by = row["approved_by"]
     new_approved_at = row["approved_at"]
+    reset_start_gate = False
     if (new_tier == "gate" and old_tier != "gate") or (new_tier == "gate" and content_changed and not is_human):
+        reset_start_gate = True
         if new_approved_by is not None:
             new_approved_by = None
             new_approved_at = None
@@ -409,6 +389,10 @@ def update_task_conn(
 
     extra_sets: List[str] = list(inst_st["sql_parts"]) + list(admin_st["sql_parts"])
     extra_vals: List[Any] = list(inst_st["sql_vals"]) + list(admin_st["sql_vals"])
+    if reset_start_gate and "start_approved_by" in row_keys and row["start_approved_by"] is not None:
+        extra_sets.append(", start_approved_by=NULL, start_approved_at=NULL")
+        if "gate approval reset" not in changes:
+            changes.append("gate approval reset")
     if workspace is not None and "workspace" in row_keys:
         ws_clean = workspace.strip()[:64]
         if ws_clean != str(row["workspace"] or ""):
@@ -422,12 +406,17 @@ def update_task_conn(
         extra_sets.append(", remote_ref=?")
         extra_vals.append(rr_clean)
 
+    from board import reliability as rel_mod
+    merged_req_caps = rel_mod.merge_card_requires(
+        requires, required_capabilities,
+        has_requires=(requires is not None), has_required_capabilities=(required_capabilities is not None),
+    )
     eff_req_caps_json = str(row["required_capabilities_json"] or "[]") if "required_capabilities_json" in row_keys else "[]"
-    if required_capabilities is not None and "required_capabilities_json" in row_keys:
-        req_caps_list = profiles_mod.normalize_cap_list(required_capabilities, "required_capabilities")
+    if merged_req_caps is not None and "required_capabilities_json" in row_keys:
+        req_caps_list = profiles_mod.normalize_cap_list(merged_req_caps, "requires")
         eff_req_caps_json = json.dumps(req_caps_list)
         if eff_req_caps_json != str(row["required_capabilities_json"] or "[]"):
-            changes.append(f"required_capabilities -> {','.join(req_caps_list) or '(none)'}")
+            changes.append(f"requires -> {','.join(req_caps_list) or '(none)'}")
         extra_sets.append(", required_capabilities_json=?")
         extra_vals.append(eff_req_caps_json)
 

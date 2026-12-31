@@ -15,61 +15,27 @@ Provenance:
 
 from __future__ import annotations
 
-import argparse
-import getpass
-import json
-import os
-import platform
-import shlex
-import shutil
-import socket
-import stat
-import sqlite3
-import subprocess
-import sys
-import time
+import argparse, getpass, json, os, platform, shlex, shutil, socket, sqlite3, stat, subprocess, sys, time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlparse, urlunparse
 from urllib.request import Request, urlopen
 
-from board import __version__
-from board import backup as backup_mod
-from board import demo as demo_mod
-from board import hygiene_and_reroute as hr_mod, sessions as sessions_mod, worker_auth as worker_auth_mod
+from board import __version__, backup as backup_mod, collaboration as collab_mod, demo as demo_mod, hygiene_and_reroute as hr_mod, public_check, reliability as rel_mod, sessions as sessions_mod, worker_auth as worker_auth_mod
+from board.discovery import DEFAULT_DISCOVERY_PORT, DEFAULT_HTTP_PORT, default_pending_enroll_path, default_worker_config_path, discover_boards, parse_discovery_ports, write_secure_json
 from board.doctor import run_doctor
-from board.onboarding import clear_demo_or_setup
-from board import public_check
-from board.discovery import (
-    DEFAULT_DISCOVERY_PORT,
-    DEFAULT_HTTP_PORT,
-    default_pending_enroll_path,
-    default_worker_config_path,
-    discover_boards,
-    parse_discovery_ports,
-    write_secure_json,
-)
-from board.importer import parse_sprint_plan
 from board.federation_routes import add_federation_subparsers, run_federation_cli
+from board.importer import parse_sprint_plan
 from board.migrations import run_migrations
 from board.notification_routes import add_notify_subparser, run_notify_cli
+from board.onboarding import clear_demo_or_setup
 from board.playbook_routes import add_playbook_subparsers, run_playbook_cli
 from board.store import SCHEMA_PATH, BoardError, BoardStore, default_archive_days, default_db_path
 from board.swarms import add_swarm_subparsers, run_swarm_cli
 from board.tokens import (
-    DEFAULT_INVITE_TTL_SEC,
-    confirm_human_issuance,
-    create_invite,
-    default_tokens_path,
-    is_human,
-    issue_token,
-    list_invites,
-    list_tokens,
-    resolve_token,
-    revoke_invite,
-    revoke_token,
-    update_token,
+    DEFAULT_INVITE_TTL_SEC, confirm_human_issuance, create_invite, default_tokens_path, is_human,
+    issue_token, list_invites, list_tokens, resolve_token, revoke_invite, revoke_token, update_token,
 )
 from board.updater import check_for_update
 
@@ -604,6 +570,8 @@ def _run_enroll(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
             return worker_auth_mod.run_worker_auth_cli(args, HTTPClient(args.url, args.token) if args.url else None, None if args.url else BoardStore(args.db))
         if args.cmd in ("run-show", "run-session"):
             return sessions_mod.run_session_cli(args, HTTPClient(args.url, args.token) if args.url else None, None if args.url else BoardStore(args.db))
+        if args.cmd in ("incomplete-exit", "quarantine"):
+            return rel_mod.run_reliability_cli(args, HTTPClient(args.url, args.token) if args.url else None, None if args.url else BoardStore(args.db))
         if args.url:
             target_boards.append({"url": args.url.rstrip("/"), "board_name": args.url.rstrip("/"), "enrollment_enabled": True, "source": "manual"})
         else:
@@ -639,6 +607,9 @@ def _run_enroll(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         }
         if join_code:
             knock_payload["join_code"] = join_code
+        enr_caps = [c.strip() for c in getattr(args, "capabilities", "").split(",") if c.strip()]
+        if enr_caps:
+            knock_payload["capabilities"] = enr_caps
         knock_errors: List[str] = []
         for board_info in target_boards:
             url = str(board_info["url"]).rstrip("/")
@@ -798,10 +769,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_add.add_argument("--body", default="")
     sp_add.add_argument("--role", default="general")
     sp_add.add_argument(
-        "--tier",
-        default="notify",
-        choices=["silent", "notify", "pair", "gate"],
-        help="silent/notify: the worker may finish it; pair: a different agent must review and agree; gate: a person approves",
+        "--tier", default="notify", choices=["silent", "notify", "pair", "review", "gate"],
+        help="silent/notify: worker finishes; pair: 2nd agent reviews; review: human reviews result; gate: human approves start",
     )
     sp_add.add_argument(
         "--reviewer-type",
@@ -829,6 +798,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=[],
         help="Upstream task ID(s) that must finish first (comma-separated or repeatable)",
     )
+    sp_add.add_argument("--requires", action="append", default=[], help="Required worker capability slug(s) (comma-separated or repeatable)")
 
     sp_asg = sub.add_parser("assign", help="Retarget a ready/blocked card to an agent type, a worker, or anyone")
     sp_asg.add_argument("task_id")
@@ -848,6 +818,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_next.add_argument("--supports-install-v1", action="store_true", help="Advertise S13 pre-LLM install-v1 support when claiming cards")
     sp_next.add_argument("--manual", action="store_true", help="Explicitly claim as a human-triggered run (allows pull_mode=manual)")
     sp_next.add_argument("--session-name", default="", help="Optional §18 readable session name recorded on runs.session_name")
+    sp_next.add_argument("--capabilities", default="", help="Comma-separated worker capabilities declared for this claim")
 
     sp_rev = sub.add_parser("review", help="Give a reviewer's verdict on a pair-tier card another agent built")
     sp_rev.add_argument("task_id")
@@ -857,6 +828,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     rev_grp.add_argument("--release", dest="verdict", action="store_const", const="release", help="Give the review back")
     sp_rev.add_argument("--notes", default="", help="What you checked, or exactly what must change (required with --changes)")
     sp_rev.add_argument("--run-id", type=int, default=None)
+    sp_rev.add_argument("--reviewed-sha", default="", help="Optional commit SHA verified during pair review")
     sp_rev.add_argument("--worker-id", default=cfg.get("worker_id", ""))
     sp_rev.add_argument("--harness", default=cfg.get("harness", "cli"))
 
@@ -879,6 +851,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_ho.add_argument("--artifacts", default="")
     sp_ho.add_argument("--deliverable", action="append", default=[])
     sp_ho.add_argument("--next-action", default="")
+    sp_ho.add_argument("--base-sha", default="", help="Optional base commit SHA for git diff proof")
+    sp_ho.add_argument("--git-evidence", action="store_true", help="Capture portable git commit/diff proof from current worktree")
+    sp_ho.add_argument("--no-git-evidence", action="store_true", help="Skip automatic git commit/diff proof capture")
     sp_ho.add_argument("--run-id", type=int, default=None)
 
     sp_done = sub.add_parser("complete", help="Mark task done")
@@ -894,7 +869,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     sp_blk = sub.add_parser("block", help="Mark task blocked")
     sp_blk.add_argument("task_id")
-    sp_blk.add_argument("--kind", default="needs_input", choices=["dependency", "needs_input", "capability", "transient"])
+    sp_blk.add_argument("--kind", default="needs_input", choices=["dependency", "needs_input", "capability", "transient", "auth_blocked"])
     sp_blk.add_argument("--reason", required=True)
     sp_blk.add_argument("--log-tail", default="", help="Optional log tail stored redacted in runs.notes (<=20 lines / 1500 chars)")
     sp_blk.add_argument("--failure-class", default="", help="Optional failure class (e.g. auth_required, timeout, oom)")
@@ -1003,6 +978,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_enr.add_argument("--repo", default="", help="Default repo path for worker.json")
     sp_enr.add_argument("--mem-avail-mb", type=int, default=None)
     sp_enr.add_argument("--meta-json", default="")
+    sp_enr.add_argument("--capabilities", default="", help="Comma-separated worker capabilities (e.g. browser_session,gpu)")
     sp_enr.add_argument("--port", type=int, default=int(os.environ.get("AGENT_BOARD_PORT", str(DEFAULT_HTTP_PORT))))
     sp_enr.add_argument("--ports", default=os.environ.get("AGENT_BOARD_DISCOVERY_PORTS", ""), help="Comma-separated HTTP ports to probe (e.g. 8731,8732)")
     sp_enr.add_argument("--discovery-port", type=int, default=int(os.environ.get("AGENT_BOARD_DISCOVERY_PORT", str(DEFAULT_DISCOVERY_PORT))))
@@ -1046,7 +1022,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_whb.add_argument("--agent-type", default="cli", help="Worker agent type (cli, gui, cloud)")
     sp_whb.add_argument("--pull-mode", default=None, help="Pull mode (auto, look_on_wake, manual, maintenance_only, session, scheduled)")
     sp_whb.add_argument("--next-look-at", type=int, default=None, help="Unix timestamp of next scheduled check")
-    sp_whb.add_argument("--defer-reason", default=None, help="Admission defer reason ('', low_mem, avmc_pressure)")
+    sp_whb.add_argument("--defer-reason", default=None, help="Admission defer reason ('', low_mem, avmc_pressure, disk_low)")
+    sp_whb.add_argument("--degraded-reason", default=None, help="Host health degraded reason ('', disk_low, low_mem, avmc_pressure, auth_mismatch)")
+    sp_whb.add_argument("--capabilities", default=None, help="Comma-separated worker capabilities")
     sp_whb.add_argument("--auth-state", choices=["ok", "needs_signin"], default=None, help="Report local auth state")
     sp_whb.add_argument("--cost-model", default=None, help="Worker cost model (flat, metered)")
     sp_whb.add_argument("--budget-pool-id", default=None, help="Shared budget pool id")
@@ -1062,7 +1040,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         lp.add_argument("--aliases", default=None, help="Comma-separated aliases")
         lp.add_argument("--alias-transform", action="append", default=None, help="Legacy alias transform alias=harness (repeatable)")
         lp.add_argument("--color", default=None, help="Hex colour, e.g. #38bdf8")
-        lp.add_argument("--default-tier", default=None, choices=["silent", "notify", "pair", "gate"])
+        lp.add_argument("--default-tier", default=None, choices=["silent", "notify", "pair", "review", "gate"])
     l_rm = lane_sub.add_parser("remove")
     l_rm.add_argument("name")
 
@@ -1098,6 +1076,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="Read-only advisor token: reads every lane and can comment, nothing else.",
     )
     t_iss.add_argument("--approver-roles", default=None, help="Comma-separated lanes this human token may approve")
+    t_iss.add_argument("--orchestrator", action="store_true", help="Grant unbound Lead delegation & playbook authoring capability")
+    t_iss.add_argument("--lead-persona", default="", choices=["", "chief_of_staff", "chief_engineer"])
     t_inv = tok_sub.add_parser(
         "invite", help="Create a one-time link that gives a person a human approver token in their browser"
     )
@@ -1123,12 +1103,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     t_hum = t_upd.add_mutually_exclusive_group()
     t_hum.add_argument("--human", dest="human", action="store_true", default=None)
     t_hum.add_argument("--no-human", dest="human", action="store_false")
+    t_orc = t_upd.add_mutually_exclusive_group()
+    t_orc.add_argument("--orchestrator", dest="orchestrator", action="store_true", default=None)
+    t_orc.add_argument("--no-orchestrator", dest="orchestrator", action="store_false")
+    t_upd.add_argument("--lead-persona", default=None, choices=["", "chief_of_staff", "chief_engineer"])
     t_rev = tok_sub.add_parser("revoke")
     t_rev.add_argument("prefix")
     add_notify_subparser(sub)
     add_swarm_subparsers(sub)
     add_playbook_subparsers(sub)
-    add_federation_subparsers(sub); worker_auth_mod.add_worker_auth_subparsers(sub); sessions_mod.add_session_subparsers(sub)
+    add_federation_subparsers(sub); worker_auth_mod.add_worker_auth_subparsers(sub); sessions_mod.add_session_subparsers(sub); rel_mod.add_reliability_subparsers(sub)
 
     args = p.parse_args(argv)
     env_url = os.environ.get("AGENT_BOARD_URL") or ""
@@ -1356,6 +1340,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             return worker_auth_mod.run_worker_auth_cli(args, HTTPClient(args.url, args.token) if args.url else None, None if args.url else BoardStore(args.db))
         if args.cmd in ("run-show", "run-session"):
             return sessions_mod.run_session_cli(args, HTTPClient(args.url, args.token) if args.url else None, None if args.url else BoardStore(args.db))
+        if args.cmd in ("incomplete-exit", "quarantine"):
+            return rel_mod.run_reliability_cli(args, HTTPClient(args.url, args.token) if args.url else None, None if args.url else BoardStore(args.db))
         if args.url:
             client = HTTPClient(args.url, args.token)
             if args.cmd == "list":
@@ -1384,6 +1370,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 }
                 if deps:
                     payload_add["depends_on"] = deps
+                reqs = [c.strip() for raw in (args.requires or []) for c in raw.split(",") if c.strip()]
+                if reqs:
+                    payload_add["requires"] = reqs
                 res = client._req("POST", "/api/tasks", payload_add)
                 _print_warnings(res)
                 _print_out(res.get("task"), args.as_json)
@@ -1436,6 +1425,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     payload["supports_install_v1"] = True
                 if args.manual: payload["manual"] = True
                 if args.session_name: payload["session_name"] = args.session_name
+                if args.capabilities: payload["capabilities"] = [c.strip() for c in args.capabilities.split(",") if c.strip()]
                 if role_list: payload["roles"] = role_list
                 res = client._req("POST", "/api/tasks/next", payload)
                 _print_out(res.get("task") or {}, args.as_json)
@@ -1445,24 +1435,23 @@ def main(argv: Optional[List[str]] = None) -> int:
             elif args.cmd == "comment":
                 _print_out(client._req("POST", f"/api/tasks/{quote(args.task_id, safe='')}/comment", {"body": args.body}), args.as_json)
             elif args.cmd == "handoff":
-                _print_out(
-                    client._req(
-                        "POST",
-                        f"/api/tasks/{quote(args.task_id, safe='')}/handoff",
-                        {
-                            "observation": args.observation,
-                            "conclusion": args.conclusion,
-                            "logic_chain": args.logic_chain,
-                            "caveats": args.caveats,
-                            "verification_method": args.verification_method,
-                            "artifacts": args.artifacts,
-                            "deliverables": args.deliverable or None,
-                            "next_human_action": args.next_action,
-                            "run_id": args.run_id,
-                        },
-                    ),
-                    args.as_json,
-                )
+                ev_ho: Dict[str, Any] = {}
+                if not args.no_git_evidence:
+                    t_meta = client._req("GET", f"/api/tasks/{quote(args.task_id, safe='')}").get("task") or {}
+                    want_git = bool(args.git_evidence or args.base_sha or os.environ.get("WORKER_WORKTREE") == "1" or t_meta.get("repo"))
+                    if want_git:
+                        try:
+                            ev_ho = collab_mod.capture_local_git_evidence(base_sha_hint=args.base_sha, require_clean=(t_meta.get("tier") == "pair"))
+                        except ValueError as exc:
+                            raise BoardError(str(exc), 409) from exc
+                ho_body: Dict[str, Any] = {
+                    "observation": args.observation, "conclusion": args.conclusion, "logic_chain": args.logic_chain,
+                    "caveats": args.caveats, "verification_method": args.verification_method, "artifacts": args.artifacts,
+                    "deliverables": args.deliverable or None, "next_human_action": args.next_action, "run_id": args.run_id,
+                }
+                if ev_ho:
+                    ho_body["evidence"] = ev_ho
+                _print_out(client._req("POST", f"/api/tasks/{quote(args.task_id, safe='')}/handoff", ho_body), args.as_json)
             elif args.cmd == "complete":
                 _print_out(
                     client._req("POST", f"/api/tasks/{quote(args.task_id, safe='')}/complete", {
@@ -1478,14 +1467,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 )
             elif args.cmd == "review":
                 payload_rev: Dict[str, Any] = {"verdict": args.verdict, "notes": args.notes, "run_id": args.run_id}
-                if args.worker_id:
-                    payload_rev["worker_id"] = args.worker_id
-                if args.harness:
-                    payload_rev["harness"] = args.harness
-                _print_out(
-                    client._req("POST", f"/api/tasks/{quote(args.task_id, safe='')}/review", payload_rev),
-                    args.as_json,
-                )
+                if args.worker_id: payload_rev["worker_id"] = args.worker_id
+                if args.harness: payload_rev["harness"] = args.harness
+                if args.reviewed_sha: payload_rev["reviewed_sha"] = args.reviewed_sha
+                _print_out(client._req("POST", f"/api/tasks/{quote(args.task_id, safe='')}/review", payload_rev), args.as_json)
             elif args.cmd == "block":
                 _print_out(
                     client._req(
@@ -1565,11 +1550,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 }
                 for attr, key in (
                     ("pull_mode", "pull_mode"), ("next_look_at", "next_look_at"),
-                    ("defer_reason", "defer_reason"), ("auth_state", "auth_state"), ("cost_model", "cost_model"),
-                    ("budget_pool_id", "budget_pool_id"),
+                    ("defer_reason", "defer_reason"), ("degraded_reason", "degraded_reason"),
+                    ("auth_state", "auth_state"), ("cost_model", "cost_model"), ("budget_pool_id", "budget_pool_id"),
                 ):
                     if getattr(args, attr, None) is not None:
                         hb_payload[key] = getattr(args, attr)
+                if args.capabilities is not None:
+                    hb_payload["capabilities"] = [c.strip() for c in args.capabilities.split(",") if c.strip()]
                 if args.meta_json:
                     try:
                         parsed_meta = json.loads(args.meta_json)
@@ -1587,13 +1574,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             elif args.cmd == "token":
                 if args.tok_cmd == "issue":
                     res = client._req(
-                        "POST",
-                        "/api/tokens",
+                        "POST", "/api/tokens",
                         {
-                            "roles": args.roles,
-                            "harness": args.harness,
-                            "label": args.label,
+                            "roles": args.roles, "harness": args.harness, "label": args.label,
                             "admin": args.admin, "human": args.human, "advisor": args.advisor,
+                            "orchestrator": args.orchestrator, "lead_persona": args.lead_persona,
                             **({"approver_roles": args.approver_roles} if args.approver_roles is not None else {}),
                         },
                     )
@@ -1628,8 +1613,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                         payload["admin"] = args.admin
                     if args.human is not None:
                         payload["human"] = args.human
-                    if args.approver_roles is not None:
-                        payload["approver_roles"] = args.approver_roles
+                    if args.approver_roles is not None: payload["approver_roles"] = args.approver_roles
+                    if args.orchestrator is not None: payload["orchestrator"] = args.orchestrator
+                    if args.lead_persona is not None: payload["lead_persona"] = args.lead_persona
                     res = client._req("PATCH", f"/api/tokens/{quote(args.prefix, safe='')}", payload)
                     _print_out(res.get("token", res), args.as_json)
                 elif args.tok_cmd == "revoke":
@@ -1643,6 +1629,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 )
             elif args.cmd == "add":
                 deps = [d.strip() for raw in (args.depends_on or []) for d in raw.split(",") if d.strip()]
+                reqs = [c.strip() for raw in (args.requires or []) for c in raw.split(",") if c.strip()]
                 created = store.create_task(
                     args.title,
                     args.body,
@@ -1655,6 +1642,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     assigned_worker=args.worker,
                     reviewer_type=args.reviewer_type,
                     depends_on=deps or None,
+                    requires=reqs or None,
                     model_tier=args.model_tier,
                     thinking_level=args.thinking,
                     parent_id=args.parent, branch_name=args.branch, workspace=args.workspace, remote_ref=args.remote_ref,
@@ -1701,27 +1689,27 @@ def main(argv: Optional[List[str]] = None) -> int:
                 _print_out(store.get_task_detail(args.task_id), args.as_json)
             elif args.cmd == "next":
                 roles = [r.strip() for r in args.roles.split(",") if r.strip()] if args.roles else ([args.role] if args.role else ["*"])
+                caps = [c.strip() for c in args.capabilities.split(",") if c.strip()] if args.capabilities else None
                 _print_out(
-                    store.claim_next(roles, args.harness, args.worker_id, include_reviews=args.reviews, supports_install_v1=args.supports_install_v1, manual=args.manual, session_name=args.session_name) or {}, args.as_json)
+                    store.claim_next(roles, args.harness, args.worker_id, include_reviews=args.reviews, supports_install_v1=args.supports_install_v1, manual=args.manual, session_name=args.session_name, capabilities=caps) or {}, args.as_json)
             elif args.cmd == "heartbeat":
                 _print_out(store.heartbeat_task(args.task_id, run_id=args.run_id, session_name=args.session_name or None), args.as_json)
             elif args.cmd == "comment":
-                _print_out(store.add_comment(args.task_id, "local-cli", args.body), args.as_json)
+                _print_out(store.add_comment(args.task_id, "local-cli", args.body, is_human_comment=True), args.as_json)
             elif args.cmd == "handoff":
+                ev_local: Dict[str, Any] = {}
+                if not args.no_git_evidence:
+                    t_meta_l = store.get_task_detail(args.task_id)["task"]
+                    if bool(args.git_evidence or args.base_sha or os.environ.get("WORKER_WORKTREE") == "1" or t_meta_l.get("repo")):
+                        try:
+                            ev_local = collab_mod.capture_local_git_evidence(base_sha_hint=args.base_sha, require_clean=(t_meta_l.get("tier") == "pair"))
+                        except ValueError as exc:
+                            raise BoardError(str(exc), 409) from exc
                 _print_out(
                     store.handoff_task(
-                        args.task_id,
-                        "local-cli",
-                        "cli",
-                        args.observation,
-                        args.conclusion,
-                        args.logic_chain,
-                        args.caveats,
-                        args.verification_method,
-                        args.artifacts,
-                        args.run_id,
-                        deliverables=args.deliverable or None,
-                        next_human_action=args.next_action,
+                        args.task_id, "local-cli", "cli", args.observation, args.conclusion, args.logic_chain,
+                        args.caveats, args.verification_method, args.artifacts, args.run_id,
+                        deliverables=args.deliverable or None, next_human_action=args.next_action, evidence=ev_local or None,
                     ),
                     args.as_json,
                 )
@@ -1738,13 +1726,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             elif args.cmd == "review":
                 _print_out(
                     store.review_task(
-                        args.task_id,
-                        reviewer=args.worker_id or "local-cli",
-                        verdict=args.verdict,
-                        notes=args.notes,
-                        worker_id=args.worker_id or "local-cli",
-                        harness=args.harness,
-                        run_id=args.run_id,
+                        args.task_id, reviewer=args.worker_id or "local-cli", verdict=args.verdict, notes=args.notes,
+                        worker_id=args.worker_id or "local-cli", harness=args.harness, run_id=args.run_id,
+                        reviewed_sha=args.reviewed_sha,
                     ),
                     args.as_json,
                 )
@@ -1820,9 +1804,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                     meta_obj = dict(meta_obj or {})
                     meta_obj["supports_install_v1"] = True
                 hb_kw: Dict[str, Any] = {"agent_type": args.agent_type, "meta": meta_obj}
-                for attr in ("pull_mode", "next_look_at", "defer_reason", "auth_state", "cost_model", "budget_pool_id"):
+                for attr in ("pull_mode", "next_look_at", "defer_reason", "degraded_reason", "auth_state", "cost_model", "budget_pool_id"):
                     if getattr(args, attr, None) is not None:
                         hb_kw[attr] = getattr(args, attr)
+                if args.capabilities is not None:
+                    hb_kw["capabilities"] = [c.strip() for c in args.capabilities.split(",") if c.strip()]
                 _print_out(
                     store.worker_heartbeat(
                         args.worker_id,
@@ -1840,10 +1826,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 )
             elif args.cmd == "token":
                 if args.tok_cmd == "issue":
-                    if args.human and not confirm_human_issuance():
-                        raise BoardError("Human approver token not minted.", 403)
+                    if (args.human or args.orchestrator) and not confirm_human_issuance():
+                        raise BoardError("Human/orchestrator token not minted.", 403)
                     try:
-                        res = issue_token(args.roles, args.harness, args.label, args.admin, human=args.human, advisor=args.advisor, approver_roles=args.approver_roles)
+                        res = issue_token(
+                            args.roles, args.harness, args.label, args.admin, human=args.human,
+                            advisor=args.advisor, approver_roles=args.approver_roles,
+                            orchestrator=args.orchestrator, lead_persona=args.lead_persona,
+                        )
                     except ValueError as exc:
                         raise BoardError(str(exc), 400) from exc
                     if args.as_json:
@@ -1867,10 +1857,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 elif args.tok_cmd == "list":
                     _print_out(list_tokens(), args.as_json)
                 elif args.tok_cmd == "update":
-                    if args.human and not confirm_human_issuance():
-                        raise BoardError("Human approver flag not granted.", 403)
+                    if (args.human or args.orchestrator) and not confirm_human_issuance():
+                        raise BoardError("Human/orchestrator flag not granted.", 403)
                     try:
-                        updated = update_token(args.prefix, roles=args.roles, admin=args.admin, label=args.label, harness=args.harness, human=args.human, approver_roles=args.approver_roles)
+                        updated = update_token(
+                            args.prefix, roles=args.roles, admin=args.admin, label=args.label, harness=args.harness,
+                            human=args.human, approver_roles=args.approver_roles,
+                            orchestrator=args.orchestrator, lead_persona=args.lead_persona,
+                        )
                     except ValueError as exc:
                         raise BoardError(str(exc), 400) from exc
                     if updated is None:

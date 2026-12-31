@@ -17,6 +17,10 @@ AGY_BIN="$(command -v agy-headless || command -v agy || echo "$HOME/.local/bin/a
 if [[ "${1:-}" == "--auth-check" ]]; then adapter_check_auth "agy" "$AGY_BIN"; exit $?; fi
 adapter_preflight_auth "agy" "$AGY_BIN" || exit $?
 adapter_prepare_session "agy" "$AGY_BIN"
+if [[ "${PROMPT:-}" != *"non-interactive single-session mode"* ]]; then
+  AGY_SS_RULE="Headless Single-Session Rule (CRITICAL): You are running in non-interactive single-session mode (agy -p). Ending your turn terminates the process immediately with no wakeup. Never yield a turn while any background command or task is still running. Execute test suites and build gates synchronously (or poll task status within the same turn until completion), and always transition the card (done, review, or blocked) before emitting your final message."
+  if [[ "${PROMPT:-}" == *$'\n'* ]]; then PROMPT="${PROMPT}"$'\n\n'"${AGY_SS_RULE}"; else PROMPT="${PROMPT:+${PROMPT} }[${AGY_SS_RULE}]"; fi
+fi
 
 BASE_FLAGS=()
 MODEL="${AGY_MODEL:-}"
@@ -105,12 +109,6 @@ run_agy_main() {
 
 RC=0
 set +e
-if [[ -n "${RUN_LOG:-}" ]]; then
-  run_agy_main 2>&1 | tee -a "$RUN_LOG"
-  RC="${PIPESTATUS[0]}"
-else
-  run_agy_main 2>&1
-  RC=$?
-fi
+if [[ -n "${RUN_LOG:-}" ]]; then run_agy_main 2>&1 | tee -a "$RUN_LOG"; RC="${PIPESTATUS[0]}"; else run_agy_main 2>&1; RC=$?; fi
 set -e
 exit "$RC"

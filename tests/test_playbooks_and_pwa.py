@@ -174,11 +174,11 @@ class TestPlaybooksAndPwa(unittest.TestCase):
             self.assertEqual(log_c["depends_on"], [gate_c["id"]])
             self.assertEqual(log_c["tier"], "silent")
 
-            # Parallel Research: 2 parallel tracks + gated synthesis card depending on both.
+            # Parallel Research: 2 parallel tracks + review-result synthesis card depending on both.
             pr = mgr.launch("parallel-research", params={"topic": "SQLite WAL tuning"})
             self.assertEqual(len(pr["children"]), 2)
             self.assertIsNotNone(pr["synthesis"])
-            self.assertEqual(pr["synthesis"]["tier"], "gate")
+            self.assertEqual(pr["synthesis"]["tier"], "review")
             self.assertEqual(
                 set(pr["synthesis"]["depends_on"]),
                 {pr["children"][0]["id"], pr["children"][1]["id"]},

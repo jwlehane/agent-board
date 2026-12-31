@@ -364,6 +364,8 @@ def task_capability_requirements(task_like: Any) -> Tuple[Set[str], Set[str], st
     role_low = str(_row_get(task_like, "role", "general") or "general").strip().lower()
     raw_req = _row_get(task_like, "required_capabilities_json", None)
     if raw_req is None:
+        raw_req = _row_get(task_like, "requires", None)
+    if raw_req is None:
         raw_req = _row_get(task_like, "required_capabilities", None)
     explicit_caps = set(_parse_json_list(raw_req))
     effective_caps = set(LANE_DEFAULT_CAPABILITIES.get(role_low, ())) | explicit_caps
@@ -374,21 +376,24 @@ def task_capability_requirements(task_like: Any) -> Tuple[Set[str], Set[str], st
 
 def check_worker_task_eligibility_conn(
     conn: sqlite3.Connection, worker_id: str, task_like: Any,
-    *, is_direct_pin: bool = False, claim_lane: str = "",
+    *, is_direct_pin: bool = False, claim_lane: str = "", worker_capabilities: Any = None,
 ) -> Optional[str]:
     """Return a refusal reason if ``worker_id`` violates a hard safety floor for ``task_like``."""
+    from board import reliability as rel_mod
+
     wid = (worker_id or "").strip()
-    if not wid:
+    if not wid and worker_capabilities is None:
         return None
-    if wid.lower() in set(_parse_json_list(_row_get(task_like, "excluded_workers_json", "[]"))):
+    if wid and wid.lower() in set(_parse_json_list(_row_get(task_like, "excluded_workers_json", "[]"))):
         return f"Worker '{wid}' is excluded from this card."
 
     # Never inspect or parse profile['human_notes'] — it is informational only.
-    profile = get_worker_profile_conn(conn, wid) or default_profile_dict(wid)
+    profile = (get_worker_profile_conn(conn, wid) if wid else None) or default_profile_dict(wid)
     role_low = _resolve_lane_safe(conn, str(_row_get(task_like, "role", "general") or "general"))
     claim_low = _resolve_lane_safe(conn, claim_lane) if claim_lane and claim_lane != "*" else ""
     effective_caps, explicit_caps, effective_min_size = task_capability_requirements({
         "role": role_low, "required_capabilities_json": _row_get(task_like, "required_capabilities_json"),
+        "requires": _row_get(task_like, "requires"),
         "required_capabilities": _row_get(task_like, "required_capabilities"), "min_size": _row_get(task_like, "min_size"),
     })
 
@@ -403,12 +408,17 @@ def check_worker_task_eligibility_conn(
     if effective_min_size and SIZE_RANK[w_size] < SIZE_RANK[effective_min_size]:
         return f"Worker '{wid}' has size='{w_size}', below required min_size='{effective_min_size}'."
 
+    reported = rel_mod.get_worker_reported_capabilities_conn(conn, wid, worker_capabilities)
+    eff_worker_caps = (reported | allowed) - denied
+    if explicit_caps and "*" not in eff_worker_caps:
+        missing_exp = sorted(explicit_caps - eff_worker_caps)
+        if missing_exp:
+            return f"Worker '{wid or 'caller'}' lacks required capability '{missing_exp[0]}'."
+    lane_caps = effective_caps - explicit_caps
     if allowed and "*" not in allowed:
-        missing = sorted(effective_caps - (allowed - denied))
+        missing = sorted(lane_caps - (allowed - denied))
         if missing:
             return f"Worker '{wid}' lacks required capability '{missing[0]}'."
-    elif explicit_caps:
-        return f"Worker '{wid}' does not declare required capability '{sorted(explicit_caps)[0]}'."
 
     if profile["cost_model"] == "metered":
         if not bool(_row_get(task_like, "allow_metered", 0)):
@@ -468,8 +478,11 @@ def origin_from_identity(ident: Optional[Dict[str, Any]]) -> str:
     """Derive S1 origin strictly from authenticated identity (never request body)."""
     if not ident:
         return "agent"
-    explicit = str(ident.get("origin") or "").strip().lower()
-    return explicit if explicit in VALID_ORIGINS else ("human" if ident.get("human") else "agent")
+    if ident.get("human"):
+        return "human"
+    if ident.get("orchestrator"):
+        return "orchestrator"
+    return "orchestrator" if str(ident.get("origin") or "").strip().lower() == "orchestrator" else "agent"
 
 
 def compute_origin_trail_conn(
@@ -508,34 +521,36 @@ def prepare_create_task_conn(
 
 
 def extract_create_task_phase1_kwargs(body: Dict[str, Any], ident: Dict[str, Any]) -> Dict[str, Any]:
+    from board import reliability as rel_mod
+    has_req, merged_req = rel_mod.extract_body_requires(body)
     return {
-        "origin": origin_from_identity(ident),
-        "required_capabilities": body.get("required_capabilities") if "required_capabilities" in body else body.get("required_capabilities_json"),
-        "min_size": str(body.get("min_size") or ""),
-        "allow_metered": body.get("allow_metered", False),
+        "origin": origin_from_identity(ident), "required_capabilities": merged_req if has_req else None,
+        "min_size": str(body.get("min_size") or ""), "allow_metered": body.get("allow_metered", False),
         "max_cost_usd": body.get("max_cost_usd"),
     }
 
 
 def extract_update_task_phase1_kwargs(body: Dict[str, Any]) -> Dict[str, Any]:
-    out: Dict[str, Any] = {}
-    if "required_capabilities" in body or "required_capabilities_json" in body:
-        out["required_capabilities"] = body.get("required_capabilities") if "required_capabilities" in body else body.get("required_capabilities_json")
+    from board import reliability as rel_mod
+    has_req, merged_req = rel_mod.extract_body_requires(body)
+    out: Dict[str, Any] = {"required_capabilities": merged_req} if has_req else {}
     if "min_size" in body:
         out["min_size"] = "" if body.get("min_size") is None else str(body.get("min_size"))
     if "allow_metered" in body:
         out["allow_metered"] = body.get("allow_metered")
     if "max_cost_usd" in body:
-        out["max_cost_usd"] = body.get("max_cost_usd")
-        out["has_max_cost_usd"] = True
+        out.update({"max_cost_usd": body.get("max_cost_usd"), "has_max_cost_usd": True})
     return out
 
 
 def enrich_task_profile_fields(task_dict: Dict[str, Any]) -> None:
-    task_dict["required_capabilities"] = _parse_json_list(task_dict.get("required_capabilities_json"))
-    task_dict["excluded_workers"] = _parse_json_list(task_dict.get("excluded_workers_json"))
-    task_dict["allow_metered"] = bool(task_dict.get("allow_metered", 0))
-    task_dict["needs_admin"] = bool(task_dict.get("needs_admin", 0))
+    caps = _parse_json_list(task_dict.get("required_capabilities_json"))
+    task_dict.update({
+        "required_capabilities": caps, "requires": list(caps),
+        "excluded_workers": _parse_json_list(task_dict.get("excluded_workers_json")),
+        "allow_metered": bool(task_dict.get("allow_metered", 0)), "needs_admin": bool(task_dict.get("needs_admin", 0)),
+        "needs_input_locked": bool(task_dict.get("needs_input_locked", 0)),
+    })
 
 
 def parse_profile_payload(body: Dict[str, Any]) -> Dict[str, Any]:

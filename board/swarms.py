@@ -181,26 +181,45 @@ def _create_node_conn(
     gate_events: List[Dict[str, Any]],
     workspace: str = "",
     origin: str = "human",
+    identity: Optional[Dict[str, Any]] = None,
+    step_key: str = "",
+    reviewer_type: str = "",
+    required_capabilities: Any = None,
     extra_event: Optional[Dict[str, Any]] = None,
 ) -> str:
     from board import profiles as profiles_mod
+    from board.lead_policy import enforce_creation_policy_conn
 
     task_id = "t_" + secrets.token_hex(5)
+    req_caps = profiles_mod.normalize_cap_list(required_capabilities, "requires") if required_capabilities is not None else []
     c_origin, root_id, generation = profiles_mod.compute_origin_trail_conn(conn, task_id, origin=origin, parent_id=parent_id)
+    tier = enforce_creation_policy_conn(
+        conn, identity=identity, origin=c_origin, author=created_by, parent_id=parent_id,
+        root_id=root_id, generation=generation, role=role, tier=tier,
+        assigned_worker=assigned_worker or "", assigned_harness=assigned_harness or "",
+        allow_metered=False, batch_size=1, now=now,
+    )
+    eff_rt = (reviewer_type or "").strip() if tier == "pair" else ""
+    cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
     conn.execute(
         "INSERT INTO tasks(id, parent_id, title, body, status, role, tier, priority, repo, "
-        "branch_name, acceptance, created_by, assigned_harness, assigned_worker, "
+        "branch_name, acceptance, created_by, assigned_harness, assigned_worker, reviewer_type, "
         "model_tier, thinking_level, origin, root_id, generation, created_at, updated_at, status_changed_at) "
-        "VALUES (?, ?, ?, ?, 'ready', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "VALUES (?, ?, ?, ?, 'ready', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             task_id, parent_id, title, body, role, tier, priority, repo, branch_name,
-            acceptance, created_by, assigned_harness or None, assigned_worker or None,
+            acceptance, created_by, assigned_harness or None, assigned_worker or None, eff_rt or None,
             model_tier, thinking_level, c_origin, root_id, generation, now, now, now,
         ),
     )
     ws_clean = (workspace or "").strip()[:64]
-    if ws_clean and any(r[1] == "workspace" for r in conn.execute("PRAGMA table_info(tasks)").fetchall()):
+    if ws_clean and "workspace" in cols:
         conn.execute("UPDATE tasks SET workspace=? WHERE id=?", (ws_clean, task_id))
+    sk_clean = (step_key or "").strip()[:64]
+    if sk_clean and "step_key" in cols:
+        conn.execute("UPDATE tasks SET step_key=? WHERE id=?", (sk_clean, task_id))
+    if req_caps and "required_capabilities_json" in cols:
+        conn.execute("UPDATE tasks SET required_capabilities_json=? WHERE id=?", (json.dumps(req_caps), task_id))
     if deps:
         set_dependencies_conn(conn, task_id, deps)
     ev: Dict[str, Any] = {
@@ -235,24 +254,31 @@ def _spec_fields(
     default_tl: str,
     default_workspace: str = "",
     fallback_title: str = "",
+    is_human_caller: bool = True,
 ) -> Dict[str, Any]:
     from board import hygiene_and_reroute as hr_mod
-    from board.store import BoardError, VALID_TIERS
+    from board.lead_policy import VALID_TIERS, resolve_create_tier_conn
+    from board.store import BoardError
 
     title = hr_mod.strip_url_query_strings(spec.get("title") or "").strip() or hr_mod.strip_url_query_strings(fallback_title)
     if not title:
         raise BoardError(f"{label}.title is required.", 400)
     role, alias_tf = hr_mod.resolve_lane_transform_conn(conn, str(spec.get("role") or "").strip() or default_role)
-    tier = str(spec.get("tier") or "notify").strip().lower()
-    if tier not in VALID_TIERS:
-        raise BoardError(f"Invalid tier '{tier}' in {label}. Must be one of: {', '.join(sorted(VALID_TIERS))}.", 400)
+    tier_exp = "tier" in spec and spec.get("tier") not in (None, "")
+    raw_tier = str(spec.get("tier") or "notify").strip().lower()
+    if tier_exp and raw_tier not in VALID_TIERS:
+        raise BoardError(f"Invalid tier '{raw_tier}' in {label}. Must be one of: {', '.join(sorted(VALID_TIERS))}.", 400)
+    tier = resolve_create_tier_conn(conn, role, raw_tier, is_human_caller=is_human_caller, tier_explicit=tier_exp)
     raw_h = spec.get("assigned_harness") if spec.get("assigned_harness") is not None else spec.get("agent_type")
     eff_h = str(raw_h or "") or alias_tf.get("assigned_harness", "")
     canon_h, canon_w, _ = store._resolve_assignment_conn(conn, role, eff_h, str(spec.get("assigned_worker") or ""))
+    canon_rt, _ = store._resolve_reviewer_type_conn(conn, role, tier, str(spec.get("reviewer_type") or ""))
+    from board import profiles as profiles_mod, reliability as rel_mod
+    _, req_caps = rel_mod.extract_body_requires(spec)
     if canon_w:
-        from board import profiles as profiles_mod
-
-        profiles_mod.assert_worker_assignment_allowed_conn(conn, canon_w, {"role": role})
+        profiles_mod.assert_worker_assignment_allowed_conn(
+            conn, canon_w, {"role": role, "required_capabilities_json": json.dumps(req_caps or [])}
+        )
     return {
         "title": title,
         "body": hr_mod.strip_url_query_strings(spec.get("body") or ""),
@@ -265,6 +291,9 @@ def _spec_fields(
         "acceptance": hr_mod.strip_url_query_strings(spec.get("acceptance") or ""),
         "assigned_harness": canon_h,
         "assigned_worker": canon_w,
+        "reviewer_type": canon_rt,
+        "step_key": str(spec.get("step_key") or "").strip()[:64],
+        "required_capabilities": req_caps,
         "model_tier": normalize_model_tier(spec.get("model_tier") or default_mt),
         "thinking_level": normalize_thinking_level(spec.get("thinking_level") or default_tl),
     }
@@ -285,6 +314,7 @@ def spawn_swarm_conn(
     synthesis: Optional[Dict[str, Any]] = None,
     created_by: str = "human",
     origin: str = "human",
+    identity: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Create a goal parent (if needed), parallel subtasks, and optional synthesis card."""
     from board import hygiene_and_reroute as hr_mod
@@ -297,6 +327,7 @@ def spawn_swarm_conn(
     if synthesis is not None and not isinstance(synthesis, dict):
         raise BoardError("synthesis must be an object.", 400)
 
+    is_human_caller = identity is None or str(origin or "human") == "human" or bool(identity.get("human"))
     now = int(time.time())
     gate_events: List[Dict[str, Any]] = []
     parent_clean = (parent_id or "").strip()
@@ -324,7 +355,7 @@ def spawn_swarm_conn(
             tier="notify", priority=eff_parent_priority, repo=parent_repo, branch_name="",
             acceptance="", created_by=created_by, assigned_harness=parent_tf.get("assigned_harness") or None, assigned_worker=None,
             model_tier="deep", thinking_level="high", deps=[], now=now, gate_events=gate_events,
-            workspace=default_ws, origin=origin,
+            workspace=default_ws, origin=origin, identity=identity,
         )
 
     default_repo = parent_repo or (repo or "").strip()
@@ -337,7 +368,7 @@ def spawn_swarm_conn(
         fields = _spec_fields(
             store, conn, spec, label=f"subtasks[{idx}]", default_role=parent_role,
             default_repo=default_repo, default_priority=2, default_mt="auto", default_tl="auto",
-            default_workspace=default_ws,
+            default_workspace=default_ws, is_human_caller=is_human_caller,
         )
         raw_indices = spec.get("depends_on_indices")
         idx_deps: List[str] = []
@@ -351,7 +382,7 @@ def spawn_swarm_conn(
         deps = _dedupe(_parse_dep_list(spec.get("depends_on"), f"subtasks[{idx}].depends_on") + idx_deps)
         child_id = _create_node_conn(
             store, conn, parent_id=eff_parent_id, created_by=created_by, deps=deps,
-            now=now, gate_events=gate_events, origin=origin, **fields,
+            now=now, gate_events=gate_events, origin=origin, identity=identity, **fields,
         )
         created_child_ids.append(child_id)
         comment_lines.append(f"- {child_id} [{fields['role']}] ({fields['model_tier']}/{fields['thinking_level']}): {fields['title']}")
@@ -361,14 +392,17 @@ def spawn_swarm_conn(
         sf = _spec_fields(
             store, conn, synthesis, label="synthesis", default_role=parent_role, default_repo=default_repo,
             default_priority=max(2, eff_parent_priority), default_mt="deep", default_tl="high",
-            default_workspace=default_ws, fallback_title=f"Synthesize: {parent_title}",
+            default_workspace=default_ws, fallback_title=f"Synthesize: {parent_title}", is_human_caller=is_human_caller,
         )
         synth_deps = _dedupe(created_child_ids + _parse_dep_list(synthesis.get("depends_on"), "synthesis.depends_on"))
         synth_id = _create_node_conn(
             store, conn, parent_id=eff_parent_id, created_by=created_by, deps=synth_deps,
-            now=now, gate_events=gate_events, origin=origin, extra_event={"synthesis": True}, **sf,
+            now=now, gate_events=gate_events, origin=origin, identity=identity, extra_event={"synthesis": True}, **sf,
         )
         comment_lines.append(f"- {synth_id} [{sf['role']}] ({sf['model_tier']}/{sf['thinking_level']}) [synthesis]: {sf['title']}")
+
+    if not parent_clean:
+        set_dependencies_conn(conn, eff_parent_id, [synth_id] if synth_id else created_child_ids)
 
     store._log_event(
         conn, eff_parent_id, "swarm_spawned",
@@ -417,7 +451,7 @@ def add_swarm_subparsers(sub: Any) -> None:
     """Register task edit and swarm CLI subcommands."""
     sp_upd = sub.add_parser("edit", aliases=["task-update"], help="Update task fields, routing, model/thinking tiers, or parent")
     sp_upd.add_argument("task_id")
-    for flag in ("--title", "--body", "--role", "--tier", "--acceptance", "--repo", "--branch", "--workspace", "--remote-ref", "--agent-type", "--worker", "--depends-on", "--model-tier", "--thinking", "--parent"):
+    for flag in ("--title", "--body", "--role", "--tier", "--acceptance", "--repo", "--branch", "--workspace", "--remote-ref", "--agent-type", "--worker", "--depends-on", "--requires", "--model-tier", "--thinking", "--parent"):
         sp_upd.add_argument(flag, default=None)
     sp_upd.add_argument("--priority", type=int, default=None)
 
@@ -445,7 +479,7 @@ def run_swarm_cli(args: Any, store: Any, client: Any) -> int:
             ("tier", "tier"), ("acceptance", "acceptance"), ("repo", "repo"), ("branch", "branch_name"),
             ("workspace", "workspace"), ("remote_ref", "remote_ref"),
             ("agent_type", "assigned_harness"), ("worker", "assigned_worker"), ("depends_on", "depends_on"),
-            ("model_tier", "model_tier"), ("thinking", "thinking_level"), ("parent", "parent_id"),
+            ("requires", "requires"), ("model_tier", "model_tier"), ("thinking", "thinking_level"), ("parent", "parent_id"),
         )
         payload = {key: val for attr, key in mapping if (val := getattr(args, attr, None)) is not None}
         if client is not None:

@@ -83,7 +83,7 @@ export function renderDoneCardBadge(t, esc) {
   if (t.awaiting_ship) {
     const prs = (Array.isArray(t.deliverables) ? t.deliverables : []).filter((d) => d.kind === 'pr').length;
     const lbl = prs ? `Awaiting Ship (${prs} PR${prs === 1 ? '' : 's'})` : 'Awaiting Ship';
-    return `<span class="pill" data-tone="warn">${esc(lbl)}</span>`;
+    return `<span class="pill" data-tone="pair">${esc(lbl)}</span>`;
   }
   if (t.shipped_at) {
     return `<span class="pill" data-tone="ok">Shipped</span>`;

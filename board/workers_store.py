@@ -8,7 +8,7 @@ import sqlite3
 import time
 from typing import Any, Dict, List, Optional
 
-from board import profiles as profiles_mod, routing as routing_mod, worker_auth as worker_auth_mod
+from board import profiles as profiles_mod, reliability as rel_mod, routing as routing_mod, worker_auth as worker_auth_mod
 
 _UNSET: Any = object()
 
@@ -43,6 +43,8 @@ class WorkersStoreMixin:
         pull_mode: Optional[str] = None,
         next_look_at: Any = _UNSET,
         defer_reason: Any = _UNSET,
+        degraded_reason: Any = _UNSET,
+        capabilities: Any = _UNSET,
         cost_model: Optional[str] = None,
         budget_pool_id: Optional[str] = None,
         board_access: Optional[str] = None,
@@ -64,6 +66,8 @@ class WorkersStoreMixin:
         norm_pm = routing_mod.normalize_pull_mode(pull_mode) if pull_mode is not None else None
         norm_next_look = _UNSET if next_look_at is _UNSET else routing_mod.normalize_next_look_at(next_look_at)
         norm_defer = _UNSET if defer_reason is _UNSET else routing_mod.normalize_defer_reason(defer_reason)
+        norm_deg = _UNSET if degraded_reason is _UNSET else rel_mod.normalize_degraded_reason(degraded_reason)
+        norm_caps = _UNSET if capabilities is _UNSET else profiles_mod.normalize_cap_list(capabilities, "capabilities")
         norm_auth = worker_auth_mod.normalize_auth_state(auth_state) if auth_state is not None else None
         auth_event: Optional[tuple[str, Dict[str, Any]]] = None
         now = int(time.time())
@@ -117,6 +121,19 @@ class WorkersStoreMixin:
                     eff_nla = existing_nla if norm_next_look is _UNSET else norm_next_look
                     existing_def = (existing["defer_reason"] or "") if "defer_reason" in existing.keys() else ""
                     eff_def = existing_def if norm_defer is _UNSET else norm_defer
+                    existing_deg = (existing["degraded_reason"] or "") if "degraded_reason" in existing.keys() else ""
+                    if norm_deg is not _UNSET:
+                        eff_deg = norm_deg
+                        if eff_deg == "disk_low" and norm_defer is _UNSET and status != "running":
+                            eff_def = "disk_low"
+                    elif norm_defer is not _UNSET:
+                        eff_deg = "disk_low" if eff_def == "disk_low" else ("" if eff_def == "" and existing_deg == "disk_low" else existing_deg)
+                    elif status == "running" and existing_deg == "disk_low":
+                        eff_deg = ""
+                    else:
+                        eff_deg = existing_deg
+                    existing_caps = existing["capabilities_json"] if "capabilities_json" in existing.keys() else "[]"
+                    eff_caps_json = existing_caps if norm_caps is _UNSET else json.dumps(norm_caps)
                     last_act = last_action if last_action else existing["last_action"]
                     last_act_at = now if last_action else existing["last_action_at"]
                     existing_meta = existing["meta_json"] if "meta_json" in existing.keys() else "{}"
@@ -137,7 +154,8 @@ class WorkersStoreMixin:
                     conn.execute(
                         "UPDATE workers SET hostname=?, harness=?, agent_type=?, roles_json=?, fallbacks_json=?, status=?, "
                         "paused=?, current_task_id=?, last_action=?, last_action_at=?, mem_avail_mb=?, version=?, "
-                        "last_seen_at=?, meta_json=?, pull_mode=?, next_look_at=?, defer_reason=?, auth_state=? WHERE id=?",
+                        "last_seen_at=?, meta_json=?, pull_mode=?, next_look_at=?, defer_reason=?, degraded_reason=?, "
+                        "capabilities_json=?, auth_state=? WHERE id=?",
                         (
                             hostname or existing["hostname"],
                             harness or existing["harness"],
@@ -156,6 +174,8 @@ class WorkersStoreMixin:
                             eff_pm,
                             eff_nla,
                             eff_def,
+                            eff_deg,
+                            eff_caps_json,
                             eff_auth,
                             worker_id,
                         ),
@@ -164,6 +184,10 @@ class WorkersStoreMixin:
                     eff_pm = norm_pm if norm_pm is not None else ("session" if atype == "cloud" else "auto")
                     eff_nla = None if norm_next_look is _UNSET else norm_next_look
                     eff_def = "" if norm_defer is _UNSET else norm_defer
+                    eff_deg = ("disk_low" if eff_def == "disk_low" else "") if norm_deg is _UNSET else norm_deg
+                    if eff_deg == "disk_low" and norm_defer is _UNSET and status != "running":
+                        eff_def = "disk_low"
+                    eff_caps_json = "[]" if norm_caps is _UNSET else json.dumps(norm_caps)
                     eff_meta = worker_auth_mod.merge_worker_meta_preserving_auth({}, meta)
                     eff_auth, eff_meta, transitioned = worker_auth_mod.apply_heartbeat_auth_state(
                         "ok", eff_meta, norm_auth, now, is_admin=is_admin
@@ -179,8 +203,8 @@ class WorkersStoreMixin:
                     conn.execute(
                         "INSERT INTO workers(id, hostname, harness, agent_type, roles_json, fallbacks_json, status, paused, "
                         "current_task_id, last_action, last_action_at, mem_avail_mb, version, started_at, last_seen_at, "
-                        "meta_json, pull_mode, next_look_at, defer_reason, auth_state) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "meta_json, pull_mode, next_look_at, defer_reason, degraded_reason, capabilities_json, auth_state) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (
                             worker_id,
                             hostname or "unknown",
@@ -201,12 +225,15 @@ class WorkersStoreMixin:
                             eff_pm,
                             eff_nla,
                             eff_def,
+                            eff_deg,
+                            eff_caps_json,
                             eff_auth,
                         ),
                     )
                 conn.execute("COMMIT")
                 row = conn.execute("SELECT * FROM workers WHERE id=?", (worker_id,)).fetchone()
-                out = self._format_worker(row, now, profile=profiles_mod.get_worker_profile_conn(conn, worker_id))
+                q_cnt = len(rel_mod.list_worker_quarantines_conn(conn, worker_id))
+                out = self._format_worker(row, now, profile=profiles_mod.get_worker_profile_conn(conn, worker_id), quarantined_count=q_cnt)
                 out["harness_adapter"] = adapter_name
                 out["harness_default_cmd"] = default_cmd_val
             except Exception:
@@ -219,7 +246,7 @@ class WorkersStoreMixin:
         return out
 
     def _format_worker(
-        self, row: sqlite3.Row, now: int, profile: Optional[Dict[str, Any]] = None
+        self, row: sqlite3.Row, now: int, profile: Optional[Dict[str, Any]] = None, quarantined_count: int = 0
     ) -> Dict[str, Any]:
         from board.store import WORKER_OFFLINE_SEC
 
@@ -237,6 +264,14 @@ class WorkersStoreMixin:
         auth_state_val = (row["auth_state"] or "ok") if "auth_state" in keys else "ok"
         auth_fields = worker_auth_mod.compute_auth_recheck_fields(auth_state_val, raw_meta_json, now)
         prof_dict = profile if isinstance(profile, dict) else {}
+        rep_caps = profiles_mod._parse_json_list(row["capabilities_json"] if "capabilities_json" in keys else "[]")
+        prof_allowed = list(prof_dict.get("allowed_capabilities") or [])
+        prof_denied = set(prof_dict.get("denied_capabilities") or [])
+        eff_caps = [] if "*" in prof_denied else [c for c in dict.fromkeys(rep_caps + prof_allowed) if c not in prof_denied]
+        def_val = (row["defer_reason"] or "") if "defer_reason" in keys else ""
+        deg_val = (row["degraded_reason"] or "") if "degraded_reason" in keys else ""
+        if not deg_val and def_val == "disk_low":
+            deg_val = "disk_low"
         return {
             "id": row["id"],
             "hostname": row["hostname"],
@@ -244,6 +279,7 @@ class WorkersStoreMixin:
             "agent_type": row["agent_type"] if "agent_type" in keys else "cli",
             "roles": json.loads(row["roles_json"] or '["general"]'),
             "fallbacks": json.loads(row["fallbacks_json"] or "[]"),
+            "capabilities": eff_caps,
             "status": display_status,
             "paused": is_paused,
             "paused_for_claims": is_paused,
@@ -261,7 +297,9 @@ class WorkersStoreMixin:
             "meta": meta_obj,
             "pull_mode": pull_mode,
             "next_look_at": row["next_look_at"] if "next_look_at" in keys else None,
-            "defer_reason": (row["defer_reason"] or "") if "defer_reason" in keys else "",
+            "defer_reason": def_val,
+            "degraded_reason": deg_val,
+            "quarantined_count": int(quarantined_count or 0),
             "auth_state": auth_state_val,
             "auth_recheck_requested": auth_fields["auth_recheck_requested"],
             "auth_recheck_retry_after_sec": auth_fields["auth_recheck_retry_after_sec"],
@@ -280,7 +318,11 @@ class WorkersStoreMixin:
             try:
                 rows = conn.execute("SELECT * FROM workers ORDER BY last_seen_at DESC").fetchall()
                 pmap = {p["worker_id"].lower(): p for p in profiles_mod.list_worker_profiles_conn(conn)}
-                return [self._format_worker(r, now, profile=pmap.get(str(r["id"]).lower())) for r in rows]
+                qmap: Dict[str, int] = {}
+                if profiles_mod._has_table(conn, "worker_card_quarantine"):
+                    for qr in conn.execute("SELECT lower(worker_id), COUNT(*) FROM worker_card_quarantine GROUP BY lower(worker_id)").fetchall():
+                        qmap[str(qr[0])] = int(qr[1] or 0)
+                return [self._format_worker(r, now, profile=pmap.get(str(r["id"]).lower()), quarantined_count=qmap.get(str(r["id"]).lower(), 0)) for r in rows]
             finally:
                 conn.close()
 
@@ -295,7 +337,8 @@ class WorkersStoreMixin:
                 row = conn.execute("SELECT * FROM workers WHERE id=?", (wid,)).fetchone()
                 if not row:
                     return None
-                return self._format_worker(row, now, profile=profiles_mod.get_worker_profile_conn(conn, wid))
+                q_cnt = len(rel_mod.list_worker_quarantines_conn(conn, wid))
+                return self._format_worker(row, now, profile=profiles_mod.get_worker_profile_conn(conn, wid), quarantined_count=q_cnt)
             finally:
                 conn.close()
 
@@ -308,12 +351,16 @@ class WorkersStoreMixin:
         pull_mode: Optional[str] = None,
         next_look_at: Any = _UNSET,
         defer_reason: Any = _UNSET,
+        degraded_reason: Any = _UNSET,
+        capabilities: Any = _UNSET,
     ) -> Dict[str, Any]:
         from board.store import BoardError
 
         norm_pm = routing_mod.normalize_pull_mode(pull_mode) if pull_mode is not None else None
         norm_next_look = _UNSET if next_look_at is _UNSET else routing_mod.normalize_next_look_at(next_look_at)
         norm_defer = _UNSET if defer_reason is _UNSET else routing_mod.normalize_defer_reason(defer_reason)
+        norm_deg = _UNSET if degraded_reason is _UNSET else rel_mod.normalize_degraded_reason(degraded_reason)
+        norm_caps = _UNSET if capabilities is _UNSET else profiles_mod.normalize_cap_list(capabilities, "capabilities")
         now = int(time.time())
         with self._lock:
             conn = self._connect()
@@ -333,14 +380,19 @@ class WorkersStoreMixin:
                 new_fb = json.dumps(fallbacks) if fallbacks is not None else row["fallbacks_json"]
                 new_nla = row["next_look_at"] if norm_next_look is _UNSET else norm_next_look
                 new_def = (row["defer_reason"] or "") if norm_defer is _UNSET else norm_defer
+                cur_deg = (row["degraded_reason"] or "") if "degraded_reason" in row.keys() else ""
+                new_deg = cur_deg if norm_deg is _UNSET else norm_deg
+                cur_caps = row["capabilities_json"] if "capabilities_json" in row.keys() else "[]"
+                new_caps = cur_caps if norm_caps is _UNSET else json.dumps(norm_caps)
                 conn.execute(
                     "UPDATE workers SET paused=?, roles_json=?, fallbacks_json=?, pull_mode=?, next_look_at=?, "
-                    "defer_reason=?, config_updated_at=? WHERE id=?",
-                    (new_paused, new_roles, new_fb, eff_pm, new_nla, new_def, now, worker_id),
+                    "defer_reason=?, degraded_reason=?, capabilities_json=?, config_updated_at=? WHERE id=?",
+                    (new_paused, new_roles, new_fb, eff_pm, new_nla, new_def, new_deg, new_caps, now, worker_id),
                 )
                 conn.execute("COMMIT")
                 updated = conn.execute("SELECT * FROM workers WHERE id=?", (worker_id,)).fetchone()
-                return self._format_worker(updated, now, profile=profiles_mod.get_worker_profile_conn(conn, worker_id))
+                q_cnt = len(rel_mod.list_worker_quarantines_conn(conn, worker_id))
+                return self._format_worker(updated, now, profile=profiles_mod.get_worker_profile_conn(conn, worker_id), quarantined_count=q_cnt)
             except Exception:
                 conn.execute("ROLLBACK")
                 raise

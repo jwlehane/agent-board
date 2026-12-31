@@ -21,31 +21,17 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, List, Optional
 
-from board import __version__
-from board import auth_guards
+from board import __version__, auth_guards, reliability as rel_mod
+from board.mcp_extra import ADVISOR_EXTRA_TOOLS, MCP_EXTRA_TOOLS, execute_extra_mcp_tool, execute_mcp_claim_next, resolve_open_mcp_run_id
 from board.oauth import (  # noqa: F401
-    ACCESS_TTL_SEC,
-    CODE_TTL_SEC,
-    REFRESH_TTL_SEC,
-    _OAUTH_CLIENTS,
-    _OAUTH_TOKENS,
-    _PENDING_CODES,
-    _as_agent_identity,
-    _hash_oauth,
-    _is_valid_redirect_uri,
-    _pkce_s256,
-    handle_oauth_authorize_post,
-    handle_oauth_token_post,
-    oauth_authorization_server,
-    oauth_protected_resource,
-    register_oauth_client,
-    render_consent_html,
-    resolve_mcp_identity,
+    ACCESS_TTL_SEC, CODE_TTL_SEC, REFRESH_TTL_SEC, _OAUTH_CLIENTS, _OAUTH_TOKENS, _PENDING_CODES,
+    _as_agent_identity, _hash_oauth, _is_valid_redirect_uri, _pkce_s256, handle_oauth_authorize_post,
+    handle_oauth_token_post, oauth_authorization_server, oauth_protected_resource, register_oauth_client,
+    render_consent_html, resolve_mcp_identity,
 )
 from board.profiles import origin_from_identity
 from board.store import BoardError, BoardStore
 from board.tokens import allowed_roles_for_read, authorized_for_role, authorized_for_task_action, authorized_to_read, is_advisor
-from board.mcp_extra import ADVISOR_EXTRA_TOOLS, MCP_EXTRA_TOOLS, execute_extra_mcp_tool, execute_mcp_claim_next
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
 
@@ -107,11 +93,11 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 "role": {"type": "string", "default": "general"},
                 "tier": {
                     "type": "string",
-                    "enum": ["silent", "notify", "pair", "gate"],
+                    "enum": ["silent", "notify", "pair", "review", "gate"],
                     "default": "notify",
                     "description": (
-                        "silent/notify: the agent that does the work may finish it. pair: a different agent must "
-                        "review it and agree it is done. gate: a person must approve it."
+                        "silent/notify: agent completes autonomously. pair: second agent verifies. "
+                        "review: agent runs immediately, human approves result. gate: human approves before starting."
                     ),
                 },
                 "reviewer_type": {
@@ -138,6 +124,11 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "Optional upstream task IDs that must finish (done/archived) before this card becomes claimable.",
+                },
+                "requires": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Required worker capabilities (e.g. ['interactive_oauth', 'browser_session', 'gpu']).",
                 },
                 "parent_id": {"type": "string", "description": "Optional parent task ID for subtask hierarchy."},
                 "workspace": {"type": "string"},
@@ -224,7 +215,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 "description": {"type": "string"},
                 "aliases": {"type": "array", "items": {"type": "string"}},
                 "alias_transforms": {"type": "object", "description": "Optional alias -> {assigned_harness} rules."},
-                "default_tier": {"type": "string", "enum": ["silent", "notify", "pair", "gate"], "default": "notify"},
+                "default_tier": {"type": "string", "enum": ["silent", "notify", "pair", "review", "gate"], "default": "notify"},
             },
             "required": ["name"],
         },
@@ -257,9 +248,11 @@ MCP_TOOLS: List[Dict[str, Any]] = [
             "properties": {
                 "role": {"type": "string"},
                 "worker_id": {"type": "string"},
-                "include_reviews": {"type": "boolean", "default": False},
+                "include_reviews": {"type": "boolean", "default": True},
                 "lease_sec": {"type": "integer", "minimum": 60, "maximum": 7200},
                 "manual": {"type": "boolean", "default": False},
+                "session_name": {"type": "string"},
+                "capabilities": {"type": "array", "items": {"type": "string"}},
             },
         },
     },
@@ -294,6 +287,9 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 "artifacts": {"type": "string"},
                 "deliverables": {"type": "array", "description": "Optional PR/deploy URLs or {url,label,kind} objects."},
                 "next_human_action": {"type": "string", "description": "Optional release action needed from a human."},
+                "git_evidence": {"type": "object", "description": "Optional portable git proof ({base_sha, head_sha, branch_name, changed_files, diff_stat, patch_snapshot})."},
+                "run_id": {"type": "integer", "minimum": 1},
+                "worker_id": {"type": "string"},
             },
             "required": ["task_id", "observation", "conclusion"],
         },
@@ -316,6 +312,8 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                     "description": "What you checked and why it is done, or exactly what must change. Required for 'changes'.",
                 },
                 "worker_id": {"type": "string"},
+                "run_id": {"type": "integer", "minimum": 1},
+                "reviewed_sha": {"type": "string", "description": "Optional commit SHA verified during pair review."},
             },
             "required": ["task_id", "verdict"],
         },
@@ -334,6 +332,8 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 "evidence": {"type": "string"},
                 "deliverables": {"type": "array", "description": "Optional PR/deploy URLs or {url,label,kind} objects."},
                 "next_human_action": {"type": "string", "description": "Optional release action needed from a human."},
+                "run_id": {"type": "integer", "minimum": 1},
+                "worker_id": {"type": "string"},
             },
             "required": ["task_id"],
         },
@@ -357,7 +357,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "task_id": {"type": "string"},
-                "kind": {"type": "string", "enum": ["dependency", "needs_input", "capability", "transient"], "default": "needs_input"},
+                "kind": {"type": "string", "enum": ["dependency", "needs_input", "capability", "transient", "auth_blocked"], "default": "needs_input"},
                 "reason": {"type": "string"},
                 "run_id": {"type": "integer"},
                 "log_tail": {"type": "string", "description": "Optional tail stored redacted in runs.notes (<=20 lines / 1500 chars)."},
@@ -408,7 +408,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 "title": {"type": "string"},
                 "body": {"type": "string"},
                 "priority": {"type": "integer", "minimum": 0, "maximum": 5},
-                "tier": {"type": "string", "enum": ["silent", "notify", "pair", "gate"]},
+                "tier": {"type": "string", "enum": ["silent", "notify", "pair", "review", "gate"]},
                 "acceptance": {"type": "string"},
                 "repo": {"type": "string"},
                 "branch_name": {"type": "string"},
@@ -420,6 +420,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 "agent_type": {"type": "string"},
                 "assigned_worker": {"type": "string"},
                 "depends_on": {"type": "array", "items": {"type": "string"}},
+                "requires": {"type": "array", "items": {"type": "string"}},
             },
             "required": ["task_id"],
         },
@@ -454,7 +455,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 "title_template": {"type": "string", "description": "Supports {date} and {iso_date} placeholders."},
                 "body_template": {"type": "string"},
                 "role": {"type": "string", "default": "general"},
-                "tier": {"type": "string", "enum": ["silent", "notify", "pair", "gate"], "default": "notify"},
+                "tier": {"type": "string", "enum": ["silent", "notify", "pair", "review", "gate"], "default": "notify"},
                 "priority": {"type": "integer", "minimum": 0, "maximum": 5, "default": 1},
                 "model_tier": {"type": "string", "enum": ["auto", "fast", "standard", "deep"], "default": "auto"},
                 "thinking_level": {"type": "string", "enum": ["auto", "low", "medium", "high"], "default": "auto"},
@@ -552,24 +553,18 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
         role = str(args.get("role") or identity.get("role") or "general")
         if not authorized_for_role(identity, role, resolve_lane=store.resolve_lane):
             raise BoardError(f"Token not authorized to create tasks in role '{role}'.", 403)
+        tier_exp = "tier" in args and args.get("tier") not in (None, "")
         return store.create_task(
-            title=str(args["title"]),
-            body=str(args.get("body") or ""),
-            role=role,
-            tier=str(args.get("tier") or "notify"),
-            priority=_mcp_int(args.get("priority"), 1, "priority"),
-            acceptance=str(args.get("acceptance") or ""),
-            created_by=author,
-            assigned_harness=str(args.get("agent_type") or ""),
-            assigned_worker=str(args.get("assigned_worker") or ""),
-            reviewer_type=str(args.get("reviewer_type") or ""),
-            depends_on=args.get("depends_on"),
+            title=str(args["title"]), body=str(args.get("body") or ""), role=role,
+            tier=str(args.get("tier") or "notify"), priority=_mcp_int(args.get("priority"), 1, "priority"),
+            acceptance=str(args.get("acceptance") or ""), created_by=author,
+            assigned_harness=str(args.get("agent_type") or ""), assigned_worker=str(args.get("assigned_worker") or ""),
+            reviewer_type=str(args.get("reviewer_type") or ""), depends_on=args.get("depends_on"),
             parent_id=str(args["parent_id"]) if args.get("parent_id") is not None else None,
-            model_tier=str(args.get("model_tier") or "auto"),
-            thinking_level=str(args.get("thinking_level") or "auto"),
-            workspace=str(args.get("workspace") or ""),
-            remote_ref=str(args.get("remote_ref") or ""),
-            origin=origin_from_identity(identity),
+            model_tier=str(args.get("model_tier") or "auto"), thinking_level=str(args.get("thinking_level") or "auto"),
+            workspace=str(args.get("workspace") or ""), remote_ref=str(args.get("remote_ref") or ""),
+            origin=origin_from_identity(identity), identity=identity, tier_explicit=tier_exp,
+            requires=args.get("requires"),
         )
 
     if name == "board_swarm":
@@ -595,17 +590,10 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
             if not authorized_for_role(identity, syn_r, resolve_lane=store.resolve_lane):
                 raise BoardError(f"Token not authorized to create synthesis task in role '{syn_r}'.", 403)
         return store.spawn_swarm(
-            parent_id=pid,
-            title=str(args.get("title") or ""),
-            body=str(args.get("body") or ""),
-            role=parent_role,
-            priority=_mcp_int(args.get("priority"), 3, "priority"),
-            repo=str(args.get("repo") or ""),
-            workspace=str(args.get("workspace") or ""),
-            subtasks=subtasks,
-            synthesis=synthesis,
-            created_by=author,
-            origin=origin_from_identity(identity),
+            parent_id=pid, title=str(args.get("title") or ""), body=str(args.get("body") or ""), role=parent_role,
+            priority=_mcp_int(args.get("priority"), 3, "priority"), repo=str(args.get("repo") or ""),
+            workspace=str(args.get("workspace") or ""), subtasks=subtasks, synthesis=synthesis,
+            created_by=author, origin=origin_from_identity(identity), identity=identity,
         )
 
     if name == "board_assign":
@@ -646,54 +634,50 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
         return execute_mcp_claim_next(args, identity, store, author=author, harness=harness, is_admin=is_admin, mcp_int_fn=_mcp_int)
 
     if name == "board_review":
-        detail = store.get_task_detail(str(args["task_id"]))
+        tid = str(args["task_id"])
+        detail = store.get_task_detail(tid)
         if not authorized_for_task_action(identity, detail["task"], "review", resolve_lane=store.resolve_lane):
             raise BoardError("Token not authorized for this task's role.", 403)
+        rid, wid = resolve_open_mcp_run_id(store, tid, identity, args.get("run_id"), str(args.get("worker_id") or ""))
         return store.review_task(
-            str(args["task_id"]),
-            reviewer=author,
-            verdict=str(args.get("verdict") or ""),
-            notes=str(args.get("notes") or ""),
-            worker_id=auth_guards.assert_bound_worker_id(identity, args.get("worker_id"), default=author),
-            harness=harness,
-            principal=str(identity.get("prefix") or ""),
+            tid, reviewer=author, verdict=str(args.get("verdict") or ""), notes=str(args.get("notes") or ""),
+            worker_id=wid, harness=harness, principal=str(identity.get("prefix") or ""),
+            run_id=rid, reviewed_sha=str(args.get("reviewed_sha") or ""),
         )
 
     if name == "board_comment":
         detail = store.get_task_detail(str(args["task_id"]))
         if not authorized_for_task_action(identity, detail["task"], "comment", resolve_lane=store.resolve_lane):
             raise BoardError("Token not authorized for this task's role.", 403)
-        return store.add_comment(str(args["task_id"]), author=author, body=str(args["body"]))
+        return store.add_comment(str(args["task_id"]), author=author, body=str(args["body"]), is_human_comment=bool(identity.get("human")))
 
     if name == "board_handoff":
-        detail = store.get_task_detail(str(args["task_id"]))
+        tid = str(args["task_id"])
+        detail = store.get_task_detail(tid)
         if not authorized_for_task_action(identity, detail["task"], "handoff", resolve_lane=store.resolve_lane):
             raise BoardError("Token not authorized for this task's role.", 403)
+        rid, wid = resolve_open_mcp_run_id(store, tid, identity, args.get("run_id"), str(args.get("worker_id") or ""))
+        eff_wid = wid if (rid is not None or args.get("worker_id") or identity.get("bound_worker_id")) else ""
         return store.handoff_task(
-            task_id=str(args["task_id"]),
-            author=author,
-            harness=harness,
-            observation=str(args["observation"]),
-            conclusion=str(args["conclusion"]),
-            logic_chain=str(args.get("logic_chain") or ""),
-            caveats=str(args.get("caveats") or ""),
-            verification_method=str(args.get("verification_method") or ""),
-            artifacts=str(args.get("artifacts") or ""),
-            principal=str(identity.get("prefix") or ""),
-            deliverables=args.get("deliverables"),
-            next_human_action=str(args.get("next_human_action") or ""),
+            task_id=tid, author=author, harness=harness, observation=str(args["observation"]),
+            conclusion=str(args["conclusion"]), logic_chain=str(args.get("logic_chain") or ""),
+            caveats=str(args.get("caveats") or ""), verification_method=str(args.get("verification_method") or ""),
+            artifacts=str(args.get("artifacts") or ""), run_id=rid, principal=str(identity.get("prefix") or ""),
+            deliverables=args.get("deliverables"), next_human_action=str(args.get("next_human_action") or ""),
+            evidence=args.get("git_evidence"), worker_id=eff_wid,
         )
 
     if name == "board_complete":
-        detail = store.get_task_detail(str(args["task_id"]))
+        tid = str(args["task_id"])
+        detail = store.get_task_detail(tid)
         if not authorized_for_task_action(identity, detail["task"], "complete", resolve_lane=store.resolve_lane):
             raise BoardError("Token not authorized for this task's role.", 403)
+        rid, wid = resolve_open_mcp_run_id(store, tid, identity, args.get("run_id"), str(args.get("worker_id") or ""))
+        eff_wid = wid if (rid is not None or args.get("worker_id") or identity.get("bound_worker_id")) else ""
         return store.complete_task(
-            task_id=str(args["task_id"]),
-            author=author,
-            evidence=str(args.get("evidence") or ""),
-            deliverables=args.get("deliverables"),
-            next_human_action=str(args.get("next_human_action") or ""),
+            task_id=tid, author=author, evidence=str(args.get("evidence") or ""), run_id=rid,
+            deliverables=args.get("deliverables"), next_human_action=str(args.get("next_human_action") or ""),
+            worker_id=eff_wid,
         )
 
     if name == "board_ship":
@@ -732,12 +716,10 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
         detail = store.get_task_detail(str(args["task_id"]))
         if not authorized_for_role(identity, detail["task"]["role"], resolve_lane=store.resolve_lane):
             raise BoardError("Token not authorized for this task's role.", 403)
-        return store.unarchive_task(
-            task_id=str(args["task_id"]),
-            author=author,
-            target_status=str(args.get("status") or "done"),
-            note=str(args.get("note") or ""),
-        )
+        tgt_st = str(args.get("status") or "done")
+        if tgt_st.strip().lower() == "ready":
+            rel_mod.assert_can_unblock_task(store, identity, detail["task"])
+        return store.unarchive_task(task_id=str(args["task_id"]), author=author, target_status=tgt_st, note=str(args.get("note") or ""))
 
     if name == "board_workers":
         return store.list_workers()
@@ -770,6 +752,7 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
             assigned_worker=str(args["assigned_worker"]) if args.get("assigned_worker") is not None else None,
             depends_on=args.get("depends_on"),
             has_depends_on=("depends_on" in args),
+            requires=args.get("requires") if "requires" in args else None,
             author=author,
             is_human=False,
         )
@@ -847,8 +830,7 @@ def _execute_mcp_tool(name: str, args: Dict[str, Any], identity: Dict[str, Any],
         if args.get("dry_run"):
             return {"plan": mgr.render_plan(pid, **kw)}
         return mgr.launch(
-            pid,
-            created_by=author,
+            pid, created_by=author, launcher_origin=origin_from_identity(identity), identity=identity,
             authorize_role_fn=lambda r: authorized_for_role(identity, r, resolve_lane=store.resolve_lane),
             **kw,
         )
@@ -932,6 +914,11 @@ def handle_mcp_jsonrpc(req: Dict[str, Any], identity: Dict[str, Any], store: Boa
                 },
             }
         except BoardError as exc:
+            if exc.status_code == 403 and isinstance(tool_args, dict):
+                rel_mod.maybe_auto_quarantine_on_http_403(
+                    store, identity, str(tool_args.get("task_id") or ""), str(exc),
+                    explicit_worker_id=str(tool_args.get("worker_id") or ""),
+                )
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,

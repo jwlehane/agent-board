@@ -217,7 +217,7 @@ class TestOnboardingAndByokV120(unittest.TestCase):
                     self.assertIn("/card-ui.js", text)
                     self.assertIn("/cards.css", text)
                     self.assertIn("/recap-docs.js", text)
-                    self.assertIn("CACHE_VERSION = 11", text)
+                    self.assertIn("CACHE_VERSION = 16", text)
 
 
 if __name__ == "__main__":

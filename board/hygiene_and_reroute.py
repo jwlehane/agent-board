@@ -439,6 +439,9 @@ def reroute_task_conn(
         excluded.append(caller_w)
 
     old_role = str(row["role"])
+    if resolved_target.lower() != old_role.lower():
+        from board import reliability as rel_mod
+        rel_mod.clear_quarantine_for_task_conn(conn, task_id)
     new_count = int(row["reroute_count"] or 0) + 1 if "reroute_count" in row_keys else 1
     now = int(time.time())
     run_notes = (
@@ -506,10 +509,11 @@ def reroute_task_conn(
     block_reason = (
         f"Reroute limit reached ({new_count} attempts; max {REROUTE_MAX_COUNT}): {clean_reason}"
     )[:BLOCK_REASON_WITH_TAIL_MAX_CHARS]
+    lock_sql = ", needs_input_locked=1" if "needs_input_locked" in row_keys else ""
     conn.execute(
-        "UPDATE tasks SET status='blocked', block_kind='needs_input', block_reason=?, "
-        "reroute_count=?, excluded_workers_json=?, worker_id=NULL, harness=NULL, "
-        "claim_principal=NULL, lease_expires_at=NULL, updated_at=?, status_changed_at=? WHERE id=?",
+        f"UPDATE tasks SET status='blocked', block_kind='needs_input', block_reason=?, "
+        f"reroute_count=?, excluded_workers_json=?, worker_id=NULL, harness=NULL, "
+        f"claim_principal=NULL, lease_expires_at=NULL{lock_sql}, updated_at=?, status_changed_at=? WHERE id=?",
         (block_reason, new_count, json.dumps(excluded), now, now, task_id),
     )
     comment_body = f"[Blocked: needs_input] {block_reason}" + (

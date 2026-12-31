@@ -227,10 +227,11 @@ class MaintenanceStoreMixin:
                         "(it still needs its sign-off to reach done).",
                         403,
                     )
+                comp_at = (row["completed_at"] or now) if row["status"] == "done" else row["completed_at"]
                 conn.execute(
-                    "UPDATE tasks SET status='archived', archived_at=?, completed_at=COALESCE(completed_at, ?), "
+                    "UPDATE tasks SET status='archived', archived_at=?, completed_at=?, "
                     "lease_expires_at=NULL, updated_at=?, status_changed_at=? WHERE id=?",
-                    (now, now, now, now, task_id),
+                    (now, comp_at, now, now, task_id),
                 )
                 conn.execute(
                     "UPDATE runs SET ended_at=?, outcome=COALESCE(outcome, 'archived') WHERE task_id=? AND ended_at IS NULL",
@@ -290,9 +291,11 @@ class MaintenanceStoreMixin:
                         (now, now, task_id),
                     )
                 else:
+                    clear_lock = ", needs_input_locked=0" if "needs_input_locked" in set(row.keys()) else ""
                     conn.execute(
-                        "UPDATE tasks SET status='ready', archived_at=NULL, completed_at=NULL, "
-                        "block_kind=NULL, block_reason=NULL, lease_expires_at=NULL, updated_at=?, status_changed_at=? WHERE id=?",
+                        f"UPDATE tasks SET status='ready', archived_at=NULL, completed_at=NULL, "
+                        f"block_kind=NULL, block_reason=NULL, failure_class=NULL, lease_expires_at=NULL{clear_lock}, "
+                        f"updated_at=?, status_changed_at=? WHERE id=?",
                         (now, now, task_id),
                     )
                 comment_body = f"[Unarchived -> {target}] {clean_note}" if clean_note else f"[Unarchived -> {target}]"

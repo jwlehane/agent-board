@@ -145,11 +145,12 @@ class CatalogStoreMixin:
                 from board import profiles as profiles_mod, routing as routing_mod
                 from board.store import WORKER_OFFLINE_SEC
 
+                worker_rows = conn.execute("SELECT * FROM workers").fetchall()
+                all_registered_worker_ids = {str(r["id"]).lower() for r in worker_rows}
                 online_rows = [
-                    w for w in conn.execute("SELECT * FROM workers").fetchall()
+                    w for w in worker_rows
                     if routing_mod.worker_is_covering_conn(conn, w, now, WORKER_OFFLINE_SEC)
                 ]
-                online_ids = {str(w["id"]).lower() for w in online_rows}
                 online_entries = [
                     {
                         "id": str(w["id"]), "lanes": wl, "wildcard": "*" in wl, "kind": "worker",
@@ -161,7 +162,7 @@ class CatalogStoreMixin:
                     for wl in (profiles_mod.effective_worker_lanes_conn(conn, w),)
                 ]
                 for tok_entry in self._active_token_entries(active_tokens, now):
-                    if tok_entry["id"].lower() not in online_ids:
+                    if tok_entry["id"].lower() not in all_registered_worker_ids:
                         lanes_set = tok_entry["lanes"]
                         online_entries.append(
                             {
@@ -169,6 +170,7 @@ class CatalogStoreMixin:
                                 "lanes": lanes_set,
                                 "wildcard": "*" in lanes_set,
                                 "kind": "token",
+                                "pull_mode": str(tok_entry.get("pull_mode") or "session"),
                             }
                         )
                 out = []
@@ -185,6 +187,9 @@ class CatalogStoreMixin:
                     ]
                     lane["ready_cards"] = ready_counts.get(key, 0)
                     lane["online_workers"] = len(covering_workers)
+                    lane["autonomous_workers"] = sum(
+                        1 for cw in covering_workers if routing_mod.is_autonomous_pull_mode(cw.get("pull_mode"))
+                    )
                     lane["covering_workers"] = covering_workers
                     lane["uncovered"] = lane["ready_cards"] > 0 and len(covering_workers) == 0
                     out.append(lane)
@@ -393,20 +398,20 @@ class CatalogStoreMixin:
                 now = int(time.time())
                 online: Dict[str, int] = {}
                 idle: Dict[str, int] = {}
-                online_ids = set()
+                all_registered_ids = set()
                 from board import routing as routing_mod
                 from board.store import WORKER_OFFLINE_SEC
 
                 for w in conn.execute("SELECT * FROM workers").fetchall():
+                    all_registered_ids.add(str(w["id"]).lower())
                     if not routing_mod.worker_is_covering_conn(conn, w, now, WORKER_OFFLINE_SEC):
                         continue
-                    online_ids.add(str(w["id"]).lower())
                     key = str(w["harness"] or "").lower()
                     online[key] = online.get(key, 0) + 1
                     if (w["status"] or "idle") == "idle":
                         idle[key] = idle.get(key, 0) + 1
                 for tok_entry in self._active_token_entries(active_tokens, now):
-                    if tok_entry["id"].lower() in online_ids:
+                    if tok_entry["id"].lower() in all_registered_ids:
                         continue
                     key = tok_entry["harness"]
                     online[key] = online.get(key, 0) + 1

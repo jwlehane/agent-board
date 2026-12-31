@@ -312,14 +312,16 @@ class TestInitiativesAndSecretGuardrails(unittest.TestCase):
     def test_frontend_helpers_wiring_and_lint_budgets(self) -> None:
         html = (REPO_DIR / "board/web/index.html").read_text(encoding="utf-8")
         app_js = (REPO_DIR / "board/web/app.js").read_text(encoding="utf-8")
+        modal_js = (REPO_DIR / "board/web/decision-modal.js").read_text(encoding="utf-8")
+        ui_js = app_js + "\n" + modal_js
         init_js = (REPO_DIR / "board/web/initiatives.js").read_text(encoding="utf-8")
 
         self.assertIn('id="btn-toggle-initiatives"', html)
         self.assertIn('id="initiatives-overview"', html)
         self.assertIn("import '/initiatives.js';", html)
-        self.assertIn("renderInitiativeStrip", app_js)
-        self.assertIn("renderSecretGuardBanner", app_js)
-        self.assertIn("renderCommentRedactButton", app_js)
+        self.assertIn("renderInitiativeStrip", ui_js)
+        self.assertIn("renderSecretGuardBanner", ui_js)
+        self.assertIn("renderCommentRedactButton", ui_js)
         self.assertIn("~/.config/agent-board/secrets.env", init_js)
         self.assertIn("data-redact-comment", init_js)
         self.assertIn("/redact", init_js)
@@ -330,6 +332,7 @@ class TestInitiativesAndSecretGuardrails(unittest.TestCase):
             "board/server.py": 1500,
             "board/initiatives.py": 600,
             "board/web/app.js": 2800,
+            "board/web/decision-modal.js": 600,
             "board/web/app.css": 600,
             "board/web/index.html": 1500,
             "board/web/initiatives.js": 600,

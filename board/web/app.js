@@ -3,7 +3,9 @@ import { initFederation } from '/federation.js';
 import { initSwarms } from '/swarms.js';
 import { initInitiatives, isTaskInInitiative } from '/initiatives.js';
 import { initDeliverables } from '/deliverables.js';
-import { initPlaybooks } from '/playbooks.js';
+import { initPlaybooks, seasonalDraftPrompts } from '/playbooks.js';
+import { createPlaybookEditor } from '/playbook-editor.js';
+import { renderAndBindTaskDetail } from '/decision-modal.js';
 import { initPwa } from '/pwa.js';
 import {
   esc, fmtDur, fmtCompactAge, fmtAbsTime, renderInlineMd, renderMarkdown,
@@ -77,7 +79,13 @@ let currentHarnesses = [];
 let isAdmin = false;
 let isHuman = false;
 let isAdvisor = false;
+let isOrchestrator = false;
+let myIdentityLabel = '';
 let myApproverRoles = null;
+let activeTopTab = 'focus';
+let activeSettingsSub = 'workers';
+let activeFocusStep = '';
+let userPickedFocusStep = false;
 let currentWorkspace = '';
 let federatedTodayMode = false;
 let fedTodayData = null;
@@ -103,11 +111,81 @@ function showToast(msg) {
   toastTimer = setTimeout(() => { el.hidden = true; }, 2600);
 }
 
+const SETTINGS_SUBS = ['workers', 'keys', 'lanes', 'routines', 'setup', 'byok', 'alerts'];
+
+function syncSettingsPane() {
+  const inSettings = activeTopTab === 'workers';
+  const sub = SETTINGS_SUBS.includes(activeSettingsSub) ? activeSettingsSub : 'workers';
+  const subnav = document.getElementById('settings-subnav');
+  if (subnav) {
+    subnav.hidden = !inSettings;
+    subnav.querySelectorAll('[data-settings-sub]').forEach((b) => {
+      const hideTab = !isAdmin && ['keys', 'alerts'].includes(b.dataset.settingsSub);
+      b.hidden = hideTab;
+      b.setAttribute('aria-selected', String(b.dataset.settingsSub === sub));
+    });
+  }
+  const useSetupPanel = inSettings && (sub === 'setup' || sub === 'byok');
+  const useWorkersPanel = inSettings && !useSetupPanel;
+  document.getElementById('panel-workers').hidden = !useWorkersPanel;
+  document.getElementById('panel-setup').hidden = !useSetupPanel;
+  if (useWorkersPanel) {
+    const pendCard = document.getElementById('pending-workers-card');
+    const hasPending = Boolean(pendCard && document.getElementById('pending-workers-tbody')?.children.length);
+    if (pendCard) pendCard.hidden = !(sub === 'workers' && hasPending);
+    const setH = (id, show) => { const el = document.getElementById(id); if (el) el.hidden = !show; };
+    setH('workers-main-card', sub === 'workers');
+    setH('tokens-card', sub === 'keys' && isAdmin);
+    setH('worker-types-card', sub === 'lanes');
+    setH('schedules-card', sub === 'routines');
+    setH('notifications-card', sub === 'alerts' && isAdmin);
+    setH('federation-card', sub === 'alerts' && isAdmin);
+  }
+  if (useSetupPanel) {
+    const setH = (id, show) => { const el = document.getElementById(id); if (el) el.hidden = !show; };
+    setH('setup-status-card', sub === 'setup');
+    setH('https-tunnel-card', sub === 'setup');
+    setH('https-mcp-card', sub === 'setup');
+    setH('byok-card', sub === 'byok');
+    if (sub === 'byok' && document.getElementById('byok-details')) {
+      document.getElementById('byok-details').open = true;
+    }
+  }
+}
+
 function switchTab(target) {
-  document.querySelectorAll('.tab-btn').forEach((b) => b.setAttribute('aria-selected', String(b.dataset.tab === target)));
-  ['board', 'workers', 'setup'].forEach((name) => {
-    document.getElementById(`panel-${name}`).hidden = name !== target;
+  let top = target;
+  if (SETTINGS_SUBS.includes(target)) {
+    top = 'workers';
+    activeSettingsSub = target;
+  } else if (!['focus', 'playbooks', 'board', 'workers'].includes(target)) {
+    top = 'focus';
+  }
+  activeTopTab = top;
+  document.querySelectorAll('.tab-btn').forEach((b) => {
+    const sel = b.dataset.tab === top;
+    b.setAttribute('aria-selected', String(sel));
+    if (sel) {
+      const nav = b.parentElement;
+      if (nav) {
+        if (top === 'focus') {
+          nav.scrollLeft = 0;
+        } else if (nav.scrollWidth > nav.clientWidth) {
+          const left = Math.max(0, b.offsetLeft - 8);
+          const right = b.offsetLeft + b.offsetWidth + 8 - nav.clientWidth;
+          if (nav.scrollLeft > left) nav.scrollLeft = left;
+          else if (nav.scrollLeft < right) nav.scrollLeft = right;
+        }
+      }
+    }
   });
+  document.getElementById('panel-focus').hidden = top !== 'focus';
+  document.getElementById('panel-playbooks').hidden = top !== 'playbooks';
+  document.getElementById('panel-board').hidden = top !== 'board';
+  syncSettingsPane();
+  if (top === 'playbooks') {
+    playbooksUI?.loadPlaybooks().then(() => playbooksUI.renderInlineShowcase()).catch(() => {});
+  }
 }
 
 function getHarnessCatalog() {
@@ -194,15 +272,18 @@ function renderLanePicker(inputId, selectedList) {
 
   const selLower = new Set(selected.map((s) => s.toLowerCase()));
   const chips = [];
+  const isOwnerMode = getViewMode() === 'owner';
   if (allowWildcard) {
     const isAll = selLower.has('*');
-    chips.push(`<button type="button" class="lane-pick-chip" data-lane-choice="*" aria-pressed="${isAll ? 'true' : 'false'}">* All lanes</button>`);
+    const allTxt = isOwnerMode ? 'All departments' : '* All lanes';
+    chips.push(`<button type="button" class="lane-pick-chip" data-lane-choice="*" aria-pressed="${isAll ? 'true' : 'false'}">${allTxt}</button>`);
   }
   for (const name of known) {
     const pressed = selLower.has(name.toLowerCase());
     const laneObj = currentLanes.find((x) => x.name.toLowerCase() === name.toLowerCase());
     const tip = laneObj && laneObj.description ? ` title="${esc(laneObj.description)}"` : '';
-    chips.push(`<button type="button" class="lane-pick-chip" data-lane-choice="${esc(name)}" aria-pressed="${pressed ? 'true' : 'false'}"${tip}>${esc(name)}</button>`);
+    const chipLbl = isOwnerMode ? laneDisplayName(name, currentLanes) : name;
+    chips.push(`<button type="button" class="lane-pick-chip" data-lane-choice="${esc(name)}" aria-pressed="${pressed ? 'true' : 'false'}"${tip}>${esc(chipLbl)}</button>`);
   }
 
   wrap.innerHTML = `
@@ -327,11 +408,11 @@ function populateAssignmentSelects() {
   workerSel.innerHTML = workerOptions(typeSel.value, prevWorker);
 }
 
-async function approveWithToken(taskId, token) {
+async function approveWithToken(taskId, token, note = 'Approved from Web UI') {
   const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/approve`, {
     method: 'POST',
     headers: { Accept: 'application/json', 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-    body: JSON.stringify({ note: 'Approved from Web UI' }),
+    body: JSON.stringify({ note }),
     cache: 'no-store',
   });
   const data = await res.json().catch(() => ({}));
@@ -422,30 +503,42 @@ function renderBoard() {
         : '';
       const depCount = Array.isArray(t.unmet_dependencies) ? t.unmet_dependencies.length : 0;
       const depPill = (t.status === 'ready' && depCount)
-        ? `<span class="pill" data-tone="warn" title="Waiting on ${depCount} earlier task(s)">${mode === 'owner' ? `After ${depCount} step${depCount === 1 ? '' : 's'}` : `waiting on ${depCount} dep${depCount === 1 ? '' : 's'}`}</span>`
+        ? `<span class="pill" title="Waiting on ${depCount} earlier task(s)">${mode === 'owner' ? `After ${depCount} step${depCount === 1 ? '' : 's'}` : `waiting on ${depCount} dep${depCount === 1 ? '' : 's'}`}</span>`
         : '';
+      const delivBadge = deliverablesUI.renderDoneCardBadge(t);
+      let ownerExceptionBadge = '';
+      if (mode === 'owner') {
+        if (delivBadge) ownerExceptionBadge = delivBadge;
+        else if (tierFmt.showOnCard) ownerExceptionBadge = `<span class="pill"${tierFmt.tone ? ` data-tone="${esc(tierFmt.tone)}"` : ''}>${esc(tierFmt.label)}</span>`;
+        else if (prioFmt.showOnCard) ownerExceptionBadge = `<span class="pill"${prioFmt.tone ? ` data-tone="${esc(prioFmt.tone)}"` : ''}>${esc(prioFmt.label)}</span>`;
+        else if (depPill) ownerExceptionBadge = depPill;
+        else if (t.subtasks_summary && Number(t.subtasks_summary.total || 0) > 0) {
+          ownerExceptionBadge = `<span class="pill" data-tone="${t.subtasks_summary.done === t.subtasks_summary.total ? 'ok' : ''}">${esc(t.subtasks_summary.done)}/${esc(t.subtasks_summary.total)} steps</span>`;
+        }
+      }
 
       return `<button type="button" class="task-card" data-task-id="${esc(t.id)}">
         <p class="task-title">${esc(t.title)}</p>
         ${previewHtml}
         <div class="task-meta">
           <span class="pill">${swatch}${esc(laneLabel)}</span>
-          ${tierFmt.showOnCard ? `<span class="pill" data-tone="${esc(tierFmt.tone)}">${esc(tierFmt.label)}</span>` : ''}
-          ${prioFmt.showOnCard ? `<span class="pill"${prioFmt.tone ? ` data-tone="${esc(prioFmt.tone)}"` : ''}>${esc(prioFmt.label)}</span>` : ''}
-          ${mode === 'engineer' ? assignmentChip(t, currentHarnesses) : ''}
-          ${mode === 'engineer' ? pairChip(t) : ''}
-          ${mode === 'engineer' ? swarmsUI.renderTierBadge(t) : ''}
-          ${deliverablesUI.renderDoneCardBadge(t)}
-          ${(t.subtasks_summary && Number(t.subtasks_summary.total || 0) > 0)
-            ? `<span class="pill" data-tone="${t.subtasks_summary.done === t.subtasks_summary.total ? 'ok' : ''}">${esc(t.subtasks_summary.done)}/${esc(t.subtasks_summary.total)} steps</span>`
-            : ''}
-          ${depPill}
-          ${mode === 'engineer' && t.harness ? `<span>@${esc(t.harness)}</span>` : ''}
+          ${mode === 'owner' ? ownerExceptionBadge : `
+            ${tierFmt.showOnCard ? `<span class="pill" data-tone="${esc(tierFmt.tone)}">${esc(tierFmt.label)}</span>` : ''}
+            ${prioFmt.showOnCard ? `<span class="pill"${prioFmt.tone ? ` data-tone="${esc(prioFmt.tone)}"` : ''}>${esc(prioFmt.label)}</span>` : ''}
+            ${assignmentChip(t, currentHarnesses)}
+            ${pairChip(t)}
+            ${swarmsUI.renderTierBadge(t)}
+            ${delivBadge}
+            ${(t.subtasks_summary && Number(t.subtasks_summary.total || 0) > 0)
+              ? `<span class="pill" data-tone="${t.subtasks_summary.done === t.subtasks_summary.total ? 'ok' : ''}">${esc(t.subtasks_summary.done)}/${esc(t.subtasks_summary.total)} steps</span>`
+              : ''}
+            ${depPill}
+            ${t.harness ? `<span>@${esc(t.harness)}</span>` : ''}`}
         </div>
         <div class="task-foot" title="${esc(lastActTitle)}">
           <span>${esc(timingTxt)}</span>
           ${stalePill}
-          ${countsHtml}
+          ${mode === 'engineer' ? countsHtml : ''}
         </div>
       </button>`;
     }).join('') || `<div style="font-size:0.78rem;color:var(--muted);padding:0.4rem">Empty</div>`;
@@ -463,13 +556,10 @@ function renderBoard() {
     </section>`;
   }).join('');
   document.getElementById('board-summary').textContent = `${filtered.length} task(s)`;
-  const showCleanEmpty = currentTasks.length === 0 && isAdmin && !showArchived && !currentWorkspace;
-  document.getElementById('welcome-box').hidden = !showCleanEmpty;
-  ['today-panel', 'board-toolbar', 'mobile-col-bar', 'kanban-grid'].forEach((id) => {
-    const el = document.getElementById(id);
-    if (el) el.hidden = showCleanEmpty;
-  });
+  if (document.getElementById('welcome-box')) document.getElementById('welcome-box').hidden = true;
+  if (document.getElementById('focus-playbooks-card')) document.getElementById('focus-playbooks-card').hidden = true;
   onboardingUI.syncBanners(currentTasks);
+  renderFocusStatusAndReadiness();
 
   const staleBtn = document.getElementById('btn-stale-sweep');
   if (staleBtn) {
@@ -489,11 +579,13 @@ const TODAY_LABELS = {
   blind: ['Can\'t tell', 'danger'],
   check_failed: ['Check failed', 'danger'],
   check_overdue: ['Check overdue', 'danger'],
-  approve_start: ['Approve to start', 'warn'],
-  approve_result: ['Approve result', 'warn'],
-  decision: ['Decide', 'warn'],
-  awaiting_ship: ['Awaiting Ship', 'warn'],
-  input: ['Answer', 'warn'],
+  approve_install: ['Approve tool install', 'warn'],
+  approve_admin: ['Approve host admin', 'warn'],
+  approve_start: ['Ask Before Starting', 'pair'],
+  approve_result: ['Review Result', 'pair'],
+  decision: ['Resolve Disagreement', 'warn'],
+  awaiting_ship: ['Awaiting Ship', 'pair'],
+  input: ['Answer Question', 'warn'],
 };
 
 function todayLabel(it) {
@@ -541,13 +633,203 @@ function canApproveLane(lane) {
   return low.includes('*') || low.includes(String(lane || '').trim().toLowerCase());
 }
 
+function renderFocusStatusAndReadiness() {
+  const strip = document.getElementById('focus-status-strip');
+  if (strip) {
+    const running = currentTasks.filter((t) => t.status === 'running').length;
+    const ready = currentTasks.filter((t) => t.status === 'ready').length;
+    const done = currentTasks.filter((t) => t.status === 'done').length;
+    const onlineW = currentWorkers.filter((w) => w.online && !w.paused).length;
+    strip.innerHTML = `
+      <div style="display:flex;flex-wrap:wrap;gap:0.45rem;align-items:center">
+        <span class="pill" data-tone="${onlineW ? 'ok' : ''}">${onlineW} helper${onlineW === 1 ? '' : 's'} online</span>
+        <span class="pill">${running} running</span>
+        <span class="pill">${ready} queued</span>
+        <span class="pill" data-tone="${done ? 'ok' : ''}">${done} done</span>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:0.4rem">
+        ${!isAdvisor ? '<button type="button" class="btn btn-sm btn-primary" id="btn-focus-new-task">+ New Task</button>' : ''}
+        <button type="button" class="btn btn-sm" id="btn-focus-recap">24h Recap</button>
+        <button type="button" class="btn btn-sm" id="btn-focus-all-work">View All Work &rarr;</button>
+      </div>`;
+    document.getElementById('btn-focus-new-task')?.addEventListener('click', () => document.getElementById('btn-new-task')?.click());
+    document.getElementById('btn-focus-recap')?.addEventListener('click', () => recapDocsUI?.openRecap(24));
+    document.getElementById('btn-focus-all-work')?.addEventListener('click', () => switchTab('board'));
+  }
+  const rd = document.getElementById('focus-readiness');
+  const todayPanel = document.getElementById('today-panel');
+  if (!rd) return;
+  if (!isAdmin) {
+    rd.hidden = true;
+    if (todayPanel) todayPanel.hidden = false;
+    if (strip) strip.hidden = false;
+    return;
+  }
+  const workers = currentWorkers || [];
+  const humanTokens = (currentTokens || []).filter((t) => t.human);
+  const leadTokens = (currentTokens || []).filter((t) => t.orchestrator && !t.human);
+  const helperTokens = (currentTokens || []).filter((t) => !t.human && !t.advisor && !t.orchestrator && !['web-ui', 'cli', 'generic'].includes(t.harness));
+  const realTasks = currentTasks.filter((t) => t.created_by !== 'setup-wizard');
+  const totalAgents = workers.length + leadTokens.length + helperTokens.length;
+  const teamDone = leadTokens.length >= 1 && (workers.length + helperTokens.length) >= 1;
+  const handoffDone = realTasks.length > 0;
+  const decisionCount = Number(todayData?.total || 0);
+
+  if (!userPickedFocusStep || !['team', 'handoff', 'decisions'].includes(activeFocusStep)) {
+    if (decisionCount > 0 || (teamDone && handoffDone)) activeFocusStep = 'decisions';
+    else if (teamDone) activeFocusStep = 'handoff';
+    else activeFocusStep = 'team';
+  }
+  const showDecisions = activeFocusStep === 'decisions';
+  if (todayPanel) todayPanel.hidden = !showDecisions;
+  if (strip) strip.hidden = !showDecisions;
+
+  const sortedW = [...workers].sort((a, b) => Number(Boolean(b.online)) - Number(Boolean(a.online)));
+  const rosterCandidates = [
+    ...sortedW.map((w) => ({ id: w.id, label: `${w.id} (${w.harness}${w.online ? ' · online' : ''})` })),
+    ...leadTokens.filter((t) => !sortedW.some((w) => w.id === t.label)).map((t) => ({ id: t.label || t.harness, label: `${t.label || t.harness} (${t.harness} · Lead)` })),
+    ...helperTokens.filter((t) => !sortedW.some((w) => w.id === t.label)).map((t) => ({ id: t.label || t.harness, label: `${t.label || t.harness} (${t.harness})` })),
+  ];
+  const wA = rosterCandidates[0]?.id || '';
+  const wB = rosterCandidates.find((w) => w.id !== wA)?.id || '';
+  const wOpts = (pre, fallbackLbl) => [`<option value="">${esc(fallbackLbl)}</option>`]
+    .concat(rosterCandidates.map((w) => `<option value="${esc(w.id)}"${w.id === pre ? ' selected' : ''}>${esc(w.label)}</option>`)).join('');
+  const prompts = seasonalDraftPrompts();
+  const peoplePills = humanTokens.length
+    ? humanTokens.map((h) => `<span class="pill" data-tone="ok">👤 ${esc(h.label || h.prefix)}${myIdentityLabel && h.label === myIdentityLabel ? ' (you)' : ''}</span>`).join(' ')
+    : (isHuman ? `<span class="pill" data-tone="ok">👤 ${esc(myIdentityLabel || 'You (Owner)')}</span>` : '<span class="pill">No human approver yet</span>');
+  const leadPills = leadTokens.length
+    ? leadTokens.map((t) => `<span class="pill" data-tone="pair">⭐ ${esc(t.label || t.harness)} (${esc(t.harness)})</span>`).join(' ')
+    : '<span class="pill">None yet — pick 1 Lead AI below</span>';
+  const workerPills = (sortedW.length || helperTokens.length)
+    ? [
+        ...sortedW.map((w) => `<span class="pill" data-tone="${w.online ? 'ok' : ''}">🤖 ${esc(w.id)} (${esc(w.harness)})</span>`),
+        ...helperTokens.filter((t) => !sortedW.some((w) => w.id === t.label)).map((t) => `<span class="pill">🤖 ${esc(t.label || t.harness)} (${esc(t.harness)})</span>`),
+      ].join(' ')
+    : '<span class="pill">None yet — add at least 1 helper</span>';
+
+  const stepBarHtml = `
+    <div class="sp-stepbar" role="tablist" aria-label="Focus workflow">
+      <button type="button" class="sp-step-btn${teamDone ? ' is-done' : ''}" role="tab" data-focus-step="team" aria-selected="${activeFocusStep === 'team'}"><span class="sp-step-num">${teamDone ? '&#10003;' : '1'}</span>Team Setup</button>
+      <button type="button" class="sp-step-btn${handoffDone ? ' is-done' : ''}" role="tab" data-focus-step="handoff" aria-selected="${activeFocusStep === 'handoff'}"><span class="sp-step-num">${handoffDone ? '&#10003;' : '2'}</span>First Handoff</button>
+      <button type="button" class="sp-step-btn" role="tab" data-focus-step="decisions" aria-selected="${activeFocusStep === 'decisions'}"><span class="sp-step-num">3</span>Decisions${decisionCount ? ` (${decisionCount})` : ''}</button>
+    </div>`;
+
+  let paneHtml = '';
+  if (activeFocusStep === 'team') {
+    paneHtml = `
+      <div class="card" style="gap:0.65rem">
+        <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:0.45rem">
+          <strong>Set Up 1 Lead AI + At Least 1 Helper (Add More Anytime)</strong>
+          <div style="display:flex;gap:0.35rem;flex-wrap:wrap">
+            <button type="button" class="btn btn-sm" id="btn-rd-wizard">2-Min Account Wizard</button>
+            <button type="button" class="btn btn-sm" id="btn-rd-human">${isHuman ? '+ Second Device / Teammate' : '+ Set Up Human Approver'}</button>
+          </div>
+        </div>
+        <div class="desc">Start with <strong>1 Lead AI</strong> (yes, you can add multiple Leads—like Claude on your phone and Antigravity on your laptop) and <strong>at least 1 Helper</strong> so one can draft and another can review.</div>
+        <div style="display:grid;gap:0.32rem;padding:0.6rem 0.75rem;border-radius:10px;border:1px solid var(--border);background:var(--surface-2);font-size:0.8rem">
+          <div><strong>Already on your team:</strong></div>
+          <div style="display:flex;flex-wrap:wrap;gap:0.35rem;align-items:center"><span style="color:var(--muted)">People:</span> ${peoplePills}</div>
+          <div style="display:flex;flex-wrap:wrap;gap:0.35rem;align-items:center"><span style="color:var(--muted)">Lead AI(s):</span> ${leadPills}</div>
+          <div style="display:flex;flex-wrap:wrap;gap:0.35rem;align-items:center"><span style="color:var(--muted)">Helpers (${totalAgents}):</span> ${workerPills}</div>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:0.35rem;align-items:center">
+          <span class="desc" style="font-weight:600">Connect a Lead AI:</span>
+          <button type="button" class="btn btn-sm" data-quick-connect="claude-duet" data-qc-label="claude-lead" data-qc-scope="lead">+ Claude / Duet (Lead)</button>
+          <button type="button" class="btn btn-sm" data-quick-connect="agy-ide" data-qc-label="agy-lead" data-qc-scope="chief_engineer">+ Antigravity (Lead)</button>
+          <button type="button" class="btn btn-sm" data-quick-connect="codex-web" data-qc-label="chatgpt-lead" data-qc-scope="lead">+ ChatGPT / Dot (Lead)</button>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:0.35rem;align-items:center">
+          <span class="desc" style="font-weight:600">Connect a Helper:</span>
+          <button type="button" class="btn btn-sm" data-quick-connect="muse" data-qc-label="muse-helper">+ Meta Muse</button>
+          <button type="button" class="btn btn-sm" data-quick-connect="agy-headless" data-qc-label="agy-helper">+ Antigravity Worker</button>
+          <button type="button" class="btn btn-sm" data-quick-connect="claude" data-qc-label="claude-worker">+ Claude Code</button>
+          <button type="button" class="btn btn-sm" data-quick-connect="codex" data-qc-label="codex-helper">+ Codex Worker</button>
+        </div>
+        <div style="display:flex;justify-content:flex-end;padding-top:0.25rem">
+          <button type="button" class="btn btn-primary btn-sm" data-focus-step="handoff">Next: First Handoff &rarr;</button>
+        </div>
+      </div>`;
+  } else if (activeFocusStep === 'handoff') {
+    paneHtml = `
+      <form id="focus-first-handoff-form" class="card" style="gap:0.65rem">
+        <strong>Try Your First Cross-Helper Handoff (Helper A Drafts &rarr; Helper B Reviews)</strong>
+        <div class="field">
+          <label for="ffh-request">Have Helper A draft (fill in the blank):</label>
+          <input id="ffh-request" required placeholder="${esc(prompts[0] || 'What do you want drafted and reviewed?')}">
+          <div class="chip-group" style="margin-top:0.25rem">${prompts.map((p) => `<button type="button" class="chip" data-ffh-chip="${esc(p)}">${esc(p)}</button>`).join('')}</div>
+        </div>
+        <div class="grid-2">
+          <div class="field"><label for="ffh-wa">Helper A (Drafts Step 1)</label><select id="ffh-wa">${wOpts(wA, 'Any connected helper')}</select></div>
+          <div class="field"><label for="ffh-wb">Helper B (Reviews &amp; Sharpens Step 2)</label><select id="ffh-wb">${wOpts(wB, 'Any second helper')}</select></div>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:0.5rem">
+          <span class="desc">Helper A drafts automatically &rarr; Helper B critiques &amp; sharpens &rarr; lands in <strong>Decisions</strong> for your 1-tap approval.</span>
+          <button type="submit" class="btn btn-primary btn-sm">Launch Draft &rarr; Peer Feedback</button>
+        </div>
+      </form>`;
+  }
+
+  rd.className = '';
+  rd.style.display = 'grid';
+  rd.style.gap = '0.75rem';
+  rd.hidden = false;
+  rd.innerHTML = stepBarHtml + paneHtml;
+
+  rd.querySelectorAll('[data-focus-step]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      userPickedFocusStep = true;
+      activeFocusStep = btn.dataset.focusStep;
+      renderFocusStatusAndReadiness();
+    });
+  });
+  rd.querySelectorAll('[data-quick-connect]').forEach((btn) => {
+    const sc = btn.dataset.qcScope || '0';
+    btn.addEventListener('click', () => tokensUI.openAddWorkerDialog({
+      harness: btn.dataset.quickConnect,
+      roles: sc === '0' ? ['general'] : ['*'],
+      label: btn.dataset.qcLabel || `${btn.dataset.quickConnect}-helper`,
+      scope: sc,
+    }));
+  });
+  document.getElementById('btn-rd-wizard')?.addEventListener('click', () => onboardingUI?.openWizard());
+  document.getElementById('btn-rd-human')?.addEventListener('click', () => tokensUI.openInviteDialog());
+  rd.querySelectorAll('[data-ffh-chip]').forEach((chip) => {
+    chip.addEventListener('click', () => {
+      const inp = document.getElementById('ffh-request');
+      if (inp) { inp.value = chip.dataset.ffhChip; inp.focus(); }
+    });
+  });
+  document.getElementById('focus-first-handoff-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const reqTxt = document.getElementById('ffh-request')?.value.trim();
+    if (!reqTxt) return;
+    const params = { request: reqTxt };
+    const wa = document.getElementById('ffh-wa')?.value.trim();
+    const wb = document.getElementById('ffh-wb')?.value.trim();
+    if (wa) params.worker_a = wa;
+    if (wb) params.worker_b = wb;
+    try {
+      await api('POST', '/api/playbooks/first-handoff/launch', { params });
+      userPickedFocusStep = true;
+      activeFocusStep = 'decisions';
+      showToast('Launched Draft → Peer Feedback handoff');
+      await refreshAll();
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+}
+
 function renderToday() {
   const list = document.getElementById('today-list');
   const more = document.getElementById('btn-today-more');
   const sub = document.getElementById('today-sub');
+  const badge = document.getElementById('focus-tab-badge');
   if (todayError) {
-    list.innerHTML = `<li><p class="today-error">Could not load Today (${esc(todayError)}). Until it loads, nobody can tell what needs you.</p></li>`;
+    list.innerHTML = `<li><p class="today-error">Could not load Focus (${esc(todayError)}).</p></li>`;
     more.hidden = true;
+    if (badge) badge.hidden = true;
     return;
   }
   if (federatedTodayMode && (isAdmin || isHuman) && fedTodayData) {
@@ -563,11 +845,19 @@ function renderToday() {
   const top = todayData.top || [];
   const rest = todayData.more || [];
   const items = todayExpanded ? top.concat(rest) : top;
-  sub.textContent = todayData.total
-    ? `${todayData.total} thing${todayData.total === 1 ? '' : 's'} need${todayData.total === 1 ? 's' : ''} a person, most important first.`
-    : 'What needs you, most important first.';
+  const total = Number(todayData.total || 0);
+  if (badge) {
+    badge.hidden = total === 0;
+    badge.textContent = String(total);
+  }
+  sub.textContent = total
+    ? `${total} decision${total === 1 ? '' : 's'} waiting on you — everything else runs in the background.`
+    : 'Nothing needs your tap right now.';
   if (!items.length) {
-    list.innerHTML = `<li><p class="today-empty">${esc(todayData.message || 'Nothing needs you right now.')}</p></li>`;
+    list.innerHTML = `<li class="focus-calm-zero">
+      <h3>All clear — nothing needs your decision right now</h3>
+      <p>${esc(todayData.message || 'Your helpers can work autonomously and will surface finished results or questions right here.')}</p>
+    </li>`;
   } else {
     list.innerHTML = items.map((it) => {
       const [label, tone] = todayLabel(it);
@@ -597,303 +887,19 @@ function renderToday() {
 
 let currentDetailTaskId = '';
 
+const DETAIL_UI_CLASSES = ['class="comment-body"', 'class="comment-compose"', 'class="td-control-row"'];
+
 async function openTaskDetail(taskId) {
+  void DETAIL_UI_CLASSES;
   currentDetailTaskId = taskId;
   const d = await api('GET', `/api/tasks/${encodeURIComponent(taskId)}`);
-  const t = d.task;
-  const mode = getViewMode();
-  const tierFmt = formatTier(t.tier, mode);
-  const prioFmt = formatPriority(t.priority, mode);
-  const laneLabel = laneDisplayName(t.role, currentLanes);
-  document.getElementById('td-title').textContent = t.title;
-
-  const auditRe = /^\[(Completed|Blocked|Approved|Requeued|Archived|Unarchived|stale-sweep)\b/i;
-  const redactedRe = /^\[Redacted by\b/i;
-  const commentsHtml = (d.comments || []).map((c) => {
-    const bodyTxt = (c.body || '').trim();
-    const isRedacted = redactedRe.test(bodyTxt);
-    const isAudit = isRedacted || auditRe.test(bodyTxt);
-    const tsStr = fmtAbsTime(c.created_at);
-    const redactBtn = initiativesUI.renderCommentRedactButton(c, isAdmin);
-    return `<div class="comment-item${isAudit ? ' comment-audit' : ''}${isRedacted ? ' comment-redacted' : ''}">
-      <div class="comment-head">
-        <span>${esc(c.author)}</span>
-        <span style="display:inline-flex;align-items:center;gap:0.4rem"><span title="${esc(tsStr)}">${esc(tsStr)}</span>${redactBtn}</span>
-      </div>
-      <div class="comment-body" style="font-size:${isAudit ? '0.77rem' : '0.84rem'};line-height:1.45">${isAudit ? esc(c.body) : renderMarkdown(c.body)}</div>
-    </div>`;
-  }).join('') || '<p style="font-size:0.8rem;color:var(--muted)">No comments yet.</p>';
-
-  const handoffsHtml = (d.handoffs || []).map((h) => {
-    const verifiedLine = h.verified_at
-      ? `<p style="font-size:0.74rem;color:var(--ok)"><strong>Verified (${esc(h.verify_outcome || 'approved')}):</strong> by ${esc(h.verified_by || 'admin')} at ${esc(fmtAbsTime(h.verified_at))}${h.verify_notes ? ` — ${esc(h.verify_notes)}` : ''}</p>`
-      : '';
-    return `<div class="handoff-card">
-      <div class="handoff-head">
-        <strong>Handoff by ${esc(h.author)} (${esc(h.harness)})</strong>
-        <span class="mono" style="font-size:0.72rem;color:var(--muted)">${esc(fmtAbsTime(h.created_at))}</span>
-      </div>
-      <p><strong>Findings:</strong> ${renderInlineMd(esc(h.observation))}</p>
-      <p><strong>Recommendation:</strong> ${renderInlineMd(esc(h.conclusion))}</p>
-      ${h.verification_method ? `<p><strong>Verification:</strong> ${renderInlineMd(esc(h.verification_method))}</p>` : ''}
-      ${h.caveats ? `<p><strong>Caveats:</strong> ${renderInlineMd(esc(h.caveats))}</p>` : ''}
-      ${h.artifacts ? `<p><strong>Artifacts:</strong> ${renderInlineMd(esc(h.artifacts))}</p>` : ''}
-      ${h.logic_chain ? `<p><strong>Logic Chain:</strong> ${renderInlineMd(esc(h.logic_chain))}</p>` : ''}
-      ${verifiedLine}
-    </div>`;
-  }).join('');
-
-  const calloutHtml = deliverablesUI.renderStatusBanner(d);
-
-  const nowSec = Math.floor(Date.now() / 1000);
-  const timingParts = [
-    `<span title="${esc(fmtAbsTime(t.created_at))}">Opened: <strong>${esc(fmtCompactAge(t.age_sec))} ago</strong></span>`,
-    `<span>In ${esc(t.status)}: <strong>${esc(fmtCompactAge(t.in_status_sec))}</strong></span>`,
-    `<span title="Last activity: ${esc(fmtAbsTime(t.last_activity_at))}">Idle: <strong>${esc(t.days_idle ?? 0)}d</strong>${t.stale_level && t.stale_level !== 'ok' ? ` <span class="pill" data-tone="${esc(t.stale_level)}" style="padding:0.05rem 0.4rem;font-size:0.66rem">${esc(t.stale_level)}</span>` : ''}</span>`,
-  ];
-  if (t.status === 'running' && t.lease_expires_at) {
-    const rem = Number(t.lease_expires_at) - nowSec;
-    timingParts.push(`<span title="Lease expires: ${esc(fmtAbsTime(t.lease_expires_at))}">Lease: <strong>${rem > 0 ? `${esc(fmtDur(rem))} left` : 'expired'}</strong></span>`);
-  }
-  if (t.completed_at) {
-    timingParts.push(`<span title="${esc(fmtAbsTime(t.completed_at))}">Completed: <strong>${esc(new Date(Number(t.completed_at) * 1000).toLocaleDateString())}</strong></span>`);
-  }
-  if (t.archived_at) {
-    timingParts.push(`<span title="${esc(fmtAbsTime(t.archived_at))}">Archived: <strong>${esc(new Date(Number(t.archived_at) * 1000).toLocaleDateString())}</strong></span>`);
-  }
-
-  const runs = d.runs || [];
-  const runsHtml = runs.length
-    ? `<details class="tip-box">
-        <summary>Execution Runs (${runs.length})</summary>
-        <div style="display:grid;grid-template-columns:minmax(0,1fr);gap:0.35rem;margin-block-start:0.5rem;min-inline-size:0">
-          ${runs.map((r) => `<div class="mono" style="font-size:0.74rem;padding:0.35rem 0.5rem;border:1px solid var(--border);border-radius:6px;min-inline-size:0;overflow-wrap:anywhere">
-            #${esc(r.id)} · ${esc(r.worker_id || 'worker')} (${esc(r.harness || '?')}) · <strong>${esc(r.outcome || 'running')}</strong>
-            · started ${esc(fmtAbsTime(r.started_at))}${r.ended_at ? ` · ended ${esc(fmtAbsTime(r.ended_at))}` : ''}
-            ${r.notes ? `<div style="color:var(--muted);margin-top:0.2rem">${esc(r.notes)}</div>` : ''}
-          </div>`).join('')}
-        </div>
-      </details>`
-    : '';
-
-  const deadEnds = d.dead_ends || [];
-  const deadEndsHtml = deadEnds.length
-    ? `<details class="tip-box">
-        <summary>Dead Ends (${deadEnds.length})</summary>
-        <div style="display:grid;grid-template-columns:minmax(0,1fr);gap:0.35rem;margin-block-start:0.5rem;min-inline-size:0">
-          ${deadEnds.map((de) => `<div style="font-size:0.78rem;padding:0.4rem 0.55rem;border:1px solid var(--border);border-radius:6px;min-inline-size:0;overflow-wrap:anywhere">
-            <div class="mono" style="font-size:0.7rem;color:var(--muted)">${esc(de.author || 'agent')} (${esc(de.harness || '?')}) · ${esc(fmtAbsTime(de.created_at))}</div>
-            <div><strong>Approach:</strong> ${esc(de.approach)}</div>
-            <div><strong>Why failed:</strong> ${esc(de.why_failed)}</div>
-            ${de.evidence ? `<div style="color:var(--muted)"><strong>Evidence:</strong> ${esc(de.evidence)}</div>` : ''}
-          </div>`).join('')}
-        </div>
-      </details>`
-    : '';
-
-  const depsHtml = renderDependencyChips(t, currentTasks);
-  const moveLaneOpts = buildLaneSelectHtml(currentLanes, currentTasks, currentWorkers, t.role, { showUnused: true });
-  const moveLaneHtml = (!isAdvisor && t.status !== 'done' && t.status !== 'archived')
-    ? `<div class="td-control-row"><strong>Department:</strong><select id="td-lane-sel" aria-label="Move to department">${moveLaneOpts}</select><button type="button" class="btn btn-sm" id="td-move-lane">Move</button></div>`
-    : '';
-  const cleanBody = stripSetupDirective(t.body);
-
-  document.getElementById('td-body').innerHTML = `
-    ${onboardingUI.renderTaskSetupBar(t)}
-    ${calloutHtml}
-    ${initiativesUI.renderInitiativeStrip(d)}
-    <div class="td-summary-strip">
-      <span class="pill">${esc(formatStatus(t.status))}</span>
-      <span class="pill">${esc(laneLabel)}</span>
-      <span class="pill" data-tone="${esc(tierFmt.tone)}">${esc(tierFmt.label)}</span>
-      <span class="pill"${prioFmt.tone ? ` data-tone="${esc(prioFmt.tone)}"` : ''}>${esc(prioFmt.label)}</span>
-      ${t.approved_by ? `<span class="pill" data-tone="ok">Approved by ${esc(t.approved_by)}</span>` : ''}
-      ${t.workspace ? `<span class="pill">${esc(t.workspace)}</span>` : ''}
-      ${t.remote_ref ? renderRemoteRefChip(t.remote_ref) : ''}
-      <span class="td-summary-for">For: <strong>${esc(describeAssignment(t))}</strong></span>
-    </div>
-    ${depsHtml}
-    ${cleanBody ? `<div class="md-prose">${renderMarkdown(cleanBody)}</div>` : ''}
-    ${t.acceptance ? `<p style="margin:0;font-size:0.85rem"><strong>Done when:</strong> ${renderInlineMd(esc(t.acceptance))}</p>` : ''}
-    ${handoffsHtml}
-    <details class="eng-details" id="td-eng-details"${mode === 'engineer' ? ' open' : ''}>
-      <summary>Manage Department, Helper &amp; Engineering Details</summary>
-      <div class="eng-details-body">
-        ${moveLaneHtml}
-        <div class="td-control-row">
-          <strong>Helper:</strong>
-          ${(t.status === 'ready' || t.status === 'blocked') ? `
-            <select id="td-assign-type" aria-label="Agent type">${agentTypeOptions(t.assigned_harness || '')}</select>
-            <select id="td-assign-worker" aria-label="Specific worker">${workerOptions(t.assigned_harness || '', t.assigned_worker || '')}</select>
-            <button type="button" class="btn btn-sm" id="td-assign">Reassign</button>` : `<span>${esc(describeAssignment(t))}</span>`}
-        </div>
-        ${t.repo ? `<div style="font-size:0.8rem;color:var(--muted);min-inline-size:0;overflow-wrap:anywhere"><strong>Repo:</strong> <code>${esc(t.repo)}</code></div>` : ''}
-        ${renderAntigravityInspectHelper(t)}
-        <div class="timing-strip">${timingParts.join('')}</div>
-        ${t.tier === 'pair' ? `<div class="td-control-row">
-          <strong>Pair:</strong>
-          <span>builder ${esc(t.builder_worker || (t.status === 'running' ? t.worker_id : '') || 'not yet')}${t.builder_harness ? ` (${esc(t.builder_harness)})` : ''}</span>
-          <span>· reviewer ${esc(t.reviewer_worker || (t.status === 'review' ? 'waiting for one' : 'not yet'))}${t.reviewer_harness ? ` (${esc(t.reviewer_harness)})` : ''}</span>
-          <span>· ${esc(describeReviewer(t.reviewer_type))}</span>
-          ${Number(t.review_round || 0) ? `<span class="pill" data-tone="warn">changes requested ${esc(t.review_round)}×</span>` : ''}
-        </div>` : ''}
-        ${swarmsUI.renderTaskSwarmSection(d)}
-        ${runsHtml}
-        ${deadEndsHtml}
-      </div>
-    </details>
-    <div style="min-inline-size:0"><strong style="font-size:0.84rem">Comments (${(d.comments || []).length})</strong><div style="display:grid;grid-template-columns:minmax(0,1fr);gap:0.45rem;margin-top:0.4rem;min-inline-size:0">${commentsHtml}</div></div>
-    <div class="field">
-      <label for="td-comment-input">Add Comment</label>
-      ${initiativesUI.renderSecretGuardBanner(d)}
-      <div class="comment-compose">
-        <input id="td-comment-input" placeholder="${d.secret_input_warning?.warn ? `Do not paste secrets here — add to ${esc(d.secret_input_warning.recommended_path || '~/.config/agent-board/secrets.env')} and confirm...` : 'Write a note or answer for helpers...'}">
-        <button type="button" class="btn btn-primary" id="td-add-comment">Post</button>
-      </div>
-    </div>`;
-
-  const actions = [];
-  if (t.status === 'review' || (t.tier === 'gate' && !t.approved_by && t.status !== 'archived')) {
-    const base = t.tier === 'pair' ? 'Approve as human' : 'Approve';
-    const laneOk = !isHuman || canApproveLane(t.role);
-    const lbl = !isHuman ? `${base} (human token)` : (laneOk ? base : `${base} (lane restricted)`);
-    const tip = !laneOk
-      ? `Your human token is scoped to: ${(myApproverRoles || []).join(', ')}`
-      : (t.tier === 'pair'
-        ? 'A second agent normally reviews pair cards; a human approval overrides that'
-        : 'Approvals need a human approver');
-    actions.push(`<button type="button" class="btn ${laneOk ? 'btn-primary' : ''}" id="td-approve"${laneOk ? '' : ' disabled'} title="${esc(tip)}">${lbl}</button>`);
-  }
-  if (t.status === 'blocked' || t.status === 'review') {
-    actions.push(`<button type="button" class="btn" id="td-unblock">Requeue to Ready</button>`);
-  }
-  if (t.status === 'archived') {
-    if (!needsSignoff(t.tier) || t.approved_by) {
-      actions.push(`<button type="button" class="btn" id="td-unarchive-done">Restore to Done</button>`);
-    }
-    actions.push(`<button type="button" class="btn" id="td-unarchive-ready">Reopen to Ready</button>`);
-  } else if (!needsSignoff(t.tier) || isAdmin || t.approved_by) {
-    actions.push(`<button type="button" class="btn" id="td-archive">Archive</button>`);
-  }
-  document.getElementById('td-foot').innerHTML = `<div class="td-foot-meta"><span>Added by ${esc(t.created_by)}</span><button type="button" class="td-id-pill" id="td-copy-id" title="Copy task ID">${esc(t.id)}</button></div><div style="display:flex;gap:0.5rem;flex-wrap:wrap">${actions.join('')}</div>`;
-  document.getElementById('td-copy-id')?.addEventListener('click', async () => {
-    try { await navigator.clipboard.writeText(t.id); showToast(`Copied ${t.id}`); } catch (_) { showToast(t.id); }
+  renderAndBindTaskDetail(d, {
+    api, showToast, refreshAll, openTaskDetail, approveWithToken,
+    currentTasks, currentLanes, currentWorkers,
+    isAdmin, isHuman, isAdvisor, myApproverRoles, canApproveLane,
+    agentTypeOptions, workerOptions, renderRemoteRefChip,
+    swarmsUI, deliverablesUI, initiativesUI, onboardingUI,
   });
-  document.getElementById('td-body').querySelectorAll('[data-open-task]').forEach((btn) => {
-    btn.addEventListener('click', () => openTaskDetail(btn.dataset.openTask));
-  });
-  swarmsUI.bindTaskSwarmEvents(document.getElementById('td-body'), d);
-  initiativesUI.bindTaskInitiativeAndSecretEvents(document.getElementById('td-body'), d);
-  onboardingUI.bindTaskSetupBar(document.getElementById('td-body'), t);
-  bindAntigravityInspectHelper(document.getElementById('td-body'), showToast);
-
-  document.getElementById('td-add-comment').onclick = async () => {
-    const val = document.getElementById('td-comment-input').value.trim();
-    if (!val) return;
-    if (!initiativesUI.canSubmitComment(document.getElementById('td-body'), d, val)) return;
-    try {
-      await api('POST', `/api/tasks/${encodeURIComponent(taskId)}/comment`, { body: val });
-      await openTaskDetail(taskId);
-    } catch (err) {
-      showToast(err.message);
-    }
-  };
-  document.getElementById('td-move-lane')?.addEventListener('click', async () => {
-    const newRole = document.getElementById('td-lane-sel')?.value || '';
-    if (!newRole || newRole === t.role) return;
-    try {
-      await api('PATCH', `/api/tasks/${encodeURIComponent(taskId)}`, { role: newRole });
-      showToast(`Moved ${taskId} to ${newRole}`);
-      await openTaskDetail(taskId);
-      await refreshAll();
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-  document.getElementById('td-approve')?.addEventListener('click', async () => {
-    if (isHuman) {
-      try {
-        await api('POST', `/api/tasks/${encodeURIComponent(taskId)}/approve`, { note: 'Approved from Web UI' });
-        document.getElementById('task-detail-dialog').close();
-        await refreshAll();
-      } catch (err) {
-        showToast(err.message);
-      }
-      return;
-    }
-    const remembered = sessionStorage.getItem('agent_board_approver_token');
-    if (remembered) {
-      const res = await approveWithToken(taskId, remembered);
-      if (res.ok) {
-        document.getElementById('task-detail-dialog').close();
-        showToast('Approved');
-        await refreshAll();
-        return;
-      }
-      sessionStorage.removeItem('agent_board_approver_token');
-    }
-    document.getElementById('ap-task-id').value = taskId;
-    document.getElementById('ap-token').value = '';
-    document.getElementById('ap-status').textContent = 'Admin tokens cannot approve gate cards. Paste a human approver token, or create one with: agent-board token invite';
-    document.getElementById('approve-dialog').showModal();
-  });
-  document.getElementById('td-assign-type')?.addEventListener('change', (ev) => {
-    document.getElementById('td-assign-worker').innerHTML = workerOptions(ev.target.value, '');
-  });
-  document.getElementById('td-assign')?.addEventListener('click', async () => {
-    try {
-      const res = await api('POST', `/api/tasks/${encodeURIComponent(taskId)}/assign`, {
-        assigned_harness: document.getElementById('td-assign-type').value,
-        assigned_worker: document.getElementById('td-assign-worker').value,
-      });
-      showToast((res.warnings && res.warnings[0]) || `Now for ${describeAssignment(res.task)}`);
-      await refreshAll();
-      await openTaskDetail(taskId);
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-  document.getElementById('td-unblock')?.addEventListener('click', async () => {
-    try {
-      await api('POST', `/api/tasks/${encodeURIComponent(taskId)}/unblock`, { note: 'Requeued from Web UI' });
-      document.getElementById('task-detail-dialog').close();
-      await refreshAll();
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-  document.getElementById('td-archive')?.addEventListener('click', async () => {
-    try {
-      await api('POST', `/api/tasks/${encodeURIComponent(taskId)}/archive`, { reason: 'Archived from Web UI' });
-      document.getElementById('task-detail-dialog').close();
-      showToast('Task archived');
-      await refreshAll();
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-  document.getElementById('td-unarchive-done')?.addEventListener('click', async () => {
-    try {
-      await api('POST', `/api/tasks/${encodeURIComponent(taskId)}/unarchive`, { status: 'done', note: 'Restored from Web UI' });
-      document.getElementById('task-detail-dialog').close();
-      showToast('Restored to Done');
-      await refreshAll();
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-  document.getElementById('td-unarchive-ready')?.addEventListener('click', async () => {
-    try {
-      await api('POST', `/api/tasks/${encodeURIComponent(taskId)}/unarchive`, { status: 'ready', note: 'Reopened from Web UI' });
-      document.getElementById('task-detail-dialog').close();
-      showToast('Reopened to Ready');
-      await refreshAll();
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-
-  document.getElementById('task-detail-dialog').showModal();
 }
 
 async function refreshAll(surfaceError = false) {
@@ -902,6 +908,8 @@ async function refreshAll(surfaceError = false) {
     isAdmin = Boolean(me.identity?.admin);
     isHuman = Boolean(me.identity?.human);
     isAdvisor = Boolean(me.identity?.advisor);
+    isOrchestrator = Boolean(me.identity?.orchestrator);
+    myIdentityLabel = String(me.identity?.label || '');
     myApproverRoles = Array.isArray(me.identity?.approver_roles) ? me.identity.approver_roles : null;
     document.getElementById('btn-add-human').hidden = !isHuman;
     document.getElementById('btn-add-advisor').hidden = !isAdmin;
@@ -962,6 +970,8 @@ async function refreshAll(surfaceError = false) {
     workersUI.renderSchedules(sRes.schedules || []);
     renderBoard();
     workersUI.renderWorkers(wRes.workers || []);
+    renderFocusStatusAndReadiness();
+    playbooksUI.loadPlaybooks().then(() => playbooksUI.renderInlineShowcase()).catch(() => {});
     const schBtn = document.getElementById('btn-add-schedule');
     if (schBtn) schBtn.hidden = !isAdmin;
     const jcBtn = document.getElementById('btn-worker-join-code');
@@ -975,9 +985,12 @@ async function refreshAll(surfaceError = false) {
       tokensUI.renderTokens(tokRes.tokens || []);
       workersUI.renderPendingWorkers(pendRes.pending || []);
       notifUI.render(notifRes);
+      renderFocusStatusAndReadiness();
+      syncSettingsPane();
     } else {
       workersUI.renderPendingWorkers([]);
       notifUI.render({ channels: [] });
+      syncSettingsPane();
     }
     document.getElementById('invites-wrap').hidden = !(isAdmin && isHuman);
     if (isAdmin && isHuman) {
@@ -993,8 +1006,19 @@ async function refreshAll(surfaceError = false) {
 
 // Tab switching
 document.querySelectorAll('.tab-btn').forEach((btn) => {
-  btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+  btn.addEventListener('click', () => {
+    if (btn.dataset.tab === 'workers' && activeTopTab !== 'workers') activeSettingsSub = 'workers';
+    switchTab(btn.dataset.tab);
+  });
 });
+document.getElementById('settings-subnav')?.addEventListener('click', (e) => {
+  const b = e.target.closest('[data-settings-sub]');
+  if (!b) return;
+  activeSettingsSub = b.dataset.settingsSub;
+  switchTab('workers');
+});
+document.getElementById('btn-focus-all-playbooks')?.addEventListener('click', () => switchTab('playbooks'));
+document.getElementById('btn-welcome-playbooks')?.addEventListener('click', () => switchTab('playbooks'));
 
 // Copy buttons
 document.addEventListener('click', async (e) => {
@@ -1059,6 +1083,9 @@ document.getElementById('btn-view-mode')?.addEventListener('click', () => {
   if (tpl && !tpl.dataset.userToggled) tpl.open = next === 'engineer';
   const byokD = document.getElementById('byok-details');
   if (byokD) byokD.open = next === 'engineer';
+  syncAllLanePickers();
+  tokensUI.renderTokens(currentTokens);
+  playbooksUI.renderInlineShowcase();
   renderBoard();
   populateAssignmentSelects();
   syncLanesDatalist();
@@ -1172,6 +1199,7 @@ document.getElementById('today-list').addEventListener('click', (e) => {
   }
   const filter = document.getElementById('filter-role');
   filter.value = btn.dataset.todayLane;
+  switchTab('board');
   renderBoard();
   document.getElementById('kanban-grid').scrollIntoView({ behavior: 'smooth', block: 'start' });
 });
@@ -1276,11 +1304,13 @@ document.addEventListener('keydown', (e) => {
     refreshAll();
     showToast('Refreshed');
   } else if (e.key === '1' && !anyOpen) {
-    switchTab('board');
+    switchTab('focus');
   } else if (e.key === '2' && !anyOpen) {
-    switchTab('workers');
+    switchTab('playbooks');
   } else if (e.key === '3' && !anyOpen) {
-    switchTab('setup');
+    switchTab('board');
+  } else if (e.key === '4' && !anyOpen) {
+    switchTab('workers');
   }
 });
 
@@ -1348,8 +1378,11 @@ const deliverablesUI = initDeliverables({
 const initiativesUI = initInitiatives({ api, esc, showToast, refreshAll, openTaskDetail, getIsAdmin: () => isAdmin });
 const playbooksUI = initPlaybooks({
   api, esc, showToast, refreshAll, openTaskDetail,
+  createPlaybookEditor,
   getIsAdmin: () => isAdmin,
+  getIsHuman: () => isHuman,
   getIsAdvisor: () => isAdvisor,
+  canAuthorPlaybooks: () => !isAdvisor && (isAdmin || isOrchestrator),
   laneDisplayName,
   buildLaneSelectHtml,
   formatTier,
@@ -1363,6 +1396,8 @@ const tokensUI = initTokensUI({
   api, showToast, refreshAll,
   getIsAdmin: () => isAdmin,
   getIsHuman: () => isHuman,
+  getMyLabel: () => myIdentityLabel,
+  getViewMode,
   getPublicUrl: () => publicUrl,
   getHarnessCatalog,
   getCurrentWorkers: () => currentWorkers,
@@ -1405,6 +1440,8 @@ const byokUI = initByok({
 const onboardingUI = initOnboarding({
   api, showToast, refreshAll, switchTab,
   getIsAdmin: () => isAdmin,
+  getIsHuman: () => isHuman,
+  getCurrentTokens: () => currentTokens,
   getHarnessCatalog,
   openAddWorkerDialog: (opts) => tokensUI.openAddWorkerDialog(opts),
   openInviteDialog: (opts) => tokensUI.openInviteDialog(opts),
@@ -1449,16 +1486,25 @@ document.getElementById('task-detail-dialog')?.addEventListener('close', () => {
 
 function handleRouteHash(hash) {
   if (hash === '#playbooks') {
-    playbooksUI.openPlaybooksDialog();
+    switchTab('playbooks');
     return;
   }
-  if (hash === '#today') {
-    switchTab('board');
+  if (hash === '#today' || hash === '#focus') {
+    switchTab('focus');
     document.getElementById('today-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     return;
   }
   const tid = parseTaskHash(hash);
   if (tid) openTaskDetail(tid).catch((err) => showToast(err.message));
+}
+
+if (!('closedBy' in HTMLDialogElement.prototype)) {
+  const outside = (e, d) => { const r = d.getBoundingClientRect(); return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom; };
+  for (const dialog of document.querySelectorAll('dialog[closedby="any"]')) {
+    let downOut = false;
+    dialog.addEventListener('pointerdown', (e) => { downOut = outside(e, dialog); });
+    dialog.addEventListener('pointerup', (e) => { if (downOut && outside(e, dialog)) dialog.close(); });
+  }
 }
 
 window.addEventListener('hashchange', () => handleRouteHash(location.hash));
