@@ -64,6 +64,7 @@ _MCP_BINDING_ACTIONS: Dict[str, str] = {
     "board_block": "block",
     "board_reroute": "reroute",
     "board_dead_end": "dead-end",
+    "board_task_heartbeat": "heartbeat",
 }
 
 
@@ -324,14 +325,13 @@ def validate_oauth_redirect_uri(
 
 
 def check_tier_downgrade(old_tier: str, new_tier: str, *, is_human: bool) -> None:
-    """Reject non-human task tier downgrades (gate -> pair/notify/silent, pair -> notify/silent)."""
+    """Reject non-human task tier downgrades across the 5-tier lattice (silent < notify < pair < review < gate)."""
+    from board.lead_policy import TIER_RANK
     from board.store import BoardError
 
     if is_human:
         return
     old_l = str(old_tier or "").strip().lower()
     new_l = str(new_tier or "").strip().lower()
-    if (old_l == "gate" and new_l in ("pair", "notify", "silent")) or (
-        old_l == "pair" and new_l in ("notify", "silent")
-    ):
+    if old_l in TIER_RANK and new_l in TIER_RANK and TIER_RANK[new_l] < TIER_RANK[old_l]:
         raise BoardError(f"Non-human tokens cannot downgrade task tier from '{old_l}' to '{new_l}'.", 403)

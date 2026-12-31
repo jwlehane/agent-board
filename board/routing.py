@@ -101,6 +101,11 @@ def normalize_pull_mode(val: Any, default: str = "auto") -> str:
     return s
 
 
+def is_autonomous_pull_mode(pull_mode: Any) -> bool:
+    """Return True when ``pull_mode`` autonomously drains lanes without human/session wake."""
+    return str(pull_mode or "auto").strip().lower() == "auto"
+
+
 def normalize_defer_reason(val: Any) -> str:
     """Validate and normalize a worker ``defer_reason`` value."""
     s = "" if val is None else str(val).strip().lower()
@@ -163,14 +168,20 @@ def filter_active_token_entries(
     now: int,
     window_sec: int = 86400,
 ) -> List[Dict[str, Any]]:
-    """Project recently used, scoped, non-wildcard, writable agent tokens as active coverage.
+    """Project recently used, scoped, non-wildcard, unbound agent tokens as passive session coverage.
 
-    Wildcard tokens (``roles=["*"]``), ``human``, ``advisor``, and ``read_only`` tokens are
-    explicitly excluded so they can never mask uncovered lanes (§6.3, §13 Risk 15).
+    Wildcard (``roles=["*"]``), ``human``, ``advisor``, ``read_only``, ``orchestrator``, and
+    ``bound_worker_id`` tokens are excluded so they never fabricate ghost worker coverage.
     """
     out: List[Dict[str, Any]] = []
     for tok in active_tokens or []:
-        if tok.get("advisor") or tok.get("human") or tok.get("read_only"):
+        if (
+            tok.get("advisor")
+            or tok.get("human")
+            or tok.get("read_only")
+            or bool(tok.get("orchestrator"))
+            or bool(str(tok.get("bound_worker_id") or "").strip())
+        ):
             continue
         lu = tok.get("last_used_at")
         if lu is None or (now - int(lu)) > window_sec:
@@ -184,7 +195,7 @@ def filter_active_token_entries(
         ident_id = str(tok.get("label") or tok.get("prefix") or "").strip()
         if not ident_id:
             continue
-        out.append({"id": ident_id, "harness": h, "lanes": roles, "online": True, "paused": False})
+        out.append({"id": ident_id, "harness": h, "lanes": roles, "online": True, "paused": False, "pull_mode": "session"})
     return out
 
 

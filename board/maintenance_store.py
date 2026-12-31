@@ -227,10 +227,11 @@ class MaintenanceStoreMixin:
                         "(it still needs its sign-off to reach done).",
                         403,
                     )
+                comp_at = (row["completed_at"] or now) if row["status"] == "done" else row["completed_at"]
                 conn.execute(
-                    "UPDATE tasks SET status='archived', archived_at=?, completed_at=COALESCE(completed_at, ?), "
+                    "UPDATE tasks SET status='archived', archived_at=?, completed_at=?, "
                     "lease_expires_at=NULL, updated_at=?, status_changed_at=? WHERE id=?",
-                    (now, now, now, now, task_id),
+                    (now, comp_at, now, now, task_id),
                 )
                 conn.execute(
                     "UPDATE runs SET ended_at=?, outcome=COALESCE(outcome, 'archived') WHERE task_id=? AND ended_at IS NULL",

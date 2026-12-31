@@ -263,10 +263,13 @@
 }
 
 /* Signed-out screen & calm empty-board hero */
+body[data-auth="out"] #panel-focus,
+body[data-auth="out"] #panel-playbooks,
 body[data-auth="out"] #panel-board,
 body[data-auth="out"] #panel-workers,
 body[data-auth="out"] #panel-setup,
-body[data-auth="out"] .tab-btn {
+body[data-auth="out"] #settings-subnav,
+body[data-auth="out"] nav.tabs {
   display: none !important;
 }
 body[data-auth="out"] #auth-banner {

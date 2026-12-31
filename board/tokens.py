@@ -37,6 +37,14 @@ DEFAULT_INVITE_TTL_SEC = 24 * 3600
 MIN_INVITE_TTL_SEC = 10 * 60
 MAX_INVITE_TTL_SEC = 7 * 24 * 3600
 _INVITE_KEEP_SEC = 30 * 24 * 3600  # finished invites stay listed this long
+VALID_LEAD_PERSONAS = frozenset({"", "chief_of_staff", "chief_engineer"})
+
+
+def _normalize_lead_persona(raw: Optional[str]) -> str:
+    val = str(raw or "").strip().lower()
+    if val not in VALID_LEAD_PERSONAS:
+        raise ValueError("lead_persona must be '', 'chief_of_staff', or 'chief_engineer'.")
+    return val
 
 
 def default_tokens_path() -> Path:
@@ -109,31 +117,28 @@ def issue_token(
     advisor: bool = False,
     approver_roles: Optional[List[str] | str] = None,
     bound_worker_id: Optional[str] = None,
+    orchestrator: bool = False,
+    lead_persona: str = "",
 ) -> Dict[str, Any]:
-    """Mint a new scoped token, store its SHA-256 hash, and return the raw token once.
-
-    ``human=True`` marks a human approver (callers must verify the actor is human).
-    ``advisor=True`` mints a read-only advisor token with no lanes, admin, or human.
-    ``bound_worker_id`` pins the token to a single worker identity (S11).
-    """
-    if advisor and (admin or human):
-        raise ValueError("An advisor token is read-only; it cannot also be admin or human.")
+    """Mint a new scoped token, store its SHA-256 hash, and return the raw token once."""
+    if advisor and (admin or human or orchestrator):
+        raise ValueError("An advisor token is read-only; it cannot also be admin, human, or orchestrator.")
     norm_bound = normalize_bound_worker_id(bound_worker_id)
     if advisor and norm_bound:
         raise ValueError("An advisor token cannot be bound to a worker_id.")
-    if isinstance(roles, str):
-        role_list = [r.strip() for r in roles.split(",") if r.strip()]
-    else:
-        role_list = [r.strip() for r in roles if str(r).strip()]
-    if advisor:
-        role_list = []
-    elif not role_list:
-        role_list = ["admin"] if admin else ["general"]
+    if orchestrator and norm_bound:
+        raise ValueError("An orchestrator token cannot be bound to a worker_id.")
+    clean_persona = _normalize_lead_persona(lead_persona)
+    if advisor and clean_persona:
+        raise ValueError("An advisor token cannot carry a lead_persona.")
+    role_list = [r.strip() for r in (roles.split(",") if isinstance(roles, str) else roles) if str(r).strip()]
+    role_list = [] if advisor else (role_list or (["admin"] if admin else ["general"]))
 
     app_roles = _normalize_approver_roles(approver_roles) if (human and not advisor) else None
     raw_token, rec = _new_token_record(
         role_list, harness, label, admin, human, advisor,
         approver_roles=app_roles, bound_worker_id=norm_bound,
+        orchestrator=orchestrator, lead_persona=clean_persona,
     )
     with _REGISTRY_LOCK:
         reg = load_registry(path)
@@ -145,6 +150,7 @@ def issue_token(
 def _new_token_record(
     role_list: List[str], harness: str, label: str, admin: bool, human: bool, advisor: bool,
     approver_roles: Optional[List[str]] = None, bound_worker_id: Optional[str] = None,
+    orchestrator: bool = False, lead_persona: str = "",
 ) -> tuple[str, Dict[str, Any]]:
     raw_token = "abt_" + secrets.token_hex(24)
     eff_h = harness or "generic"
@@ -152,6 +158,7 @@ def _new_token_record(
         "prefix": raw_token[:12], "sha256": _hash_token(raw_token), "roles": role_list,
         "harness": eff_h, "brand": harness_brand(eff_h), "bound_worker_id": bound_worker_id,
         "admin": bool(admin), "human": bool(human), "advisor": bool(advisor),
+        "orchestrator": bool(orchestrator), "lead_persona": lead_persona,
         "approver_roles": None if (advisor or not human) else approver_roles,
         "label": label, "created_at": int(time.time()), "last_used_at": None,
     }
@@ -290,10 +297,7 @@ def redeem_invite(
 
 
 def touch_token_usage(
-    prefix: str,
-    path: Path | str | None = None,
-    now: Optional[int] = None,
-    min_interval_sec: int = _LAST_USED_FLUSH_SEC,
+    prefix: str, path: Path | str | None = None, now: Optional[int] = None, min_interval_sec: int = _LAST_USED_FLUSH_SEC,
 ) -> None:
     """Record token activity in memory immediately and flush to disk at most once per interval."""
     pref = (prefix or "").strip()
@@ -322,20 +326,23 @@ def touch_token_usage(
 
 def _record_to_identity(rec: Dict[str, Any]) -> Dict[str, Any]:
     advisor = bool(rec.get("advisor", False))
-    # An advisor identity never carries admin, human or lanes, even if tokens.json was
-    # edited by hand to say otherwise. This is the one place every token becomes an
-    # identity, so every write check downstream fails closed for it.
+    # An advisor identity never carries admin, human, orchestrator or lanes, even if
+    # tokens.json was edited by hand. Downstream checks fail closed from here.
     roles = [] if advisor else list(rec.get("roles") or [])
     human = False if advisor else bool(rec.get("human", False))
     app_roles = _normalize_approver_roles(rec.get("approver_roles")) if (human and not advisor) else None
     default_role = next((r for r in roles if r != "*"), "general")
     eff_h = rec.get("harness", "generic")
     bound_w = None if advisor else (str(rec.get("bound_worker_id") or "").strip() or None)
+    orch = False if (advisor or bound_w) else bool(rec.get("orchestrator", False))
+    raw_lp = str(rec.get("lead_persona") or "").strip().lower()
+    lp = "" if advisor else (raw_lp if raw_lp in VALID_LEAD_PERSONAS else "")
     return {
         "prefix": rec.get("prefix", ""), "roles": roles, "role": default_role,
         "harness": eff_h, "brand": str(rec.get("brand") or harness_brand(eff_h)),
         "bound_worker_id": bound_w, "admin": False if advisor else bool(rec.get("admin", False)),
-        "human": human, "advisor": advisor, "approver_roles": app_roles, "label": rec.get("label", ""),
+        "human": human, "advisor": advisor, "orchestrator": orch, "lead_persona": lp,
+        "approver_roles": app_roles, "label": rec.get("label", ""),
     }
 
 
@@ -345,6 +352,9 @@ def _public_token_record(rec: Dict[str, Any], path: Path | str | None, now: int)
     item["advisor"] = bool(item.get("advisor", False))
     item["brand"] = str(item.get("brand") or harness_brand(item.get("harness") or "generic"))
     item["bound_worker_id"] = None if item["advisor"] else (str(item.get("bound_worker_id") or "").strip() or None)
+    item["orchestrator"] = False if (item["advisor"] or item["bound_worker_id"]) else bool(item.get("orchestrator", False))
+    raw_lp = str(item.get("lead_persona") or "").strip().lower()
+    item["lead_persona"] = "" if item["advisor"] else (raw_lp if raw_lp in VALID_LEAD_PERSONAS else "")
     item["approver_roles"] = (
         _normalize_approver_roles(item.get("approver_roles"))
         if (item["human"] and not item["advisor"])
@@ -365,11 +375,7 @@ def _public_token_record(rec: Dict[str, Any], path: Path | str | None, now: int)
     return item
 
 
-def resolve_token(
-    token: Optional[str],
-    path: Path | str | None = None,
-    record_usage: bool = True,
-) -> Optional[Dict[str, Any]]:
+def resolve_token(token: Optional[str], path: Path | str | None = None, record_usage: bool = True) -> Optional[Dict[str, Any]]:
     """Resolve a bearer token to its identity dict, or None if invalid."""
     if not token:
         return None
@@ -413,8 +419,10 @@ def update_token(
     human: Optional[bool] = None,
     approver_roles: Optional[List[str] | str] = None,
     bound_worker_id: Optional[str] = None,
+    orchestrator: Optional[bool] = None,
+    lead_persona: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Update roles, admin/human flags, label, harness, approver_roles, or bound_worker_id."""
+    """Update roles, admin/human/orchestrator flags, lead_persona, label, harness, approver_roles, or bound_worker_id."""
     pref = (prefix or "").strip()
     if len(pref) < 6:
         return None
@@ -430,17 +438,26 @@ def update_token(
         if target is None:
             return None
 
-        if target.get("advisor") and (bool(admin) or bool(human) or roles is not None or approver_roles is not None):
-            raise ValueError(
-                "An advisor token stays read-only: it cannot gain admin, human or lanes. "
-                "Mint a separate token for that."
-            )
+        if target.get("advisor") and (
+            bool(admin) or bool(human) or bool(orchestrator)
+            or (lead_persona is not None and str(lead_persona).strip() != "")
+            or roles is not None or approver_roles is not None
+        ):
+            raise ValueError("An advisor token stays read-only: it cannot gain admin, human, orchestrator or lanes.")
+
+        eff_bound = (
+            normalize_bound_worker_id(bound_worker_id)
+            if bound_worker_id is not None
+            else (str(target.get("bound_worker_id") or "").strip() or None)
+        )
+        eff_orch = bool(orchestrator) if orchestrator is not None else bool(target.get("orchestrator", False))
+        if target.get("advisor") and eff_bound:
+            raise ValueError("An advisor token cannot be bound to a worker_id.")
+        if eff_orch and eff_bound:
+            raise ValueError("An orchestrator token cannot be bound to a worker_id.")
 
         if roles is not None:
-            if isinstance(roles, str):
-                role_list = [r.strip() for r in roles.split(",") if r.strip()]
-            else:
-                role_list = [str(r).strip() for r in roles if str(r).strip()]
+            role_list = [str(r).strip() for r in (roles.split(",") if isinstance(roles, str) else roles) if str(r).strip()]
             if not role_list:
                 raise ValueError("At least one role is required.")
             target["roles"] = role_list
@@ -448,6 +465,10 @@ def update_token(
             target["admin"] = bool(admin)
         if human is not None:
             target["human"] = bool(human)
+        if orchestrator is not None:
+            target["orchestrator"] = bool(orchestrator)
+        if lead_persona is not None:
+            target["lead_persona"] = _normalize_lead_persona(lead_persona)
         if not target.get("human") or target.get("advisor"):
             target["approver_roles"] = None
         elif approver_roles is not None:
@@ -458,10 +479,7 @@ def update_token(
             target["harness"] = str(harness).strip()
             target["brand"] = harness_brand(target["harness"])
         if bound_worker_id is not None:
-            norm_b = normalize_bound_worker_id(bound_worker_id)
-            if target.get("advisor") and norm_b:
-                raise ValueError("An advisor token cannot be bound to a worker_id.")
-            target["bound_worker_id"] = norm_b
+            target["bound_worker_id"] = eff_bound
 
         save_registry(reg, path)
         return _public_token_record(target, path, now)
@@ -672,6 +690,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ai.add_argument("--admin", action="store_true", help="Grant cross-lane admin privileges")
     ai.add_argument("--human", action="store_true", help="Mark as a human approver token (can approve gate cards; requires an interactive terminal)")
     ai.add_argument("--advisor", action="store_true", help="Read-only advisor token: reads every lane and can comment, nothing else")
+    ai.add_argument("--orchestrator", action="store_true", help="Lead orchestrator token: cross-worker delegation and custom playbook authoring")
+    ai.add_argument("--lead-persona", default="", help="Optional lead persona ('chief_of_staff' or 'chief_engineer')")
     ai.add_argument("--path", default=None, help="Path to tokens.json")
 
     av = sub.add_parser("invite", help="Create a one-time link that gives a person a human approver token (interactive terminal)")
@@ -693,7 +713,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.human and not confirm_human_issuance():
             return 1
         try:
-            res = issue_token(args.roles, args.harness, args.label, args.admin, args.path, human=args.human, advisor=args.advisor)
+            res = issue_token(
+                args.roles, args.harness, args.label, args.admin, args.path,
+                human=args.human, advisor=args.advisor, orchestrator=args.orchestrator, lead_persona=args.lead_persona,
+            )
         except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2

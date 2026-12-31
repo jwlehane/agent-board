@@ -3,12 +3,31 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import time
 from typing import Any, Dict, List, Optional
 
+from board import collaboration as collab_mod
+from board.hygiene_and_reroute import redact_secrets_s9, strip_url_query_strings
 from board.webhooks import emit_event
 from board.workflows import find_newly_unblocked_conn
+
+MIN_APPROVAL_NOTES_LEN = 16
+_RUBBER_STAMP_NOTES = frozenset({
+    "lgtm", "looks good", "looks good to me", "approved", "approve",
+    "ok", "okay", "ship it", "good", "all good", "yes", "1",
+})
+
+
+def _is_substantive_approval_notes(notes: str) -> bool:
+    clean = (notes or "").strip()
+    if len(clean) < MIN_APPROVAL_NOTES_LEN:
+        return False
+    norm = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]+", " ", clean.lower())).strip()
+    if not norm or norm in _RUBBER_STAMP_NOTES:
+        return False
+    return len(set(norm.split())) >= 2
 
 
 class ReviewsStoreMixin:
@@ -156,11 +175,13 @@ class ReviewsStoreMixin:
             run_id,
         )
         conn.execute("COMMIT")
-        task_dict = self._enrich_tasks(conn, [dict(conn.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone())], now=now)[0]
-        task_dict["run_id"] = run_id
-        task_dict["claim_kind"] = "review"
-        task_dict["session_name"] = eff_session
-        return task_dict
+        claimed = self._enrich_tasks(conn, [dict(conn.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone())], now=now)[0]
+        claimed["run_id"] = run_id
+        claimed["claim_kind"] = "review"
+        claimed["session_name"] = eff_session
+        collab_mod.attach_claim_context_conn(conn, claimed, claim_kind="review")
+        claimed["claim_kind"] = "review"
+        return claimed
 
     def review_task(
         self,
@@ -172,6 +193,7 @@ class ReviewsStoreMixin:
         harness: str = "",
         principal: str = "",
         run_id: Optional[int] = None,
+        reviewed_sha: str = "",
     ) -> Dict[str, Any]:
         """Record a reviewer's verdict on a pair card in ``review``.
 
@@ -189,7 +211,8 @@ class ReviewsStoreMixin:
         v = REVIEW_VERDICTS.get((verdict or "").strip().lower())
         if not v:
             raise BoardError("Verdict must be one of: approve, changes, release.", 400)
-        notes = (notes or "").strip()
+        notes = redact_secrets_s9(strip_url_query_strings(notes or "")).strip()
+        rev_sha = (reviewed_sha or "").strip().lower()
         worker = (worker_id or reviewer or "").strip()
         now = int(time.time())
         max_rounds = pair_max_rounds()
@@ -208,12 +231,6 @@ class ReviewsStoreMixin:
                 if row["status"] != "review":
                     raise BoardError(f"Task '{task_id}' is '{row['status']}', not waiting for review.", 409)
                 holder = (row["reviewer_worker"] or "").strip()
-                if holder and holder.lower() != worker.lower():
-                    raise BoardError(f"Task '{task_id}' is being reviewed by '{holder}'.", 409)
-                if run_id is not None:
-                    self._verify_run_ownership_conn(
-                        conn, row, run_id=run_id, worker_id=worker, is_review_slot=True
-                    )
 
                 def _end_run(outcome: str) -> None:
                     if run_id is not None:
@@ -229,8 +246,14 @@ class ReviewsStoreMixin:
                         )
 
                 if v == "release":
+                    if holder and holder.lower() != worker.lower():
+                        raise BoardError(f"Task '{task_id}' is being reviewed by '{holder}'.", 409)
                     if not holder:
                         raise BoardError("You do not hold the review on this card.", 409)
+                    if run_id is not None:
+                        self._verify_run_ownership_conn(
+                            conn, row, run_id=run_id, worker_id=worker, is_review_slot=True
+                        )
                     conn.execute(
                         "UPDATE tasks SET reviewer_worker=NULL, reviewer_harness=NULL, reviewer_principal=NULL, "
                         "review_lease_expires_at=NULL, updated_at=? WHERE id=?",
@@ -249,8 +272,42 @@ class ReviewsStoreMixin:
                 reason = self._review_block_reason(row, worker, harness, principal)
                 if reason:
                     raise BoardError(reason, 403)
+                if holder and holder.lower() != worker.lower():
+                    raise BoardError(f"Task '{task_id}' is being reviewed by '{holder}'.", 409)
+                if run_id is not None:
+                    self._verify_run_ownership_conn(
+                        conn, row, run_id=run_id, worker_id=worker, is_review_slot=True
+                    )
                 if v == "changes" and not notes:
                     raise BoardError("Say what needs to change in 'notes', so the builder can act on it.", 400)
+                hrow = conn.execute(
+                    "SELECT * FROM handoffs WHERE task_id=? ORDER BY id DESC LIMIT 1", (task_id,)
+                ).fetchone()
+                ev = (
+                    collab_mod.normalize_evidence_json(hrow["evidence_json"])
+                    if (hrow is not None and "evidence_json" in hrow.keys())
+                    else {}
+                )
+                has_git_proof = bool(ev.get("head_sha") or ev.get("patch_snapshot"))
+                if v == "approve":
+                    if not notes or (has_git_proof and not _is_substantive_approval_notes(notes)):
+                        raise BoardError(
+                            "Pair approval requires substantive verification notes describing what you checked.",
+                            400,
+                        )
+                if rev_sha:
+                    head_sha = str(ev.get("head_sha") or "").strip().lower()
+                    if head_sha:
+                        matches = (
+                            head_sha == rev_sha
+                            if len(rev_sha) < 4
+                            else (head_sha == rev_sha or head_sha.startswith(rev_sha) or rev_sha.startswith(head_sha))
+                        )
+                        if not matches:
+                            raise BoardError(
+                                f"Reviewed commit '{reviewed_sha.strip()}' does not match latest handoff head_sha '{head_sha}'.",
+                                409,
+                            )
 
                 builder = (row["builder_worker"] or row["worker_id"] or "builder").strip()
                 reviewer_label = f"{worker} ({harness})" if harness else worker

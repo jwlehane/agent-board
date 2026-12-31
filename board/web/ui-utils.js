@@ -130,12 +130,12 @@ export function renderMarkdown(raw) {
 }
 
 export function needsSignoff(tier) {
-  return tier === 'gate' || tier === 'pair';
+  return tier === 'gate' || tier === 'review' || tier === 'pair';
 }
 
 export function tierToneOf(tier) {
   if (tier === 'gate') return 'warn';
-  if (tier === 'pair') return 'pair';
+  if (tier === 'review' || tier === 'pair') return 'pair';
   return 'ok';
 }
 

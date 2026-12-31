@@ -24,11 +24,9 @@ setup_card_worktree() {
     return 0
   fi
 
-  local raw_branch="${CARD_BRANCH:-}"
+  local raw_branch="${CARD_BRANCH:-}" safe_branch=""
   if [[ -n "$raw_branch" && "$raw_branch" =~ ^[A-Za-z0-9._/-]+$ && "$raw_branch" != *".."* && "$raw_branch" != -* ]]; then
-    WT_BRANCH="$raw_branch"
-  else
-    WT_BRANCH="ab/${CARD_ID}"
+    safe_branch="$raw_branch"
   fi
 
   local wt_root="${WORKER_WORKTREE_ROOT:-${TARGET_REPO_DIR%/}.worktrees}"
@@ -37,6 +35,53 @@ setup_card_worktree() {
 
   git -C "$TARGET_REPO_DIR" worktree prune >/dev/null 2>&1 || true
   mkdir -p "$wt_root"
+
+  if [[ "${CLAIM_KIND:-build}" == "review" ]]; then
+    if [[ -n "$safe_branch" ]]; then
+      git -C "$TARGET_REPO_DIR" fetch origin "$safe_branch" >/dev/null 2>&1 || true
+    fi
+    if [[ -e "$CARD_WORK_DIR" ]]; then
+      git -C "$TARGET_REPO_DIR" worktree remove --force "$CARD_WORK_DIR" >/dev/null 2>&1 || rm -rf "$CARD_WORK_DIR" >/dev/null 2>&1 || true
+      git -C "$TARGET_REPO_DIR" worktree prune >/dev/null 2>&1 || true
+    fi
+
+    local target_ref="HEAD" head_present=0
+    local rev_head="${REVIEW_HEAD_SHA:-}" rev_base="${REVIEW_BASE_SHA:-}"
+    if [[ -n "$rev_head" && "$rev_head" =~ ^[0-9a-fA-F]{4,64}$ ]] && git -C "$TARGET_REPO_DIR" cat-file -e "${rev_head}^{commit}" 2>/dev/null; then
+      target_ref="$rev_head"
+      head_present=1
+    elif [[ -n "$safe_branch" ]] && git -C "$TARGET_REPO_DIR" rev-parse --verify --quiet "refs/heads/${safe_branch}^{commit}" >/dev/null 2>&1; then
+      target_ref="refs/heads/${safe_branch}"
+    elif [[ -n "$safe_branch" ]] && git -C "$TARGET_REPO_DIR" rev-parse --verify --quiet "origin/${safe_branch}^{commit}" >/dev/null 2>&1; then
+      target_ref="origin/${safe_branch}"
+    elif [[ -n "$rev_base" && "$rev_base" =~ ^[0-9a-fA-F]{4,64}$ ]] && git -C "$TARGET_REPO_DIR" cat-file -e "${rev_base}^{commit}" 2>/dev/null; then
+      target_ref="$rev_base"
+    fi
+
+    if ! git -C "$TARGET_REPO_DIR" worktree add --detach "$CARD_WORK_DIR" "$target_ref" >/dev/null 2>&1; then
+      echo "[$(date -Iseconds)] Warning: failed to create detached review worktree at ${CARD_WORK_DIR}; continuing in ${TARGET_REPO_DIR}" >&2
+      CARD_WORK_DIR=""
+      WT_BRANCH=""
+      WT_BASE_SHA=""
+      export CARD_WORK_DIR WT_BRANCH WT_BASE_SHA
+      return 0
+    fi
+
+    WT_BRANCH="${safe_branch:-detached}"
+    if [[ "$head_present" -eq 0 && -n "${REVIEW_PATCH_FILE:-}" && -s "$REVIEW_PATCH_FILE" ]]; then
+      if ! git -C "$CARD_WORK_DIR" apply "$REVIEW_PATCH_FILE" >/dev/null 2>&1; then
+        echo "[$(date -Iseconds)] Warning: failed to apply review patch snapshot in ${CARD_WORK_DIR}" >&2
+      fi
+    fi
+    export CARD_WORK_DIR WT_BRANCH WT_BASE_SHA
+    return 0
+  fi
+
+  if [[ -n "$safe_branch" ]]; then
+    WT_BRANCH="$safe_branch"
+  else
+    WT_BRANCH="ab/${CARD_ID}"
+  fi
 
   if [[ -d "$CARD_WORK_DIR" ]] && git -C "$CARD_WORK_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     local existing_branch
@@ -62,6 +107,28 @@ setup_card_worktree() {
 }
 
 teardown_card_worktree() {
+  if [[ -n "${REVIEW_PATCH_FILE:-}" && -f "$REVIEW_PATCH_FILE" ]]; then
+    rm -f "$REVIEW_PATCH_FILE" >/dev/null 2>&1 || true
+  fi
+  REVIEW_PATCH_FILE=""
+  export REVIEW_PATCH_FILE
+
+  if [[ "${CLAIM_KIND:-build}" == "review" ]]; then
+    if [[ -n "${CARD_WORK_DIR:-}" && -e "$CARD_WORK_DIR" ]]; then
+      if [[ -n "${TARGET_REPO_DIR:-}" ]]; then
+        git -C "$TARGET_REPO_DIR" worktree remove --force "$CARD_WORK_DIR" >/dev/null 2>&1 || rm -rf "$CARD_WORK_DIR" >/dev/null 2>&1 || true
+        git -C "$TARGET_REPO_DIR" worktree prune >/dev/null 2>&1 || true
+      else
+        rm -rf "$CARD_WORK_DIR" >/dev/null 2>&1 || true
+      fi
+    fi
+    CARD_WORK_DIR=""
+    WT_BRANCH=""
+    WT_BASE_SHA=""
+    export CARD_WORK_DIR WT_BRANCH WT_BASE_SHA
+    return 0
+  fi
+
   if [[ -n "${CARD_WORK_DIR:-}" && -e "$CARD_WORK_DIR" ]]; then
     local dirty cur_sha up_sha has_unpushed=0
     dirty="$(git -C "$CARD_WORK_DIR" status --porcelain 2>/dev/null || true)"

@@ -14,6 +14,7 @@ export function parseSetupDirective(body) {
   if (raw === 'invite') return { kind: 'invite' };
   if (raw === 'https') return { kind: 'https' };
   if (raw === 'notifications') return { kind: 'notifications' };
+  if (raw.startsWith('playbook:')) return { kind: 'playbook', playbookId: raw.slice(9).trim() || 'first-handoff' };
   if (raw.startsWith('byok:')) {
     const params = new URLSearchParams(raw.slice(5));
     return { kind: 'byok', provider: params.get('provider') || 'openrouter' };
@@ -24,7 +25,7 @@ export function parseSetupDirective(body) {
     const harness = decodeURIComponent(idx >= 0 ? rest.slice(0, idx) : rest);
     const params = new URLSearchParams(idx >= 0 ? rest.slice(idx + 1) : '');
     const roles = (params.get('roles') || 'general').split(',').map((s) => s.trim()).filter(Boolean);
-    return { kind: 'connect', harness, label: params.get('label') || `${harness}-worker`, roles };
+    return { kind: 'connect', harness, label: params.get('label') || `${harness}-worker`, roles, lead: params.get('lead') === '1' };
   }
   return null;
 }
@@ -35,6 +36,8 @@ export function initOnboarding({
   refreshAll,
   switchTab,
   getIsAdmin,
+  getIsHuman = () => false,
+  getCurrentTokens = () => [],
   getHarnessCatalog,
   openAddWorkerDialog,
   openInviteDialog,
@@ -169,7 +172,7 @@ export function initOnboarding({
       const laneChecks = (preset.lanes || []).map((ln) => `
         <label class="ob-check-card">
           <input type="checkbox" data-ob-lane="${esc(ln.name)}"${state.selectedLanes.includes(ln.name) ? ' checked' : ''}>
-          <span><strong>${esc(ln.display_name || ln.name)}</strong>${ln.default_tier === 'gate' ? ' <span class="pill" data-tone="warn" style="font-size:0.65rem">Approval</span>' : ''}<small>${esc(ln.description || '')}</small></span>
+          <span><strong>${esc(ln.display_name || ln.name)}</strong>${ln.default_tier === 'gate' ? ' <span class="pill" data-tone="pair" style="font-size:0.65rem">Approval</span>' : ''}<small>${esc(ln.description || '')}</small></span>
         </label>`).join('');
       bodyHtml = `
         <p style="margin:0;font-size:0.86rem;color:var(--muted)">Pick a starting layout. We'll build real setup cards on your board so you learn by setting up your actual team.</p>
@@ -233,18 +236,23 @@ export function initOnboarding({
             </div>
             <div class="scope-lanes">
               ${row.is_lead
-                ? '<span class="pill" data-tone="ok">All lanes (*) — plans &amp; triages; cannot approve human gates</span>'
+                ? `<span class="pill" data-tone="ok">All departments — plans, delegates &amp; builds playbooks; cannot approve human gates</span>`
                 : lanes.map((ln) => `<label><input type="checkbox" data-ob-row-role="${idx}" value="${esc(ln)}"${row.roles.includes(ln) ? ' checked' : ''}> ${esc(ln)}</label>`).join('')}
             </div>
           </div>`).join('')
         : `<p style="margin:0;font-size:0.83rem;color:var(--muted)">No AI tools selected yet—your setup board will still include Owner Approve key, phone alerts, and your first real task.</p>`;
       const needsHttps = !catalog?.is_https && state.toolRows.some((r) => CLOUD_IDS.has(r.harness));
+      const alreadyHuman = Boolean(getIsHuman && getIsHuman());
+      const humanCount = (getCurrentTokens() || []).filter((t) => t.human).length;
+      const approverLabel = alreadyHuman
+        ? `✓ You're already signed in as an Owner Approver${humanCount > 1 ? ` (${humanCount} people on team)` : ''} — check only to add a card for another device or teammate`
+        : 'Set up your Owner Approver key (recommended so agents can never approve their own gates)';
       bodyHtml = `
-        <p style="margin:0;font-size:0.84rem;color:var(--muted)">Assign a <strong>Lead Assistant</strong> to oversee everything (optional) and pick which departments each helper covers. Lead Assistants still cannot approve your <code>gate</code> cards.</p>
+        <p style="margin:0;font-size:0.84rem;color:var(--muted)">Recommended: mark <strong>1 Lead Assistant</strong> (yes, you can mark <strong>multiple Leads</strong>—like Claude on your phone and Antigravity on your laptop!) plus <strong>at least 1 Helper</strong> to draft and review work. You can add more helpers anytime.</p>
         <div class="scope-list">${rowsHtml}</div>
         ${needsHttps ? '<div class="reveal-box" style="border-color:color-mix(in srgb,var(--warn) 55%,var(--border));background:color-mix(in srgb,var(--warn) 8%,var(--surface-2))">We detected a phone/web assistant on a private HTTP address, so we will add an <strong>HTTPS setup card</strong> automatically.</div>' : ''}
         <div style="display:grid;gap:0.4rem">
-          <label class="ob-check-card"><input type="checkbox" id="ob-inc-approver"${state.includeApprover ? ' checked' : ''}><span><strong>Claim Owner Approve key (recommended)</strong><small>Creates your first gate card so you can try approving work safely.</small></span></label>
+          <label class="ob-check-card"><input type="checkbox" id="ob-inc-approver"${state.includeApprover ? ' checked' : ''}><span><strong>${approverLabel}</strong><small>${alreadyHuman ? 'Unchecked by default because this browser already has human approval rights.' : 'Creates a setup step to claim your human approval link.'}</small></span></label>
           <label class="ob-check-card"><input type="checkbox" id="ob-inc-notif"${state.includeNotifications ? ' checked' : ''}><span><strong>Turn on phone alerts &amp; install the mobile app</strong><small>Reminds you to connect Telegram, Slack, Discord, or ntfy + home screen app.</small></span></label>
           <label class="ob-check-card"><input type="checkbox" id="ob-inc-byok"${state.includeByok ? ' checked' : ''}><span><strong>Include BYOK / OpenRouter setup card</strong><small>Links straight to the technical BYOK configurator (${esc(state.byokProvider)}).</small></span></label>
         </div>`;
@@ -373,7 +381,7 @@ export function initOnboarding({
         setViewMode(state.style === 'builder' ? 'engineer' : 'owner');
         dlg.close();
         showToast(`Created ${res.created_count} setup cards`);
-        switchTab('board');
+        switchTab('focus');
         await refreshAll();
         $('today-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       } catch (err) {
@@ -385,6 +393,7 @@ export function initOnboarding({
   async function openWizard() {
     await ensureCatalog();
     state.step = 1;
+    state.includeApprover = !Boolean(getIsHuman && getIsHuman());
     state.selectedLanes = (stylePreset(state.style).lanes || []).map((l) => l.name);
     renderWizard();
     $('onboarding-dialog')?.showModal();
@@ -456,6 +465,7 @@ export function initOnboarding({
       connect: `Open Connect Agent (${d.harness})`,
       byok: 'Open BYOK Configurator',
       notifications: 'Open Phone Alerts Setup',
+      playbook: 'Launch First Cross-Helper Handoff',
     };
     const primaryBtn = `<button type="button" class="btn btn-sm btn-primary" id="td-setup-action">${esc(labels[d.kind] || 'Open Setup Step')}</button>`;
     const doneBtn = task.tier !== 'gate'
@@ -474,13 +484,13 @@ export function initOnboarding({
       } else if (d.kind === 'https') {
         switchTab('setup');
       } else if (d.kind === 'connect') {
-        switchTab('workers');
-        openAddWorkerDialog({ harness: d.harness, roles: d.roles, label: d.label });
+        openAddWorkerDialog({ harness: d.harness, roles: d.roles, label: d.label, scope: d.lead ? 'lead' : '0' });
       } else if (d.kind === 'byok') {
         openByokSection(d.provider);
       } else if (d.kind === 'notifications') {
-        switchTab('workers');
-        $('notifications-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        switchTab('alerts');
+      } else if (d.kind === 'playbook') {
+        document.querySelector(`[data-open-pb="${d.playbookId}"]`)?.click() || document.getElementById('btn-playbooks')?.click();
       }
     });
     container.querySelector('#td-setup-done')?.addEventListener('click', async () => {

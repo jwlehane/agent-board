@@ -169,7 +169,10 @@ def _tool_setup_body(harness: str, label: str, roles: List[str], is_lead: bool, 
             "3. Confirm it appears on the **Workers** tab."
         )
     extra = f"\n\n*{reason}*" if reason else ""
-    directive = f"setup:connect:{quote(harness, safe='')}:label={quote(label, safe='')}&roles={quote(roles_csv, safe=',')}"
+    directive = (
+        f"setup:connect:{quote(harness, safe='')}:label={quote(label, safe='')}&roles={quote(roles_csv, safe=',')}"
+        + ("&lead=1" if is_lead else "")
+    )
     return f"{steps}{lead_note}{extra}\n\n> Setup action: `{directive}`"
 
 
@@ -215,7 +218,7 @@ def build_onboarding_plan(store: BoardStore, payload: Dict[str, Any], public_url
     lanes_created: List[str] = []
     for ln in selected_lanes:
         if store.get_lane(ln["name"]) is None:
-            tier = ln["default_tier"] if ln["default_tier"] in ("silent", "notify", "pair", "gate") else "notify"
+            tier = ln["default_tier"] if ln["default_tier"] in ("silent", "notify", "pair", "review", "gate") else "notify"
             store.create_lane(
                 ln["name"],
                 display_name=ln["display_name"],
@@ -339,10 +342,11 @@ def build_onboarding_plan(store: BoardStore, payload: Dict[str, Any], public_url
         setup_ids.append(t["id"])
 
     _add(
-        "Run your first real task end-to-end",
-        "All earlier setup cards are complete! Create one small real task (for example, summarize a note or check a repo status), "
-        "let your connected helper claim it, review its handoff, and mark it done.\n\n"
-        "Tip: click **Archive Setup Cards** in the banner above once you are ready for a clean board.",
+        "Run your first real task (Draft \u2192 Peer Review)",
+        "All earlier setup cards are ready! Launch the **1st Handoff** playbook: pick something real you want drafted, "
+        "let Helper A write the first draft, let Helper B review and sharpen it with feedback, and approve the finished result in **Focus**.\n\n"
+        "Tip: click **Archive Setup Cards** in the banner above once you are ready for a clean board."
+        "\n\n> Setup action: `setup:playbook:first-handoff`",
         first_lane,
         "notify",
         2,

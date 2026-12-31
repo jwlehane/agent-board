@@ -1,16 +1,37 @@
 // Zero-build ES module for One-Click Swarm Playbooks (no top-level imports so Node can test renderTemplatePreview directly).
 
 const TEMPLATE_VAR_RE = /\{\{\s*([a-zA-Z0-9_-]+)\s*\}\}/g;
-const CAT_OPTS = ['operations', 'engineering', 'research', 'general'];
-const MODEL_OPTS = ['auto', 'fast', 'standard', 'deep'];
-const THINK_OPTS = ['auto', 'low', 'medium', 'high'];
-const TIER_LABELS = [
-  ['notify', 'Auto — notify when done'],
-  ['gate', 'Needs my approval'],
-  ['pair', 'Double-check (2 helpers)'],
-  ['silent', 'Quiet — finish silently'],
-];
 const PRIO_LABELS = [[5, 'Urgent (5)'], [4, 'High (4)'], [3, 'Medium-High (3)'], [2, 'Normal (2)'], [1, 'Low (1)'], [0, 'Backlog (0)']];
+
+export function seasonalDraftPrompts(now = new Date()) {
+  const m = now.getMonth(); // 0=Jan .. 11=Dec
+  if (m === 11 || m === 0) {
+    return [
+      'Year-end customer thank-you & January check-in note',
+      'Q1 top 3 priorities & weekly owner checklist',
+      'Friendly follow-up template for open quotes',
+    ];
+  }
+  if (m >= 1 && m <= 3) {
+    return [
+      'Spring customer check-in & upcoming schedule note',
+      'Q2 priorities memo & bottleneck review',
+      'Follow-up reply for open quotes over 5 days old',
+    ];
+  }
+  if (m >= 4 && m <= 7) {
+    return [
+      'Mid-year customer check-in & referral thank-you',
+      'Summer operations handoff & coverage checklist',
+      'Short proposal summary for a new project inquiry',
+    ];
+  }
+  return [
+    'Fall customer check-in & Q4 planning note',
+    'Weekly priorities memo & open commitments check',
+    'Friendly follow-up note for pending proposals',
+  ];
+}
 
 export function renderTemplatePreview(template, values = {}) {
   if (!template) return '';
@@ -26,29 +47,14 @@ export function renderTemplatePreview(template, values = {}) {
     .trim();
 }
 
-const slugify = (s, fallback = '') => String(s || '')
-  .toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48) || fallback;
-
-function hasCycle(steps) {
-  const byKey = new Map(steps.map((s) => [s.key, s.depends_on_steps || []]));
-  const state = new Map();
-  const visit = (k) => {
-    if (state.get(k) === 1) return true;
-    if (state.get(k) === 2) return false;
-    state.set(k, 1);
-    for (const d of byKey.get(k) || []) { if (byKey.has(d) && visit(d)) return true; }
-    state.set(k, 2);
-    return false;
-  };
-  return steps.some((s) => visit(s.key));
-}
-
 export function initPlaybooks(deps) {
   const {
-    api, esc, showToast, refreshAll, openTaskDetail, getIsAdmin, getIsAdvisor,
+    api, esc, showToast, refreshAll, openTaskDetail, getIsAdmin, getIsHuman = () => false, getIsAdvisor,
+    createPlaybookEditor = null,
+    canAuthorPlaybooks = () => Boolean(getIsAdmin && getIsAdmin()),
     laneDisplayName = (s) => s,
     buildLaneSelectHtml = (lanes, _t, _w, sel) => (lanes || []).map((l) => `<option value="${esc(l.name)}"${l.name === sel ? ' selected' : ''}>${esc(l.display_name || l.name)}</option>`).join(''),
-    formatTier = (t) => ({ label: t, tone: t === 'gate' ? 'warn' : (t === 'pair' ? 'pair' : '') }),
+    formatTier = (t) => ({ label: t, tone: t === 'gate' ? 'warn' : (t === 'pair' || t === 'review' ? 'pair' : '') }),
     getViewMode = () => 'owner',
     getCurrentLanes = () => [],
     getCurrentTasks = () => [],
@@ -63,106 +69,130 @@ export function initPlaybooks(deps) {
 
   let playbooks = [];
   let selectedId = '';
-  let editor = null;
-  let lastFocusInput = null;
+  let catFilter = 'all';
   let confirmDeleteId = '';
 
   const currentPlaybook = () => playbooks.find((p) => p.id === selectedId) || null;
   const laneSelect = (sel, opts = {}) => buildLaneSelectHtml(getCurrentLanes(), getCurrentTasks(), getCurrentWorkers(), sel, opts);
   const simpleOpts = (list, sel) => list.map(([v, l]) => `<option value="${esc(v)}"${String(v) === String(sel) ? ' selected' : ''}>${esc(l)}</option>`).join('');
-  const valOpts = (vals, sel) => vals.map((v) => `<option value="${esc(v)}"${v === sel ? ' selected' : ''}>${esc(v)}</option>`).join('');
-
-  function collectParamValues() {
-    const out = { date: new Date().toISOString().slice(0, 10) };
-    detail?.querySelectorAll('[data-pb-param]').forEach((el) => { out[el.dataset.pbParam] = el.value.trim(); });
-    const ovRole = $('pb-ov-role')?.value.trim();
-    const ovRepo = $('pb-ov-repo')?.value.trim();
-    if (ovRole) out.role = ovRole;
-    if (ovRepo) out.repo = ovRepo;
-    return out;
-  }
 
   function showBrowseView() {
-    editor = null;
+    editorCtrl?.close();
     if (browseView) browseView.hidden = false;
     if (builderBox) builderBox.hidden = true;
     if (backBtn) backBtn.hidden = true;
-    if (newBtn) newBtn.hidden = !getIsAdmin();
+    if (newBtn) newBtn.hidden = !canAuthorPlaybooks();
     if (titleHead) titleHead.textContent = 'Playbooks';
   }
 
-  function initEditorState(mode, pb = null) {
-    const lanes = getCurrentLanes();
-    const defLane = (lanes.find((l) => l.name === pb?.default_role)?.name) || lanes[0]?.name || 'general';
-    if (mode === 'create' || !pb) {
-      return {
-        mode: 'create', id: '', idTouched: false, name: '', category: 'operations',
-        default_role: defLane, default_priority: 3, description: '',
-        title_template: '{{subject}}', titleTouched: false,
-        params: [{ name: 'subject', label: 'Topic / Subject', placeholder: 'e.g. Spring price list', required: true, keyTouched: true }],
-        steps: [
-          { key: 'plan', keyTouched: true, title: 'Plan: {{subject}}', role: '', tier: 'notify', body: '', depends_on_steps: [], model_tier: 'auto', thinking_level: 'auto' },
-          { key: 'execute', keyTouched: true, title: 'Execute: {{subject}}', role: '', tier: 'notify', body: '', depends_on_steps: ['plan'], model_tier: 'auto', thinking_level: 'auto' },
-        ],
-        hasSynth: false,
-        synthesis: { title: 'Summary: {{subject}}', role: '', tier: 'gate', model_tier: 'deep', thinking_level: 'high' },
-      };
-    }
-    const isDup = mode === 'duplicate';
-    const baseId = isDup ? `${pb.id}-custom` : pb.id;
-    let uniqueId = baseId;
-    if (isDup) {
-      let n = 2;
-      while (playbooks.some((x) => x.id === uniqueId)) uniqueId = `${baseId}-${n++}`;
-    }
-    return {
-      mode, id: uniqueId, idTouched: true, name: isDup ? `${pb.name} (Copy)` : (pb.name || pb.id),
-      category: pb.category || 'general', default_role: pb.default_role || defLane,
-      default_priority: Number(pb.default_priority ?? 3), description: pb.description || '',
-      title_template: pb.title_template || pb.name || '', titleTouched: true,
-      params: (pb.params || []).map((p) => ({ name: p.name, label: p.label || p.name, placeholder: p.placeholder || '', required: Boolean(p.required), keyTouched: true })),
-      steps: (pb.steps || []).map((s) => ({
-        key: s.key, keyTouched: true, title: s.title || '', role: s.role || '', tier: s.tier || 'notify',
-        body: s.body || '', depends_on_steps: Array.isArray(s.depends_on_steps) ? [...s.depends_on_steps] : [],
-        model_tier: s.model_tier || 'auto', thinking_level: s.thinking_level || 'auto',
-      })),
-      hasSynth: Boolean(pb.synthesis),
-      synthesis: {
-        title: pb.synthesis?.title || 'Synthesize results', role: pb.synthesis?.role || '',
-        tier: pb.synthesis?.tier || 'notify', model_tier: pb.synthesis?.model_tier || 'deep',
-        thinking_level: pb.synthesis?.thinking_level || 'high',
-      },
-    };
-  }
+  const editorCtrl = createPlaybookEditor
+    ? createPlaybookEditor({
+        api, esc, showToast, getViewMode, getCurrentLanes, laneSelect,
+        getPlaybooks: () => playbooks,
+        builderBox, titleHead,
+        onCancel: showBrowseView,
+        onSaved: async (savedId) => {
+          selectedId = savedId;
+          showBrowseView();
+          await loadPlaybooks();
+          renderInlineShowcase();
+        },
+      })
+    : null;
 
   function showEditorView(mode, pb = null) {
-    editor = initEditorState(mode, pb);
-    lastFocusInput = null;
+    if (!editorCtrl) return;
     if (browseView) browseView.hidden = true;
     if (builderBox) builderBox.hidden = false;
     if (backBtn) backBtn.hidden = false;
     if (newBtn) newBtn.hidden = true;
-    if (titleHead) {
-      titleHead.textContent = mode === 'edit' ? `Edit Playbook: ${pb.name}` : (mode === 'duplicate' ? 'Duplicate & Customize' : 'New Playbook');
+    editorCtrl.open(mode, pb);
+  }
+
+  function smartDefaultLane(pb) {
+    const lanes = getCurrentLanes();
+    const workers = getCurrentWorkers();
+    const pref = String(pb?.default_role || 'general').toLowerCase();
+    const isCovered = (slug) => workers.some((w) => w.online && !w.paused && ((w.roles || []).includes('*') || (w.roles || []).map((r) => r.toLowerCase()).includes(slug) || (w.fallbacks || []).map((r) => r.toLowerCase()).includes(slug)));
+    if (isCovered(pref)) return pb.default_role || 'general';
+    const firstCovered = lanes.find((l) => isCovered(String(l.name || '').toLowerCase()));
+    return firstCovered?.name || pb?.default_role || lanes[0]?.name || 'general';
+  }
+
+  function collectParamValues() {
+    const pb = currentPlaybook();
+    const out = { date: new Date().toISOString().slice(0, 10) };
+    detail?.querySelectorAll('[data-pb-param]').forEach((el) => { out[el.dataset.pbParam] = el.value.trim(); });
+    const ovRole = $('pb-ov-role')?.value.trim();
+    const ovRepo = $('pb-ov-repo')?.value.trim();
+    out.role = ovRole || out.role || smartDefaultLane(pb);
+    if (ovRepo) out.repo = ovRepo;
+    return out;
+  }
+
+  function computeCoveragePreflight(pb, vals) {
+    const workers = getCurrentWorkers();
+    const lanes = getCurrentLanes();
+    const allSteps = [...(pb.steps || []), ...(pb.synthesis ? [{ ...pb.synthesis, key: 'synthesis' }] : [])];
+    const autoHelpers = new Set();
+    const passiveLanes = new Set();
+    const uncoveredLanes = new Set();
+    let pairWarning = false;
+
+    for (const st of allSteps) {
+      const roleSlug = renderTemplatePreview(st.role || vals.role || pb.default_role || 'general', vals).toLowerCase();
+      const matching = workers.filter((w) => !w.paused && ((w.roles || []).includes('*') || (w.roles || []).map((r) => r.toLowerCase()).includes(roleSlug) || (w.fallbacks || []).map((r) => r.toLowerCase()).includes(roleSlug)));
+      const autoOnline = matching.filter((w) => w.online && ['auto', 'scheduled', ''].includes(String(w.pull_mode || 'auto')));
+      if (autoOnline.length) autoOnline.forEach((w) => autoHelpers.add(w.id));
+      else if (matching.length) passiveLanes.add(laneDisplayName(roleSlug, lanes));
+      else uncoveredLanes.add(laneDisplayName(roleSlug, lanes));
+      if (st.tier === 'pair' && matching.filter((w) => w.online).length < 2) pairWarning = true;
     }
-    renderEditor();
+    if (!uncoveredLanes.size && !passiveLanes.size && !pairWarning) {
+      return {
+        tone: 'ok',
+        headline: `Ready to run automatically (${[...autoHelpers].slice(0, 3).join(', ') || 'connected fleet'})`,
+        sub: 'Steps start immediately; any Review Result or Ask Before Starting step will appear in Focus when ready.',
+      };
+    }
+    const notes = [];
+    if (uncoveredLanes.size) notes.push(`No helper is covering ${[...uncoveredLanes].join(', ')} yet — connect a helper or ask your Lead AI in chat.`);
+    if (passiveLanes.size) notes.push(`${[...passiveLanes].join(', ')} is covered by an on-demand / chat helper — ask your AI to check the board after launching.`);
+    if (pairWarning) notes.push('Includes a Double-Check step — needs 2 distinct helpers to finish without a human override.');
+    return { tone: 'warn', headline: 'Coverage check before launching', sub: notes.join(' ') };
+  }
+
+  function renderStepFlowPills(pb) {
+    const mode = getViewMode();
+    const steps = [...(pb.steps || []), ...(pb.synthesis ? [{ ...pb.synthesis, _synth: true }] : [])];
+    return `<div class="pb-flow-strip">${steps.slice(0, 4).map((st, idx) => {
+      const tf = formatTier(st.tier || 'notify', mode);
+      const shortTitle = String(st.title || st.key || `Step ${idx + 1}`).replace(TEMPLATE_VAR_RE, '…').slice(0, 26);
+      return `${idx > 0 ? '<span class="pb-flow-arrow">→</span>' : ''}<span class="pb-flow-pill">${esc(shortTitle)} · ${esc(tf.label)}</span>`;
+    }).join('')}</div>`;
   }
 
   function renderDagPreview() {
     const pb = currentPlaybook();
     const dagWrap = $('pb-dag-preview');
     const titlePrev = $('pb-title-preview');
+    const preflightWrap = $('pb-preflight-box');
     if (!pb || !dagWrap) return;
     const vals = collectParamValues();
     const mode = getViewMode();
     const lanes = getCurrentLanes();
     const stepTitles = new Map((pb.steps || []).map((s) => [s.key, renderTemplatePreview(s.title, vals)]));
     if (titlePrev) titlePrev.textContent = renderTemplatePreview(pb.title_template || pb.name, vals);
+    if (preflightWrap) {
+      const pf = computeCoveragePreflight(pb, vals);
+      preflightWrap.dataset.tone = pf.tone;
+      preflightWrap.innerHTML = `<strong>${esc(pf.headline)}</strong><span style="color:var(--muted)">${esc(pf.sub)}</span>`;
+    }
     const stepsHtml = (pb.steps || []).map((st, idx) => {
       const tFmt = formatTier(st.tier || 'notify', mode);
       const depList = Array.isArray(st.depends_on_steps) ? st.depends_on_steps : [];
-      const depLabel = depList.length ? `After: ${depList.map((k) => stepTitles.get(k) || k).join(', ')}` : 'Starts first';
-      const roleVal = laneDisplayName(renderTemplatePreview(st.role || pb.default_role || 'general', vals), lanes);
+      const depLabel = depList.length ? `After: ${depList.map((k) => stepTitles.get(k) || k).join(', ')}` : 'Starts immediately';
+      const roleVal = laneDisplayName(renderTemplatePreview(st.role || vals.role || pb.default_role || 'general', vals), lanes);
       return `<div class="pb-step">
         <div class="pb-step-head">
           <span class="pill">${idx + 1}. ${esc(depLabel)}</span>
@@ -176,35 +206,41 @@ export function initPlaybooks(deps) {
     const synthHtml = pb.synthesis
       ? (() => {
           const sf = formatTier(pb.synthesis.tier || 'notify', mode);
-          return `<div class="pb-step pb-step-synth">
-            <div class="pb-step-head">
-              <span class="pill" data-tone="pair">Wrap-up · after all steps</span>
-              <span class="pill"${sf.tone ? ` data-tone="${esc(sf.tone)}"` : ''}>${esc(sf.label)}</span>
-              ${mode === 'engineer' ? `<span class="pill">${esc(pb.synthesis.model_tier || 'deep')}/${esc(pb.synthesis.thinking_level || 'high')}</span>` : ''}
-            </div>
-            <div class="pb-step-title">${esc(renderTemplatePreview(pb.synthesis.title || 'Wrap up results', vals))}</div>
-          </div>`;
+          return `<div class="pb-step pb-step-synth"><div class="pb-step-head"><span class="pill" data-tone="pair">Wrap-up · after all steps</span><span class="pill"${sf.tone ? ` data-tone="${esc(sf.tone)}"` : ''}>${esc(sf.label)}</span></div><div class="pb-step-title">${esc(renderTemplatePreview(pb.synthesis.title || 'Wrap up results', vals))}</div></div>`;
         })()
       : '';
     dagWrap.innerHTML = stepsHtml + synthHtml;
   }
 
+  function filteredPlaybooks() {
+    if (catFilter === 'business') return playbooks.filter((p) => ['operations', 'research', 'general'].includes(p.category));
+    if (catFilter === 'engineering') return playbooks.filter((p) => p.category === 'engineering');
+    if (catFilter === 'custom') return playbooks.filter((p) => !p.builtin);
+    return playbooks;
+  }
+
   function renderGrid() {
     if (!grid) return;
-    if (!playbooks.length) {
-      grid.innerHTML = '<p class="desc" style="margin:0">No playbooks yet. Click "+ New Playbook" to create one.</p>';
+    const list = filteredPlaybooks();
+    if (!list.length) {
+      grid.innerHTML = '<p class="desc" style="margin:0">No playbooks in this category yet.</p>';
       return;
     }
-    grid.innerHTML = playbooks.map((pb) => {
+    grid.innerHTML = list.map((pb) => {
       const pressed = pb.id === selectedId ? 'true' : 'false';
-      const stepCount = Array.isArray(pb.steps) ? pb.steps.length : 0;
+      const stepCount = (Array.isArray(pb.steps) ? pb.steps.length : 0) + (pb.synthesis ? 1 : 0);
+      const originPill = (!pb.builtin && pb.origin && pb.origin !== 'human' && !pb.approved_by)
+        ? '<span class="pill" data-tone="pair">AI-drafted</span>'
+        : '';
       return `<button type="button" class="pb-card" data-pb-select="${esc(pb.id)}" aria-pressed="${pressed}">
         <div class="pb-card-head">
           <span class="pill">${esc(pb.category || 'general')}</span>
           <span class="pill">${stepCount} step${stepCount === 1 ? '' : 's'}${pb.builtin ? '' : ' · custom'}</span>
+          ${originPill}
         </div>
         <span class="pb-card-title">${esc(pb.name)}</span>
         <p class="pb-card-desc">${esc(pb.description || '')}</p>
+        ${renderStepFlowPills(pb)}
       </button>`;
     }).join('');
   }
@@ -212,304 +248,66 @@ export function initPlaybooks(deps) {
   function renderDetail() {
     if (!detail) return;
     const pb = currentPlaybook();
-    if (!pb) {
-      detail.hidden = true;
-      if (launchBtn) launchBtn.disabled = true;
-      return;
-    }
+    if (!pb) { detail.hidden = true; if (launchBtn) launchBtn.disabled = true; return; }
     detail.hidden = false;
     if (launchBtn) launchBtn.disabled = Boolean(getIsAdvisor && getIsAdvisor());
+    const defLane = smartDefaultLane(pb);
+    const workers = getCurrentWorkers();
+    const sortedWorkers = [...workers].sort((a, b) => Number(Boolean(b.online)) - Number(Boolean(a.online)));
+    const defaultWorkerA = sortedWorkers[0]?.id || '';
+    const defaultWorkerB = sortedWorkers.find((w) => w.id !== defaultWorkerA)?.id || '';
+    const prompts = pb.id === 'first-handoff' ? seasonalDraftPrompts() : [];
     const paramFields = (pb.params || []).map((p) => {
+      if (p.name === 'worker_a' || p.name === 'worker_b') {
+        const pre = p.default || (p.name === 'worker_a' ? defaultWorkerA : defaultWorkerB);
+        const opts = [`<option value="">${esc(p.name === 'worker_b' ? 'Any second helper (auto)' : 'Any connected helper (auto)')}</option>`]
+          .concat(sortedWorkers.map((w) => `<option value="${esc(w.id)}"${w.id === pre ? ' selected' : ''}>${esc(w.id)} (${esc(w.harness)}${w.online ? ' · online' : ''})</option>`))
+          .join('');
+        return `<div class="field"><label for="pb-p-${esc(p.name)}">${esc(p.label || p.name)}</label><select id="pb-p-${esc(p.name)}" data-pb-param="${esc(p.name)}">${opts}</select></div>`;
+      }
       const isRole = p.name === 'role';
+      const val = isRole && (!p.default || p.default === 'general') ? defLane : (p.default || '');
+      const chipsHtml = (pb.id === 'first-handoff' && p.name === 'request' && prompts.length)
+        ? `<div class="chip-group" style="margin-top:0.25rem">${prompts.map((pr) => `<button type="button" class="chip" data-pb-fill-req="${esc(pr)}">${esc(pr)}</button>`).join('')}</div>`
+        : '';
       return `<div class="field">
         <label for="pb-p-${esc(p.name)}">${esc(p.label || p.name)}${p.required ? ' *' : ''}</label>
-        <input id="pb-p-${esc(p.name)}" data-pb-param="${esc(p.name)}" value="${esc(p.default || '')}" placeholder="${esc(p.placeholder || '')}"${isRole ? ' list="lanes-datalist"' : ''}${p.required ? ' required' : ''}>
+        <input id="pb-p-${esc(p.name)}" data-pb-param="${esc(p.name)}" value="${esc(val)}" placeholder="${esc(p.placeholder || '')}"${isRole ? ' list="lanes-datalist"' : ''}${p.required ? ' required' : ''}>${chipsHtml}
       </div>`;
     }).join('');
-    let actionBtns = '';
-    if (getIsAdmin()) {
-      actionBtns = pb.builtin
-        ? `<button type="button" class="btn btn-sm" data-pb-dup="${esc(pb.id)}">Duplicate &amp; Customize</button>`
-        : `<button type="button" class="btn btn-sm" data-pb-edit="${esc(pb.id)}">Edit</button>
-           <button type="button" class="btn btn-sm" data-pb-dup="${esc(pb.id)}">Duplicate</button>
-           <button type="button" class="btn btn-sm btn-danger" data-pb-delete="${esc(pb.id)}">${confirmDeleteId === pb.id ? 'Confirm Delete' : 'Delete'}</button>`;
+    const btns = [];
+    if (!pb.builtin && pb.origin && pb.origin !== 'human' && !pb.approved_by && getIsHuman()) {
+      btns.push(`<button type="button" class="btn btn-sm btn-primary" data-pb-approve="${esc(pb.id)}">Approve AI Playbook</button>`);
+    }
+    if (canAuthorPlaybooks()) {
+      if (pb.builtin) btns.push(`<button type="button" class="btn btn-sm" data-pb-dup="${esc(pb.id)}">Duplicate &amp; Customize</button>`);
+      else {
+        btns.push(`<button type="button" class="btn btn-sm" data-pb-edit="${esc(pb.id)}">Edit</button>`);
+        btns.push(`<button type="button" class="btn btn-sm" data-pb-dup="${esc(pb.id)}">Duplicate</button>`);
+        if (getIsAdmin()) btns.push(`<button type="button" class="btn btn-sm btn-danger" data-pb-delete="${esc(pb.id)}">${confirmDeleteId === pb.id ? 'Confirm Delete' : 'Delete'}</button>`);
+      }
     }
     detail.innerHTML = `
       <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:0.5rem">
-        <div>
-          <strong style="font-size:0.96rem">${esc(pb.name)}</strong>
-          <div class="desc" id="pb-title-preview" style="font-size:0.8rem"></div>
-        </div>
-        <div style="display:flex;gap:0.35rem;flex-wrap:wrap">${actionBtns}</div>
+        <div><strong style="font-size:0.96rem">${esc(pb.name)}</strong><div class="desc" id="pb-title-preview" style="font-size:0.8rem"></div></div>
+        <div style="display:flex;gap:0.35rem;flex-wrap:wrap">${btns.join('')}</div>
       </div>
       ${paramFields ? `<div class="grid-2">${paramFields}</div>` : ''}
+      <div id="pb-preflight-box" class="pb-preflight" data-tone="ok"></div>
       <details class="eng-details">
         <summary>Optional overrides (department, urgency, repo, parent)</summary>
         <div class="grid-2 eng-details-body" style="margin-top:0.5rem">
-          <div class="field"><label for="pb-ov-role">Override Department</label><select id="pb-ov-role">${laneSelect('', { includeAllOption: true, allLabel: `Use default (${laneDisplayName(pb.default_role || 'general', getCurrentLanes())})` })}</select></div>
+          <div class="field"><label for="pb-ov-role">Override Department</label><select id="pb-ov-role">${laneSelect('', { includeAllOption: true, allLabel: `Smart default (${laneDisplayName(defLane, getCurrentLanes())})` })}</select></div>
           <div class="field"><label for="pb-ov-prio">Urgency</label><select id="pb-ov-prio"><option value="">Use default</option>${simpleOpts(PRIO_LABELS, '')}</select></div>
           <div class="field"><label for="pb-ov-repo">Override Repo</label><input id="pb-ov-repo" placeholder="${esc(pb.default_repo || 'optional')}"></div>
           <div class="field"><label for="pb-ov-parent">Attach to Parent ID</label><input id="pb-ov-parent" placeholder="optional task id"></div>
         </div>
       </details>
       <div style="display:grid;gap:0.35rem">
-        <strong style="font-size:0.78rem;color:var(--muted);text-transform:uppercase;letter-spacing:0.04em">Workflow Preview</strong>
+        <strong style="font-size:0.78rem;color:var(--muted);text-transform:uppercase;letter-spacing:0.04em">Step-by-Step Handoff Plan</strong>
         <div id="pb-dag-preview" class="pb-dag"></div>
-      </div>
-    `;
-    renderDagPreview();
-  }
-
-  function paramChipsHtml() {
-    const vars = (editor?.params || []).map((p) => p.name).filter(Boolean);
-    if (!vars.length) return '';
-    return `<div class="pb-var-chips"><span>Insert:</span>${vars.map((v) => `<button type="button" class="pb-var-chip" data-pbe-insert="{{${esc(v)}}}">{{${esc(v)}}}</button>`).join('')}</div>`;
-  }
-
-  function renderEditor() {
-    if (!builderBox || !editor) return;
-    const engOpen = getViewMode() === 'engineer';
-    const paramRows = editor.params.map((p, i) => `
-      <div class="pb-param-row">
-        <input type="text" data-pbe-param-lbl="${i}" value="${esc(p.label)}" placeholder="Field label (e.g. Client Name)" aria-label="Field label">
-        <input type="text" data-pbe-param-ph="${i}" value="${esc(p.placeholder)}" placeholder="Placeholder hint" aria-label="Placeholder">
-        <label class="pb-inline-chk"><input type="checkbox" data-pbe-param-req="${i}"${p.required ? ' checked' : ''}> Required</label>
-        <button type="button" class="btn btn-sm btn-danger" data-pbe-param-rm="${i}" aria-label="Remove field">×</button>
-      </div>`).join('') || '<p class="desc" style="margin:0">No fill-in fields yet (optional).</p>';
-
-    const stepCards = editor.steps.map((st, idx) => {
-      const otherChecks = editor.steps
-        .map((other, oi) => (oi === idx ? '' : `<label class="pb-dep-chk"><input type="checkbox" data-pbe-step-dep="${idx}" value="${esc(other.key)}"${st.depends_on_steps.includes(other.key) ? ' checked' : ''}> ${esc(oi + 1)}. ${esc(other.title || other.key)}</label>`))
-        .filter(Boolean).join('');
-      return `<div class="pb-step-card">
-        <div class="pb-step-card-head">
-          <span class="pill">Step ${idx + 1}</span>
-          <div style="display:flex;gap:0.3rem">
-            <button type="button" class="btn btn-sm" data-pbe-step-up="${idx}"${idx === 0 ? ' disabled' : ''} aria-label="Move step up">↑</button>
-            <button type="button" class="btn btn-sm" data-pbe-step-dn="${idx}"${idx === editor.steps.length - 1 ? ' disabled' : ''} aria-label="Move step down">↓</button>
-            <button type="button" class="btn btn-sm btn-danger" data-pbe-step-rm="${idx}" aria-label="Remove step">Remove</button>
-          </div>
-        </div>
-        <div class="field">
-          <label>Step Title *</label>
-          <input type="text" data-pbe-step-title="${idx}" value="${esc(st.title)}" placeholder="e.g. Draft options for {{subject}}" required>
-        </div>
-        <div class="grid-2">
-          <div class="field">
-            <label>Department</label>
-            <select data-pbe-step-role="${idx}">${laneSelect(st.role, { includeAllOption: true, allLabel: 'Use playbook default' })}</select>
-          </div>
-          <div class="field">
-            <label>Approval</label>
-            <select data-pbe-step-tier="${idx}">${simpleOpts(TIER_LABELS, st.tier)}</select>
-          </div>
-        </div>
-        ${otherChecks ? `<div class="field"><label>Runs after (optional)</label><div class="pb-dep-checks">${otherChecks}</div></div>` : ''}
-        <div class="field">
-          <label>Instructions (optional)</label>
-          <textarea rows="2" data-pbe-step-body="${idx}" placeholder="Guidance for the helper handling this step…">${esc(st.body)}</textarea>
-        </div>
-        <details class="eng-details"${engOpen ? ' open' : ''}>
-          <summary>Technical Options (step key, model, thinking)</summary>
-          <div class="pb-tech-grid">
-            <div class="field"><label>Step Key</label><input class="mono" data-pbe-step-key="${idx}" value="${esc(st.key)}"></div>
-            <div class="field"><label>Model Tier</label><select data-pbe-step-model="${idx}">${valOpts(MODEL_OPTS, st.model_tier)}</select></div>
-            <div class="field"><label>Thinking Level</label><select data-pbe-step-think="${idx}">${valOpts(THINK_OPTS, st.thinking_level)}</select></div>
-          </div>
-        </details>
       </div>`;
-    }).join('');
-
-    builderBox.innerHTML = `<form id="pb-builder-form" class="pb-editor">
-      <div class="pb-editor-sec">
-        <div class="grid-2">
-          <div class="field"><label for="pb-e-name">Playbook Name *</label><input id="pb-e-name" value="${esc(editor.name)}" required placeholder="e.g. Monthly Vendor Review"></div>
-          <div class="field"><label for="pb-e-id">Slug ID ${editor.mode === 'edit' ? '(locked)' : '*'}</label><input id="pb-e-id" class="mono" value="${esc(editor.id)}"${editor.mode === 'edit' ? ' readonly' : ''} required placeholder="e.g. monthly-vendor-review"></div>
-          <div class="field"><label for="pb-e-cat">Category</label><select id="pb-e-cat">${valOpts(CAT_OPTS, editor.category)}</select></div>
-          <div class="field"><label for="pb-e-role">Default Department</label><select id="pb-e-role">${laneSelect(editor.default_role, { showUnused: true })}</select></div>
-          <div class="field"><label for="pb-e-prio">Default Urgency</label><select id="pb-e-prio">${simpleOpts(PRIO_LABELS, editor.default_priority)}</select></div>
-          <div class="field"><label for="pb-e-tmpl">Parent Card Title</label><input id="pb-e-tmpl" value="${esc(editor.title_template)}" placeholder="e.g. Review: {{subject}}"></div>
-        </div>
-        <div class="field"><label for="pb-e-desc">Short Description</label><input id="pb-e-desc" value="${esc(editor.description)}" placeholder="What this workflow helps you accomplish"></div>
-        ${paramChipsHtml()}
-      </div>
-      <div class="pb-editor-sec">
-        <div class="pb-sec-head"><strong>Fill-In Fields</strong><button type="button" class="btn btn-sm" id="pbe-add-param">+ Add Field</button></div>
-        ${paramRows}
-      </div>
-      <div class="pb-editor-sec">
-        <div class="pb-sec-head"><strong>Steps (${editor.steps.length})</strong><button type="button" class="btn btn-sm" id="pbe-add-step">+ Add Step</button></div>
-        ${stepCards}
-      </div>
-      <div class="pb-editor-sec">
-        <label class="pb-inline-chk"><strong><input type="checkbox" id="pbe-has-synth"${editor.hasSynth ? ' checked' : ''}> Add a final wrap-up step after all steps finish</strong></label>
-        ${editor.hasSynth ? `<div class="grid-2" style="margin-top:0.4rem">
-          <div class="field"><label for="pbe-synth-title">Wrap-up Title</label><input id="pbe-synth-title" value="${esc(editor.synthesis.title)}" placeholder="Summary: {{subject}}"></div>
-          <div class="field"><label for="pbe-synth-role">Department</label><select id="pbe-synth-role">${laneSelect(editor.synthesis.role, { includeAllOption: true, allLabel: 'Use playbook default' })}</select></div>
-          <div class="field"><label for="pbe-synth-tier">Approval</label><select id="pbe-synth-tier">${simpleOpts(TIER_LABELS, editor.synthesis.tier)}</select></div>
-          ${engOpen ? `<div class="field"><label for="pbe-synth-model">Model / Thinking</label><div style="display:flex;gap:0.4rem"><select id="pbe-synth-model">${valOpts(MODEL_OPTS, editor.synthesis.model_tier)}</select><select id="pbe-synth-think">${valOpts(THINK_OPTS, editor.synthesis.thinking_level)}</select></div></div>` : ''}
-        </div>` : ''}
-      </div>
-      <div class="modal-foot" style="padding:0;border:0">
-        <span id="pb-b-status" class="mono" style="font-size:0.76rem;color:var(--danger)"></span>
-        <div style="display:flex;gap:0.45rem;flex-wrap:wrap">
-          <button type="button" class="btn" id="pbe-cancel">Cancel</button>
-          <button type="submit" class="btn btn-primary">${editor.mode === 'edit' ? 'Save Changes' : 'Create Playbook'}</button>
-        </div>
-      </div>
-    </form>`;
-    bindEditorEvents();
-  }
-
-  function bindEditorEvents() {
-    const form = $('pb-builder-form');
-    if (!form || !editor) return;
-    form.addEventListener('focusin', (e) => {
-      if (e.target.matches('input[type="text"], input:not([type]), textarea') && !e.target.readOnly) lastFocusInput = e.target;
-    });
-    $('pb-e-name')?.addEventListener('input', (e) => {
-      editor.name = e.target.value;
-      if (!editor.idTouched && editor.mode !== 'edit') {
-        editor.id = slugify(editor.name);
-        if ($('pb-e-id')) $('pb-e-id').value = editor.id;
-      }
-      if (!editor.titleTouched) {
-        const firstP = editor.params[0]?.name;
-        editor.title_template = firstP ? `${editor.name}: {{${firstP}}}` : editor.name;
-        if ($('pb-e-tmpl')) $('pb-e-tmpl').value = editor.title_template;
-      }
-    });
-    $('pb-e-id')?.addEventListener('input', (e) => { editor.id = e.target.value; editor.idTouched = true; });
-    $('pb-e-cat')?.addEventListener('change', (e) => { editor.category = e.target.value; });
-    $('pb-e-role')?.addEventListener('change', (e) => { editor.default_role = e.target.value; });
-    $('pb-e-prio')?.addEventListener('change', (e) => { editor.default_priority = Number(e.target.value); });
-    $('pb-e-tmpl')?.addEventListener('input', (e) => { editor.title_template = e.target.value; editor.titleTouched = true; });
-    $('pb-e-desc')?.addEventListener('input', (e) => { editor.description = e.target.value; });
-    $('pbe-has-synth')?.addEventListener('change', (e) => { editor.hasSynth = e.target.checked; renderEditor(); });
-    $('pbe-synth-title')?.addEventListener('input', (e) => { editor.synthesis.title = e.target.value; });
-    $('pbe-synth-role')?.addEventListener('change', (e) => { editor.synthesis.role = e.target.value; });
-    $('pbe-synth-tier')?.addEventListener('change', (e) => { editor.synthesis.tier = e.target.value; });
-    $('pbe-synth-model')?.addEventListener('change', (e) => { editor.synthesis.model_tier = e.target.value; });
-    $('pbe-synth-think')?.addEventListener('change', (e) => { editor.synthesis.thinking_level = e.target.value; });
-    $('pbe-cancel')?.addEventListener('click', showBrowseView);
-    $('pbe-add-param')?.addEventListener('click', () => {
-      editor.params.push({ name: `field_${editor.params.length + 1}`, label: '', placeholder: '', required: false, keyTouched: false });
-      renderEditor();
-    });
-    $('pbe-add-step')?.addEventListener('click', () => {
-      const n = editor.steps.length + 1;
-      editor.steps.push({ key: `step-${n}`, keyTouched: false, title: '', role: '', tier: 'notify', body: '', depends_on_steps: [], model_tier: 'auto', thinking_level: 'auto' });
-      renderEditor();
-    });
-    form.querySelectorAll('[data-pbe-insert]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const token = btn.dataset.pbeInsert;
-        const target = lastFocusInput && form.contains(lastFocusInput) ? lastFocusInput : $('pb-e-tmpl');
-        if (!target) return;
-        const start = target.selectionStart ?? target.value.length;
-        const end = target.selectionEnd ?? target.value.length;
-        target.value = target.value.slice(0, start) + token + target.value.slice(end);
-        target.focus();
-        target.dispatchEvent(new Event('input', { bubbles: true }));
-      });
-    });
-    form.querySelectorAll('[data-pbe-param-lbl]').forEach((el) => el.addEventListener('input', () => {
-      const p = editor.params[Number(el.dataset.pbeParamLbl)];
-      p.label = el.value;
-      if (!p.keyTouched) p.name = slugify(el.value, 'field').replace(/-/g, '_');
-    }));
-    form.querySelectorAll('[data-pbe-param-ph]').forEach((el) => el.addEventListener('input', () => { editor.params[Number(el.dataset.pbeParamPh)].placeholder = el.value; }));
-    form.querySelectorAll('[data-pbe-param-req]').forEach((el) => el.addEventListener('change', () => { editor.params[Number(el.dataset.pbeParamReq)].required = el.checked; }));
-    form.querySelectorAll('[data-pbe-param-rm]').forEach((el) => el.addEventListener('click', () => { editor.params.splice(Number(el.dataset.pbeParamRm), 1); renderEditor(); }));
-    form.querySelectorAll('[data-pbe-step-title]').forEach((el) => el.addEventListener('input', () => {
-      const st = editor.steps[Number(el.dataset.pbeStepTitle)];
-      st.title = el.value;
-      if (!st.keyTouched) st.key = slugify(el.value.replace(TEMPLATE_VAR_RE, ''), `step-${Number(el.dataset.pbeStepTitle) + 1}`);
-    }));
-    form.querySelectorAll('[data-pbe-step-key]').forEach((el) => el.addEventListener('input', () => {
-      const idx = Number(el.dataset.pbeStepKey);
-      const oldKey = editor.steps[idx].key;
-      const newKey = slugify(el.value, oldKey);
-      editor.steps[idx].key = newKey;
-      editor.steps[idx].keyTouched = true;
-      editor.steps.forEach((s) => { s.depends_on_steps = s.depends_on_steps.map((d) => (d === oldKey ? newKey : d)); });
-    }));
-    form.querySelectorAll('[data-pbe-step-role]').forEach((el) => el.addEventListener('change', () => { editor.steps[Number(el.dataset.pbeStepRole)].role = el.value; }));
-    form.querySelectorAll('[data-pbe-step-tier]').forEach((el) => el.addEventListener('change', () => { editor.steps[Number(el.dataset.pbeStepTier)].tier = el.value; }));
-    form.querySelectorAll('[data-pbe-step-body]').forEach((el) => el.addEventListener('input', () => { editor.steps[Number(el.dataset.pbeStepBody)].body = el.value; }));
-    form.querySelectorAll('[data-pbe-step-model]').forEach((el) => el.addEventListener('change', () => { editor.steps[Number(el.dataset.pbeStepModel)].model_tier = el.value; }));
-    form.querySelectorAll('[data-pbe-step-think]').forEach((el) => el.addEventListener('change', () => { editor.steps[Number(el.dataset.pbeStepThink)].thinking_level = el.value; }));
-    form.querySelectorAll('[data-pbe-step-dep]').forEach((el) => el.addEventListener('change', () => {
-      const st = editor.steps[Number(el.dataset.pbeStepDep)];
-      const dep = el.value;
-      st.depends_on_steps = el.checked ? [...new Set([...st.depends_on_steps, dep])] : st.depends_on_steps.filter((d) => d !== dep);
-    }));
-    form.querySelectorAll('[data-pbe-step-up]').forEach((el) => el.addEventListener('click', () => {
-      const i = Number(el.dataset.pbeStepUp);
-      if (i > 0) { [editor.steps[i - 1], editor.steps[i]] = [editor.steps[i], editor.steps[i - 1]]; renderEditor(); }
-    }));
-    form.querySelectorAll('[data-pbe-step-dn]').forEach((el) => el.addEventListener('click', () => {
-      const i = Number(el.dataset.pbeStepDn);
-      if (i < editor.steps.length - 1) { [editor.steps[i], editor.steps[i + 1]] = [editor.steps[i + 1], editor.steps[i]]; renderEditor(); }
-    }));
-    form.querySelectorAll('[data-pbe-step-rm]').forEach((el) => el.addEventListener('click', () => {
-      if (editor.steps.length <= 1) { showToast('At least one step is required.'); return; }
-      const idx = Number(el.dataset.pbeStepRm);
-      const removedKey = editor.steps[idx].key;
-      editor.steps.splice(idx, 1);
-      editor.steps.forEach((s) => { s.depends_on_steps = s.depends_on_steps.filter((d) => d !== removedKey); });
-      renderEditor();
-    }));
-
-    form.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const bStatus = $('pb-b-status');
-      if (bStatus) bStatus.textContent = '';
-      const cleanId = slugify(editor.id);
-      if (!editor.name.trim()) { if (bStatus) bStatus.textContent = 'Playbook name is required.'; return; }
-      if (!cleanId) { if (bStatus) bStatus.textContent = 'Valid slug ID is required.'; return; }
-      if (!editor.steps.length) { if (bStatus) bStatus.textContent = 'Add at least one step.'; return; }
-      const seenKeys = new Set();
-      const cleanSteps = [];
-      for (let i = 0; i < editor.steps.length; i++) {
-        const s = editor.steps[i];
-        const key = slugify(s.key || s.title, `step-${i + 1}`);
-        if (seenKeys.has(key)) { if (bStatus) bStatus.textContent = `Duplicate step key "${key}". Open Technical Options to rename it.`; return; }
-        seenKeys.add(key);
-        cleanSteps.push({
-          key, title: s.title.trim(), role: s.role || '', tier: s.tier || 'notify',
-          body: s.body.trim(), depends_on_steps: s.depends_on_steps.filter((d) => d !== key),
-          model_tier: s.model_tier || 'auto', thinking_level: s.thinking_level || 'auto',
-        });
-      }
-      if (hasCycle(cleanSteps)) { if (bStatus) bStatus.textContent = 'Steps cannot depend on each other in a loop.'; return; }
-      const payload = {
-        name: editor.name.trim(), category: editor.category, description: editor.description.trim(),
-        default_role: editor.default_role || 'general', default_priority: Number(editor.default_priority ?? 3),
-        title_template: editor.title_template.trim() || editor.name.trim(),
-        params: editor.params.filter((p) => p.label.trim() || p.name.trim()).map((p) => ({
-          name: slugify(p.name || p.label, 'field').replace(/-/g, '_'),
-          label: p.label.trim() || p.name, placeholder: p.placeholder.trim(), required: Boolean(p.required),
-        })),
-        steps: cleanSteps,
-        synthesis: editor.hasSynth ? {
-          title: editor.synthesis.title.trim() || 'Wrap up results', role: editor.synthesis.role || '',
-          tier: editor.synthesis.tier || 'notify', model_tier: editor.synthesis.model_tier || 'deep',
-          thinking_level: editor.synthesis.thinking_level || 'high',
-        } : null,
-      };
-      try {
-        const res = editor.mode === 'edit'
-          ? await api('PATCH', `/api/playbooks/${encodeURIComponent(cleanId)}`, payload)
-          : await api('POST', '/api/playbooks', { id: cleanId, ...payload });
-        selectedId = res.playbook?.id || cleanId;
-        showToast(editor.mode === 'edit' ? `Saved ${selectedId}` : `Created ${selectedId}`);
-        showBrowseView();
-        await loadPlaybooks();
-      } catch (err) {
-        if (bStatus) bStatus.textContent = err.message;
-      }
-    });
+    renderDagPreview();
   }
 
   async function loadPlaybooks() {
@@ -518,19 +316,89 @@ export function initPlaybooks(deps) {
     if (!playbooks.some((p) => p.id === selectedId)) selectedId = playbooks[0]?.id || '';
     renderGrid();
     renderDetail();
+    return playbooks;
   }
 
-  async function openPlaybooksDialog() {
+  async function openPlaybooksDialog(preselectId = '', startMode = '') {
     if (!dlg) return;
     if (statusEl) statusEl.textContent = '';
     confirmDeleteId = '';
+    if (preselectId) selectedId = preselectId;
     showBrowseView();
-    if (grid) grid.innerHTML = '<p class="desc" style="margin:0">Loading playbooks…</p>';
-    dlg.showModal();
-    try { await loadPlaybooks(); } catch (err) { if (grid) grid.innerHTML = `<p style="color:var(--danger);margin:0">${esc(err.message)}</p>`; }
+    if (!dlg.open) dlg.showModal();
+    try {
+      await loadPlaybooks();
+      if (startMode === 'create') showEditorView('create');
+    } catch (err) {
+      if (grid) grid.innerHTML = `<p style="color:var(--danger);margin:0">${esc(err.message)}</p>`;
+    }
   }
 
-  $('btn-playbooks')?.addEventListener('click', openPlaybooksDialog);
+  function buildLeadPlaybookPrompt() {
+    return 'Connect to my Agent Board MCP tools: first call board_lead_context to see our active departments, helpers, and 5-tier oversight rules (notify, pair, review, gate). Then interview me in 2 short questions and save a custom reusable workflow for me using board_playbook_save.';
+  }
+
+  function renderInlineShowcase() {
+    const panelWrap = $('playbooks-inline-host');
+    const focusWrap = $('focus-playbooks-host');
+    const list = playbooks;
+    if (focusWrap) {
+      const isOwner = getViewMode() === 'owner';
+      const rankPb = (p) => (p.id === 'first-handoff' ? 0 : (isOwner && p.category !== 'engineering' ? 1 : 2));
+      const picks = [...list].sort((a, b) => rankPb(a) - rankPb(b)).slice(0, 4);
+      focusWrap.innerHTML = picks.map((pb) => `
+        <button type="button" class="focus-pb-tile" data-open-pb="${esc(pb.id)}">
+          <div style="display:flex;justify-content:space-between;gap:0.35rem;inline-size:100%">
+            <span class="pill">${esc(pb.category)}</span>
+            <span class="pill">${(pb.steps?.length || 0) + (pb.synthesis ? 1 : 0)} steps</span>
+          </div>
+          <strong>${esc(pb.name)}</strong>
+          <span>${esc(pb.description || '')}</span>
+        </button>`).join('');
+    }
+    if (!panelWrap) return;
+    const shown = filteredPlaybooks();
+    panelWrap.innerHTML = `
+      <div class="pb-lead-callout">
+        <div>
+          <strong>Want your AI Lead to design a custom Playbook for you?</strong>
+          <div class="desc">Claude Duet, Antigravity, ChatGPT, or Cursor can inspect your departments and save a custom workflow directly via <code>board_playbook_save</code>.</div>
+        </div>
+        <div style="display:flex;gap:0.4rem;flex-wrap:wrap">
+          <button type="button" class="btn btn-sm btn-primary" data-copy-lead-pb="1">Copy Prompt for My Lead AI</button>
+          ${canAuthorPlaybooks() ? '<button type="button" class="btn btn-sm" data-new-pb-inline="1">+ Build Manually</button>' : ''}
+        </div>
+      </div>
+      <div class="chip-group" role="group" aria-label="Filter playbooks by category">
+        ${[['all', 'All Playbooks'], ['business', 'Business & Research'], ['engineering', 'Engineering'], ['custom', 'Custom']].map(([k, lbl]) =>
+          `<button type="button" class="chip" data-pb-cat="${k}" aria-pressed="${catFilter === k}">${lbl}</button>`
+        ).join('')}
+      </div>
+      <div class="pb-grid">${shown.map((pb) => `
+        <button type="button" class="pb-card" data-open-pb="${esc(pb.id)}">
+          <div class="pb-card-head">
+            <span class="pill">${esc(pb.category || 'general')}</span>
+            <span class="pill">${(pb.steps?.length || 0) + (pb.synthesis ? 1 : 0)} steps${pb.builtin ? '' : ' · custom'}</span>
+          </div>
+          <span class="pb-card-title">${esc(pb.name)}</span>
+          <p class="pb-card-desc">${esc(pb.description || '')}</p>
+          ${renderStepFlowPills(pb)}
+        </button>`).join('') || '<p class="desc">No playbooks in this filter yet.</p>'}</div>`;
+  }
+
+  document.addEventListener('click', async (e) => {
+    const openBtn = e.target.closest('[data-open-pb]');
+    if (openBtn) { openPlaybooksDialog(openBtn.dataset.openPb); return; }
+    const catBtn = e.target.closest('[data-pb-cat]');
+    if (catBtn) { catFilter = catBtn.dataset.pbCat; renderGrid(); renderInlineShowcase(); return; }
+    if (e.target.closest('[data-new-pb-inline]')) { openPlaybooksDialog('', 'create'); return; }
+    if (e.target.closest('[data-copy-lead-pb]')) {
+      const txt = buildLeadPlaybookPrompt();
+      try { await navigator.clipboard.writeText(txt); showToast('Copied prompt — paste into your Lead AI'); } catch (_) { showToast(txt); }
+    }
+  });
+
+  $('btn-playbooks')?.addEventListener('click', () => openPlaybooksDialog());
   $('pb-toggle-builder')?.addEventListener('click', () => showEditorView('create'));
   backBtn?.addEventListener('click', showBrowseView);
 
@@ -546,6 +414,22 @@ export function initPlaybooks(deps) {
   detail?.addEventListener('input', renderDagPreview);
   detail?.addEventListener('change', renderDagPreview);
   detail?.addEventListener('click', async (e) => {
+    const fillBtn = e.target.closest('[data-pb-fill-req]');
+    if (fillBtn) {
+      const inp = $('pb-p-request');
+      if (inp) { inp.value = fillBtn.dataset.pbFillReq; renderDagPreview(); inp.focus(); }
+      return;
+    }
+    const appBtn = e.target.closest('[data-pb-approve]');
+    if (appBtn) {
+      try {
+        await api('POST', `/api/playbooks/${encodeURIComponent(appBtn.dataset.pbApprove)}/approve`, {});
+        showToast('Approved custom playbook');
+        await loadPlaybooks();
+        renderInlineShowcase();
+      } catch (err) { if (statusEl) statusEl.textContent = err.message; }
+      return;
+    }
     const editBtn = e.target.closest('[data-pb-edit]');
     if (editBtn) { showEditorView('edit', playbooks.find((p) => p.id === editBtn.dataset.pbEdit)); return; }
     const dupBtn = e.target.closest('[data-pb-dup]');
@@ -559,6 +443,7 @@ export function initPlaybooks(deps) {
       confirmDeleteId = '';
       showToast(`Deleted playbook ${pid}`);
       await loadPlaybooks();
+      renderInlineShowcase();
     } catch (err) { if (statusEl) statusEl.textContent = err.message; }
   });
 
@@ -570,23 +455,21 @@ export function initPlaybooks(deps) {
     try {
       const params = {};
       detail?.querySelectorAll('[data-pb-param]').forEach((el) => { if (el.value.trim()) params[el.dataset.pbParam] = el.value.trim(); });
-      const body = { params };
-      const ovRole = $('pb-ov-role')?.value.trim();
+      const body = { params, role: $('pb-ov-role')?.value.trim() || smartDefaultLane(pb) };
       const ovPrio = $('pb-ov-prio')?.value.trim();
       const ovRepo = $('pb-ov-repo')?.value.trim();
       const ovParent = $('pb-ov-parent')?.value.trim();
-      if (ovRole) body.role = ovRole;
       if (ovPrio !== '') body.priority = Number(ovPrio);
       if (ovRepo) body.repo = ovRepo;
       if (ovParent) body.parent_id = ovParent;
       const res = await api('POST', `/api/playbooks/${encodeURIComponent(pb.id)}/launch`, body);
       dlg.close();
       const count = (res.children || []).length + (res.synthesis ? 1 : 0);
-      showToast(`Launched ${pb.name} (${count} card${count === 1 ? '' : 's'})`);
+      showToast(`Started ${pb.name} (${count} linked step${count === 1 ? '' : 's'})`);
       await refreshAll();
       if (res.parent_id && openTaskDetail) await openTaskDetail(res.parent_id);
     } catch (err) { if (statusEl) statusEl.textContent = err.message; }
   });
 
-  return { openPlaybooksDialog };
+  return { openPlaybooksDialog, loadPlaybooks, renderInlineShowcase, getPlaybooks: () => playbooks };
 }

@@ -264,7 +264,7 @@ export function initByok({
   }
 
   function openByokSection(providerId = '') {
-    switchTab('setup');
+    switchTab('byok');
     if (providerId && providers.some((p) => p.id === providerId)) {
       selectedProviderId = providerId;
     }
@@ -272,7 +272,6 @@ export function initByok({
     if ($('byok-details')) $('byok-details').open = true;
     if ($('byok-provider')) $('byok-provider').value = selectedProviderId;
     applyProviderDefaults(selectedProviderId);
-    $('byok-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
 
   return { renderByokCard, openByokSection };

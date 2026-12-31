@@ -25,13 +25,7 @@ Provenance:
 
 from __future__ import annotations
 
-import argparse
-import hashlib
-import json
-import os
-import socket
-import threading
-import time
+import argparse, hashlib, json, os, socket, threading, time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -40,14 +34,9 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from board import __version__, admin_cards as admin_cards_mod, auth_guards, installs as installs_mod, profiles as profiles_mod
 from board.admin_routes import handle_admin_route
+from board.discovery import DEFAULT_DISCOVERY_PORT, DiscoveryBeacon, EnrollmentManager, is_private_client
 from board.install_routes import handle_install_route
 from board.worker_auth import handle_worker_auth_route; from board.sessions import handle_session_route
-from board.discovery import (
-    DEFAULT_DISCOVERY_PORT,
-    DiscoveryBeacon,
-    EnrollmentManager,
-    is_private_client,
-)
 from board.mcp import (
     handle_mcp_jsonrpc, handle_oauth_authorize_post, handle_oauth_token_post, oauth_authorization_server,
     oauth_protected_resource, register_oauth_client, render_consent_html, resolve_mcp_identity,
@@ -79,7 +68,11 @@ STATIC_WEB_ASSETS: Dict[str, tuple[str, str]] = {
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/app.css": ("app.css", "text/css; charset=utf-8"),
     "/playbooks.css": ("playbooks.css", "text/css; charset=utf-8"),
+    "/focus.css": ("focus.css", "text/css; charset=utf-8"),
+    "/workflow.css": ("workflow.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "application/javascript; charset=utf-8"),
+    "/decision-modal.js": ("decision-modal.js", "application/javascript; charset=utf-8"),
+    "/playbook-editor.js": ("playbook-editor.js", "application/javascript; charset=utf-8"),
     "/ui-utils.js": ("ui-utils.js", "application/javascript; charset=utf-8"),
     "/workers-ui.js": ("workers-ui.js", "application/javascript; charset=utf-8"),
     "/tokens-ui.js": ("tokens-ui.js", "application/javascript; charset=utf-8"),
@@ -588,17 +581,11 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 raise BoardError(f"Token not authorized to create synthesis task in role '{syn_r}'.", 403)
         prio = _parse_int(body["priority"], "priority") if "priority" in body and body["priority"] not in (None, "") else 3
         res = self.server.store.spawn_swarm(
-            parent_id=pid,
-            title=str(body.get("title") or ""),
-            body=str(body.get("body") or ""),
-            role=parent_role,
-            priority=prio,
-            repo=str(body.get("repo") or ""),
-            workspace=str(body.get("workspace") or ""),
-            subtasks=subtasks,
-            synthesis=synthesis,
+            parent_id=pid, title=str(body.get("title") or ""), body=str(body.get("body") or ""),
+            role=parent_role, priority=prio, repo=str(body.get("repo") or ""),
+            workspace=str(body.get("workspace") or ""), subtasks=subtasks, synthesis=synthesis,
             created_by=str(body.get("created_by") or author),
-            origin=profiles_mod.origin_from_identity(ident),
+            origin=profiles_mod.origin_from_identity(ident), identity=ident,
         )
         self._send_json(HTTPStatus.CREATED, res)
 
@@ -793,25 +780,17 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                     raise BoardError(f"Token not authorized to create tasks in role '{role}'.", 403)
                 auth_guards.assert_bound_worker_id(ident, body.get("worker_id"))
                 priority = _parse_int(body["priority"], "priority") if "priority" in body else 1
+                tier_exp = "tier" in body and body.get("tier") not in (None, "")
                 task = self.server.store.create_task(
-                    title=str(body.get("title") or ""),
-                    body=str(body.get("body") or ""),
-                    role=role,
-                    tier=str(body.get("tier") or "notify"),
-                    priority=priority,
-                    repo=str(body.get("repo") or ""),
-                    acceptance=str(body.get("acceptance") or ""),
-                    created_by=str(body.get("created_by") or author),
-                    assigned_harness=str(body.get("assigned_harness") or ""),
-                    assigned_worker=str(body.get("assigned_worker") or ""),
-                    reviewer_type=str(body.get("reviewer_type") or ""),
-                    depends_on=body.get("depends_on"),
+                    title=str(body.get("title") or ""), body=str(body.get("body") or ""), role=role,
+                    tier=str(body.get("tier") or "notify"), priority=priority, repo=str(body.get("repo") or ""),
+                    acceptance=str(body.get("acceptance") or ""), created_by=str(body.get("created_by") or author),
+                    assigned_harness=str(body.get("assigned_harness") or ""), assigned_worker=str(body.get("assigned_worker") or ""),
+                    reviewer_type=str(body.get("reviewer_type") or ""), depends_on=body.get("depends_on"),
                     parent_id=str(body["parent_id"]) if body.get("parent_id") is not None else None,
-                    model_tier=str(body.get("model_tier") or "auto"),
-                    thinking_level=str(body.get("thinking_level") or "auto"),
-                    branch_name=str(body.get("branch_name") or ""),
-                    workspace=str(body.get("workspace") or ""),
-                    remote_ref=str(body.get("remote_ref") or ""),
+                    model_tier=str(body.get("model_tier") or "auto"), thinking_level=str(body.get("thinking_level") or "auto"),
+                    branch_name=str(body.get("branch_name") or ""), workspace=str(body.get("workspace") or ""),
+                    remote_ref=str(body.get("remote_ref") or ""), identity=ident, tier_explicit=tier_exp,
                     **admin_cards_mod.extract_create_task_kwargs(body, ident),
                 )
                 self._send_json(HTTPStatus.CREATED, {"task": task, "warnings": task.get("warnings", [])})
@@ -888,30 +867,21 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                         )
                     elif verb == "handoff":
                         res = self.server.store.handoff_task(
-                            task_id=task_id,
-                            author=author,
-                            harness=harness,
-                            observation=str(body.get("observation") or ""),
-                            conclusion=str(body.get("conclusion") or ""),
-                            logic_chain=str(body.get("logic_chain") or ""),
-                            caveats=str(body.get("caveats") or ""),
-                            verification_method=str(body.get("verification_method") or ""),
-                            artifacts=str(body.get("artifacts") or ""),
-                            run_id=run_id,
-                            principal=str(ident.get("prefix") or ""),
-                            deliverables=body.get("deliverables"),
-                            next_human_action=str(body.get("next_human_action") or ""),
+                            task_id=task_id, author=author, harness=harness,
+                            observation=str(body.get("observation") or ""), conclusion=str(body.get("conclusion") or ""),
+                            logic_chain=str(body.get("logic_chain") or ""), caveats=str(body.get("caveats") or ""),
+                            verification_method=str(body.get("verification_method") or ""), artifacts=str(body.get("artifacts") or ""),
+                            run_id=run_id, principal=str(ident.get("prefix") or ""),
+                            deliverables=body.get("deliverables"), next_human_action=str(body.get("next_human_action") or ""),
+                            evidence=body.get("evidence"),
                         )
                     elif verb == "review":
                         res = self.server.store.review_task(
-                            task_id,
-                            reviewer=author,
-                            verdict=str(body.get("verdict") or ""),
+                            task_id, reviewer=author, verdict=str(body.get("verdict") or ""),
                             notes=str(body.get("notes") or ""),
                             worker_id=auth_guards.assert_bound_worker_id(ident, body.get("worker_id"), default=author),
-                            harness=harness,
-                            principal=str(ident.get("prefix") or ""),
-                            run_id=run_id,
+                            harness=harness, principal=str(ident.get("prefix") or ""),
+                            run_id=run_id, reviewed_sha=str(body.get("reviewed_sha") or ""),
                         )
                     elif verb == "complete":
                         res = self.server.store.complete_task(
@@ -1348,11 +1318,11 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 return
             if (path.startswith("/api/runs/") or (path.startswith("/api/tasks/") and "/runs/" in path)) and handle_session_route(self, "PATCH", path, {}, ident):
                 return
+            if path.startswith("/api/playbooks") and handle_playbook_route(self, "PATCH", path, {}, ident):
+                return
             if not self._require_admin(ident):
                 return
             if path.startswith("/api/notifications") and handle_notification_route(self, "PATCH", path, {}, ident):
-                return
-            if path.startswith("/api/playbooks") and handle_playbook_route(self, "PATCH", path, {}, ident):
                 return
             if path.startswith("/api/federation") and handle_federation_route(self, "PATCH", path, {}, ident):
                 return
@@ -1369,7 +1339,13 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
         path = parsed.path
         try:
             ident = self._require_auth(allow_local_ui=True)
-            if not ident or not self._require_admin(ident):
+            if not ident:
+                return
+            if self._refuse_advisor_write(ident, path):
+                return
+            if path.startswith("/api/playbooks") and handle_playbook_route(self, "DELETE", path, {}, ident):
+                return
+            if not self._require_admin(ident):
                 return
             parts = path.strip("/").split("/")
             if handle_admin_route(self, "DELETE", path, {}, ident):
@@ -1386,8 +1362,6 @@ class BoardHTTPHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, res)
                 return
             if path.startswith("/api/notifications") and handle_notification_route(self, "DELETE", path, {}, ident):
-                return
-            if path.startswith("/api/playbooks") and handle_playbook_route(self, "DELETE", path, {}, ident):
                 return
             if path.startswith("/api/federation") and handle_federation_route(self, "DELETE", path, {}, ident):
                 return

@@ -118,6 +118,9 @@ WORKER_USE_WORKTREE="${WORKER_USE_WORKTREE:-0}"
 CARD_WORK_DIR=""
 WT_BRANCH=""
 WT_BASE_SHA=""
+REVIEW_HEAD_SHA=""
+REVIEW_BASE_SHA=""
+REVIEW_PATCH_FILE=""
 MIN_MEM_MB="${MIN_MEM_MB:-512}"
 HEARTBEAT_SEC="${HEARTBEAT_SEC:-240}"
 WORKER_MAX_CARDS_PER_RUN="${WORKER_MAX_CARDS_PER_RUN:-1}"
@@ -265,53 +268,109 @@ while (( CARDS_PROCESSED < WORKER_MAX_CARDS_PER_RUN )); do
   # 3. Atomic claim
   CLAIM_JSON="$(run_board_cli_json --json next --roles "$CLAIM_ROLES" --harness "$WORKER_HARNESS" --worker-id "$WORKER_ID" --supports-install-v1 ${REVIEW_FLAG[@]+"${REVIEW_FLAG[@]}"})"
   CARD_ID=""
+  CARD_BODY=""
+  CARD_ACCEPTANCE=""
+  EXTRA_UNTRUSTED_CONTEXT=""
+  REVIEW_HEAD_SHA=""
+  REVIEW_BASE_SHA=""
+  REVIEW_PATCH_FILE=""
+  CARD_UNVERIFIABLE_HANDOFF="0"
   CARD_ADMIN_GRANTED="0"
   CARD_ADMIN_POLICY_SOURCE="none"
   eval "$("$PYTHON_BIN" -c '
-import json, shlex, sys
+import json, os, shlex, sys, tempfile
+log_dir = sys.argv[1] if len(sys.argv) > 1 else ""
 try:
     d = json.loads(sys.stdin.read() or "{}")
 except Exception:
     d = {}
+ctx = d.get("claim_context") if isinstance(d.get("claim_context"), dict) else {}
+claim_kind = str(d.get("claim_kind") or ctx.get("claim_kind") or "build")
+lh = ctx.get("latest_handoff") if isinstance(ctx.get("latest_handoff"), dict) else {}
+ev = lh.get("evidence") if isinstance(lh.get("evidence"), dict) else {}
 lines = []
-ups = d.get("upstream_handoffs") or []
+ups = ctx.get("upstream_outputs") or d.get("upstream_outputs") or d.get("upstream_handoffs") or []
 if ups:
-    lines.append("Upstream handoffs from completed dependencies:")
+    lines.append("Upstream dependency outputs:")
     for u in ups:
-        lines.append("- " + str(u.get("task_id", "")) + " (" + str(u.get("title", "")) + "): " + str(u.get("conclusion", "")))
+        sk = (" [step=" + str(u.get("step_key")) + "]") if u.get("step_key") else ""
+        lines.append("- " + str(u.get("task_id", "")) + sk + " (" + str(u.get("title", "")) + "): " + str(u.get("conclusion", "")))
+        if u.get("verification_method"):
+            lines.append("  Verification: " + str(u.get("verification_method")))
+        if u.get("caveats"):
+            lines.append("  Caveats: " + str(u.get("caveats")))
+        if u.get("branch_name") or u.get("head_sha"):
+            lines.append(("  Git: branch=" + str(u.get("branch_name", "")) + " sha=" + str(u.get("head_sha", ""))).rstrip())
         if u.get("artifacts"):
             lines.append("  Artifacts: " + str(u.get("artifacts")))
-des = d.get("dead_ends") or []
+des = ctx.get("dead_ends") or d.get("dead_ends") or []
 if des:
     lines.append("Known dead ends (DO NOT repeat these approaches):")
     for de in des:
         lines.append("- " + str(de.get("approach", "")) + " -- failed because: " + str(de.get("why_failed", "")))
+prn = ctx.get("prior_review_notes") or ""
+if isinstance(prn, list):
+    prn = "\n".join(str(x) for x in prn if str(x).strip())
+if str(prn).strip():
+    lines.append("Prior reviewer feedback (address every point):\n" + str(prn).strip())
+unverifiable = bool(ctx.get("unverifiable_code_handoff"))
+if claim_kind == "review":
+    if lh:
+        lines.append("Builder handoff under review:")
+        if lh.get("conclusion"): lines.append("- Conclusion: " + str(lh["conclusion"]))
+        if lh.get("observation"): lines.append("- Observation: " + str(lh["observation"]))
+        if lh.get("verification_method"): lines.append("- Verification: " + str(lh["verification_method"]))
+        if lh.get("caveats"): lines.append("- Caveats: " + str(lh["caveats"]))
+        if lh.get("artifacts"): lines.append("- Artifacts: " + str(lh["artifacts"]))
+        if ev.get("head_sha") or ev.get("branch_name"):
+            lines.append("- Git proof: branch=" + str(ev.get("branch_name", "")) + " base=" + str(ev.get("base_sha", "")) + " head=" + str(ev.get("head_sha", "")))
+        if ev.get("changed_files"):
+            lines.append("- Changed files: " + ", ".join(str(x) for x in ev["changed_files"][:30]))
+        if ev.get("diff_stat"):
+            lines.append("- Diff stat:\n" + str(ev["diff_stat"]))
+    if unverifiable:
+        lines.append("WARNING [UNVERIFIABLE_CODE_HANDOFF]: Repo card has no head_sha, no patch_snapshot, and no PR/URL deliverable. Request --changes or --release rather than guessing.")
+cid = str(d.get("id") or "")
+patch_file = ""
+if cid and claim_kind == "review" and log_dir and os.path.isdir(log_dir):
+    ps = str(ev.get("patch_snapshot") or "")
+    if ps.strip() and not bool(ev.get("patch_truncated", False)):
+        fd, patch_file = tempfile.mkstemp(prefix=f".rev_patch_{cid}_", suffix=".patch", dir=log_dir)
+        with os.fdopen(fd, "w", encoding="utf-8") as pf:
+            pf.write(ps if ps.endswith("\n") else ps + "\n")
 mt = d.get("model_tier") or ""
 tl = d.get("thinking_level") or ""
 fields = {
-    "CARD_ID": d.get("id") or "",
+    "CARD_ID": cid,
     "RUN_ID": d.get("run_id") or "",
     "CARD_TITLE": d.get("title") or "",
+    "CARD_BODY": ctx.get("body") if "body" in ctx else (d.get("body") or ""),
+    "CARD_ACCEPTANCE": ctx.get("acceptance") if "acceptance" in ctx else (d.get("acceptance") or ""),
     "CARD_ROLE": d.get("role") or "general",
     "CARD_PRIORITY": d.get("priority") if d.get("priority") is not None else 1,
     "CARD_TIER": d.get("tier") or "notify",
-    "CLAIM_KIND": d.get("claim_kind") or "build",
+    "CLAIM_KIND": claim_kind,
     "CARD_BUILDER": d.get("builder_worker") or "",
     "CARD_ROUND": int(d.get("review_round") or 0),
-    "CARD_BRANCH": d.get("branch") or "",
+    "CARD_BRANCH": d.get("branch_name") or d.get("branch") or ev.get("branch_name") or "",
     "CARD_PARENT_ID": d.get("parent_id") or "",
     "CARD_MODEL_TIER": mt,
     "CARD_THINKING_LEVEL": tl,
     "EFFECTIVE_MODEL_TIER": d.get("effective_model_tier") or (mt if mt in ("fast", "standard", "deep") else ""),
     "EFFECTIVE_THINKING_LEVEL": d.get("effective_thinking_level") or (tl if tl in ("low", "medium", "high") else ""),
     "CARD_HAS_INSTALL": "1" if (d.get("install_request") or d.get("install_request_json")) else "0",
-    "CARD_ADMIN_GRANTED": "1" if (d.get("admin_granted") is True and (d.get("claim_kind") or "build") != "review") else "0",
+    "CARD_ADMIN_GRANTED": "1" if (d.get("admin_granted") is True and claim_kind != "review") else "0",
     "CARD_ADMIN_POLICY_SOURCE": d.get("admin_policy_source") or "none",
-    "EXTRA_CONTEXT": "\n".join(lines),
+    "REVIEW_HEAD_SHA": (ev.get("head_sha") or "") if claim_kind == "review" else "",
+    "REVIEW_BASE_SHA": (ev.get("base_sha") or "") if claim_kind == "review" else "",
+    "REVIEW_PATCH_FILE": patch_file,
+    "CARD_UNVERIFIABLE_HANDOFF": "1" if unverifiable else "0",
+    "EXTRA_UNTRUSTED_CONTEXT": "\n".join(lines),
 }
 for k, v in fields.items():
     print(k + "=" + shlex.quote(str(v)))
-' <<< "$CLAIM_JSON" 2>/dev/null || true)"
+' "$LOG_DIR" <<< "$CLAIM_JSON" 2>/dev/null || true)"
+  export CLAIM_KIND CARD_BODY CARD_ACCEPTANCE EXTRA_UNTRUSTED_CONTEXT REVIEW_HEAD_SHA REVIEW_BASE_SHA REVIEW_PATCH_FILE CARD_UNVERIFIABLE_HANDOFF
   if [[ -z "$CARD_ID" ]]; then
     exit 0
   fi

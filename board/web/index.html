@@ -1,11 +1,4 @@
 <!doctype html>
-<!--
-  Provenance:
-  - Assistant Involvement: Created with Google Antigravity Assistant
-  - Timestamp: 2026-12-05T18:55:00Z
-  - Origin Host: workstation
-  - Conversation ID: 8e542eca-25e2-4fe4-90ca-84ae01523612
--->
 <html lang="en">
 <head>
   <meta charset="utf-8">
@@ -17,29 +10,36 @@
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" type="image/svg+xml" href="/icon.svg">
   <link rel="apple-touch-icon" href="/icon-192.png">
-  <title>Agent Board — Multi-Agent Kanban &amp; Worker Monitor</title>
+  <title>Agent Board — Calm Cross-Agent Collaboration</title>
   <link rel="stylesheet" href="/app.css">
   <link rel="stylesheet" href="/playbooks.css">
   <link rel="stylesheet" href="/onboarding.css">
   <link rel="stylesheet" href="/cards.css">
+  <link rel="stylesheet" href="/focus.css">
+  <link rel="stylesheet" href="/workflow.css">
 </head>
 <body>
   <div class="shell">
     <header class="topbar">
-      <div class="brand">
-        <h1>Agent Board</h1>
-        <p id="subtitle">Your Shared Desk for AI Helpers — You Stay in Charge</p>
+      <div class="topbar-head">
+        <div class="brand">
+          <h1>Agent Board</h1>
+          <p id="subtitle">Talk to One Lead AI — Your Whole Team Collaborates</p>
+        </div>
+        <div class="topbar-utils">
+          <button type="button" id="update-pill" class="pill" data-tone="warn" hidden title="See what's new and how to update"></button>
+          <button type="button" class="chip" id="btn-view-mode" title="Switch between Business Owner and Engineer view">Owner View</button>
+          <button type="button" class="btn btn-sm" id="btn-install-pwa" hidden title="Install Agent Board as an app">Install App</button>
+          <button type="button" class="btn btn-sm" id="btn-help" title="Documentation &amp; shortcuts (?)">? Docs</button>
+          <button type="button" class="btn btn-sm" id="btn-signout" hidden title="Clear stored token from this browser">Sign out</button>
+          <button type="button" class="btn btn-sm" id="btn-refresh" title="Refresh now (r)">↻</button>
+        </div>
       </div>
-      <button type="button" id="update-pill" class="pill" data-tone="warn" hidden title="See what's new and how to update"></button>
       <nav class="tabs" role="tablist" aria-label="Main views">
-        <button type="button" class="tab-btn" role="tab" data-tab="board" aria-selected="true">Board</button>
-        <button type="button" class="tab-btn" role="tab" data-tab="workers" aria-selected="false">Workers<span id="pending-tab-badge" class="pill" data-tone="warn" hidden style="margin-inline-start:0.35rem;padding:0.02rem 0.4rem;font-size:0.66rem"></span></button>
-        <button type="button" class="tab-btn" role="tab" data-tab="setup" aria-selected="false">Setup &amp; DNS</button>
-        <button type="button" class="chip" id="btn-view-mode" title="Switch between Business Owner and Engineer view">Owner View</button>
-        <button type="button" class="btn" id="btn-install-pwa" hidden title="Install Agent Board as an app">Install App</button>
-        <button type="button" class="btn" id="btn-help" title="Documentation &amp; shortcuts (?)">? Docs</button>
-        <button type="button" class="btn" id="btn-signout" hidden title="Clear stored token from this browser">Sign out</button>
-        <button type="button" class="btn" id="btn-refresh" title="Refresh now (r)">↻</button>
+        <button type="button" class="tab-btn" role="tab" data-tab="focus" aria-selected="true">Focus<span id="focus-tab-badge" class="pill tab-badge" data-tone="pair" hidden></span></button>
+        <button type="button" class="tab-btn" role="tab" data-tab="playbooks" aria-selected="false">Playbooks</button>
+        <button type="button" class="tab-btn" role="tab" data-tab="board" aria-selected="false">All Work</button>
+        <button type="button" class="tab-btn" role="tab" data-tab="workers" aria-selected="false">Team &amp; Settings<span id="pending-tab-badge" class="pill tab-badge" data-tone="warn" hidden></span></button>
       </nav>
     </header>
 
@@ -62,24 +62,67 @@
       </form>
     </section>
 
-    <!-- TAB 1: KANBAN BOARD -->
-    <section id="panel-board" class="shell" style="gap:0.85rem">
+    <!-- VIEW 1: FOCUS (CALM OWNER DECISION COCKPIT) -->
+    <section id="panel-focus" class="focus-shell">
       <div class="demo-banner" id="demo-mode-banner" hidden></div>
+      <div class="welcome-box" id="welcome-box" hidden>
+        <div>
+          <strong>Welcome to Agent Board</strong>
+          <p style="margin:0.2rem 0 0;font-size:0.84rem;color:var(--muted)">Pick one Lead AI you love talking to—and connect background helpers to run research, drafts, and code while you only step in when a decision or final result needs you.</p>
+        </div>
+        <div class="toolbar">
+          <button type="button" class="btn btn-primary" id="btn-open-wizard">Set Up My Board (2 min)</button>
+          <button type="button" class="btn" id="btn-welcome-playbooks">&#9654; Browse Starter Playbooks</button>
+          <button type="button" class="btn" id="btn-seed-business">Preview Business Demo</button>
+          <button type="button" class="btn" id="btn-seed-demo">Sample Dev Board</button>
+          <button type="button" class="btn" id="btn-welcome-worker">Connect One Tool</button>
+          <button type="button" class="btn" id="btn-welcome-new-task">+ Single Task</button>
+        </div>
+      </div>
+      <div id="focus-readiness" class="focus-readiness" hidden></div>
       <section class="today" id="today-panel" aria-labelledby="today-title">
         <div class="today-head">
-          <h2 id="today-title">Today</h2>
-          <span class="desc" id="today-sub">What needs you, most important first.</span>
+          <h2 id="today-title">Focus</h2>
+          <span class="desc" id="today-sub">What needs your decision right now, most important first.</span>
           <span class="pill" id="advisor-pill" data-tone="pair" hidden title="This token reads every lane and can comment. It cannot change anything else.">Advisor · read-only</span>
           <div style="margin-inline-start:auto;display:inline-flex;gap:0.35rem;align-items:center">
-            <button type="button" class="chip" id="btn-today-federated" aria-pressed="false" hidden title="Aggregate Today across local and connected remote boards">All Boards</button>
+            <button type="button" class="chip" id="btn-today-federated" aria-pressed="false" hidden title="Aggregate Focus across local and connected remote boards">All Boards</button>
             <button type="button" class="chip" id="btn-today-more" hidden aria-expanded="false"></button>
           </div>
         </div>
         <ol class="today-list" id="today-list"></ol>
       </section>
+      <div id="focus-status-strip" class="focus-status-strip"></div>
+      <section class="card" id="focus-playbooks-card">
+        <div class="card-head">
+          <div>
+            <h2>Start a Multi-Step Playbook</h2>
+            <p class="desc">One click launches linked steps where earlier findings flow automatically into the next helper.</p>
+          </div>
+          <button type="button" class="btn btn-sm" id="btn-focus-all-playbooks">See All Playbooks &rarr;</button>
+        </div>
+        <div id="focus-playbooks-host" class="focus-pb-grid"></div>
+      </section>
+    </section>
+
+    <!-- VIEW 2: PLAYBOOKS WORKSPACE -->
+    <section id="panel-playbooks" class="focus-shell" hidden>
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Starter &amp; Custom Playbooks</h2>
+            <p class="desc">Reusable multi-agent workflows: helpers build and double-check automatically, then pause on finished results when you want the final say.</p>
+          </div>
+        </div>
+        <div id="playbooks-inline-host" style="display:grid;gap:0.8rem"></div>
+      </div>
+    </section>
+
+    <!-- VIEW 3: ALL WORK (BACKGROUND KANBAN) -->
+    <section id="panel-board" class="shell" style="gap:0.85rem" hidden>
       <div class="toolbar" id="board-toolbar">
         <button type="button" class="btn btn-primary" id="btn-new-task">+ New Task</button>
-        <button type="button" class="btn eng-only" id="btn-playbooks" title="Launch a reusable Swarm Playbook DAG template">&#9654; Playbooks</button>
+        <button type="button" class="btn" id="btn-playbooks" title="Launch a reusable Swarm Playbook DAG template">&#9654; Playbooks</button>
         <button type="button" class="btn eng-only" id="btn-new-swarm">+ Swarm</button>
         <button type="button" class="btn" id="btn-standup">Recap</button>
         <button type="button" class="chip" id="btn-toggle-archived" aria-pressed="false">Show Archived</button>
@@ -89,25 +132,22 @@
         <span class="pill" id="board-summary"></span>
         <span class="pill eng-only" id="archive-policy-pill" title="Configured via AGENT_BOARD_ARCHIVE_DAYS">Auto-archive: 7d</span>
         <button type="button" class="pill" id="btn-stale-sweep" data-tone="warn" hidden style="cursor:pointer" title="Inspect and sweep stale cards"></button>
-        <span class="desc eng-only" style="margin-inline-start:auto">Click any card to view handoffs, comments, or approve gate-tier tasks.</span>
-      </div>
-      <div class="welcome-box" id="welcome-box" hidden>
-        <div>
-          <strong>Welcome to Agent Board</strong>
-          <p style="margin:0.2rem 0 0;font-size:0.82rem;color:var(--muted)">Tell us which AI accounts you already have—we'll build real setup cards on your board so you learn by connecting your own team. Or preview a sample company first.</p>
-        </div>
-        <div class="toolbar">
-          <button type="button" class="btn btn-primary" id="btn-open-wizard">Set Up My Board (2 min)</button>
-          <button type="button" class="btn" id="btn-seed-business">Preview Business Demo</button>
-          <button type="button" class="btn" id="btn-seed-demo">Sample Dev Board</button>
-          <button type="button" class="btn" id="btn-welcome-worker">Connect One Tool</button>
-          <button type="button" class="btn" id="btn-welcome-new-task">+ Single Task</button>
-        </div>
       </div>
       <section id="initiatives-overview" class="init-overview" hidden aria-label="Active initiatives"></section>
       <div class="mobile-col-bar" id="mobile-col-bar" role="group" aria-label="Select Kanban column"></div>
       <div class="kanban" id="kanban-grid"></div>
     </section>
+
+    <!-- TEAM & SETTINGS SUB-NAVIGATION (ONE FOCUSED TAB AT A TIME) -->
+    <div id="settings-subnav" class="sp-stepbar" hidden role="tablist" aria-label="Team and settings sections">
+      <button type="button" class="sp-step-btn" role="tab" data-settings-sub="workers" aria-selected="true">AI Helpers</button>
+      <button type="button" class="sp-step-btn" role="tab" data-settings-sub="keys" aria-selected="false">People &amp; Keys</button>
+      <button type="button" class="sp-step-btn" role="tab" data-settings-sub="lanes" aria-selected="false">Departments</button>
+      <button type="button" class="sp-step-btn" role="tab" data-settings-sub="routines" aria-selected="false">Routines</button>
+      <button type="button" class="sp-step-btn" role="tab" data-settings-sub="setup" aria-selected="false">HTTPS &amp; Cloud</button>
+      <button type="button" class="sp-step-btn" role="tab" data-settings-sub="byok" aria-selected="false">BYOK &amp; Local</button>
+      <button type="button" class="sp-step-btn" role="tab" data-settings-sub="alerts" aria-selected="false">Phone Alerts</button>
+    </div>
 
     <!-- TAB 2: WORKERS MONITOR & CONFIG -->
     <section id="panel-workers" class="shell" style="gap:0.85rem" hidden>
@@ -136,7 +176,7 @@
         </div>
       </div>
 
-      <div class="card">
+      <div class="card" id="workers-main-card">
         <div class="card-head">
           <div>
             <h2>Your AI Team &amp; Helpers</h2>
@@ -358,7 +398,7 @@
       <div class="card" id="setup-status-card">
         <div class="card-head">
           <h2>Connection Status &amp; Quick Setup</h2>
-          <span class="pill" id="setup-https-pill" data-tone="warn">Checking…</span>
+          <span class="pill" id="setup-https-pill" data-tone="pair">Checking…</span>
         </div>
         <p class="setup-callout" id="setup-status-note">Checking how your board can be reached by phone and cloud assistants…</p>
         <div class="setup-status-grid">
@@ -370,7 +410,7 @@
         </div>
       </div>
 
-      <div class="card">
+      <div class="card" id="https-tunnel-card">
         <div class="card-head">
           <h2>1. Connect Phone &amp; Cloud Assistants (HTTPS Setup)</h2>
           <span class="pill" data-tone="ok">Private by default</span>
@@ -429,7 +469,7 @@
         </details>
       </div>
 
-      <div class="card">
+      <div class="card" id="https-mcp-card">
         <div class="card-head">
           <h2>2. AI Connector Details (<code>/mcp</code>)</h2>
         </div>
@@ -449,7 +489,7 @@
 
     <footer class="brand-foot">
       Agent Board • Created by <strong>JLC</strong> (<a href="https://johnnylehane.com" target="_blank" rel="noopener">johnnylehane.com</a>)<br>
-      <span style="font-size:0.7rem;opacity:0.82">Assisted by Google Antigravity (Gemini 4 Neon (High)) &middot; 2026-12-14 &middot; Ref: UNK-197513ba</span>
+      <span style="font-size:0.7rem;opacity:0.82">Assisted by Google Antigravity (Gemini 4 Carbon (High)) &middot; 2026-12-30 &middot; Ref: GBK-db6f650a</span>
     </footer>
   </div>
 
@@ -472,11 +512,12 @@
             <input id="nt-role-custom" hidden placeholder="New department name (e.g. support)" style="margin-top:0.35rem">
           </div>
           <div class="field">
-            <label for="nt-tier">Approval</label>
+            <label for="nt-tier">Oversight</label>
             <select id="nt-tier" name="tier">
               <option value="notify">Auto — helper finishes &amp; notifies me</option>
-              <option value="gate">Needs my approval — pause for my tap</option>
-              <option value="pair">Double-check — two helpers must agree</option>
+              <option value="review">Review Result — run now, pause for my tap before Done</option>
+              <option value="pair">Double-Check — two helpers must agree</option>
+              <option value="gate">Ask Before Starting — pause before running</option>
               <option value="silent">Quiet — finish silently</option>
             </select>
           </div>
@@ -590,6 +631,7 @@
               <option value="notify">notify</option>
               <option value="silent">silent</option>
               <option value="pair">pair</option>
+              <option value="review">review</option>
               <option value="gate">gate</option>
             </select>
           </div>
@@ -633,7 +675,7 @@
   </dialog>
 
   <!-- TASK DETAIL MODAL -->
-  <dialog id="task-detail-dialog" class="modal" aria-labelledby="td-title">
+  <dialog id="task-detail-dialog" class="modal" closedby="any" aria-labelledby="td-title">
     <div class="modal-inner">
       <div class="modal-head">
         <h3 id="td-title">Task Detail</h3>
@@ -645,50 +687,69 @@
   </dialog>
 
   <!-- ADD WORKER / CONNECT AGENT MODAL -->
-  <dialog id="add-worker-dialog" class="modal" aria-labelledby="aw-title">
+  <dialog id="add-worker-dialog" class="modal" aria-labelledby="aw-title" closedby="any">
     <form class="modal-inner" id="add-worker-form">
       <div class="modal-head">
-        <h3 id="aw-title">Add Worker / Connect Agent</h3>
+        <h3 id="aw-title">Connect AI Helper or Lead</h3>
         <button type="button" class="btn btn-sm" data-close="add-worker-dialog">Close</button>
       </div>
       <div class="modal-body">
-        <div class="toolbar" style="justify-content:space-between">
-          <span class="desc">Filter agent catalog by surface:</span>
-          <div class="chip-group" id="aw-type-filter" role="group" aria-label="Filter agent brands">
-            <button type="button" class="chip" data-awtype="all" aria-pressed="true">All</button>
-            <button type="button" class="chip" data-awtype="cli" aria-pressed="false">CLI Workers</button>
-            <button type="button" class="chip" data-awtype="gui" aria-pressed="false">GUI / IDE</button>
-            <button type="button" class="chip" data-awtype="cloud" aria-pressed="false">Cloud / Web</button>
-          </div>
+        <div class="sp-stepbar" role="tablist" aria-label="Connect helper steps">
+          <button type="button" class="sp-step-btn" id="aw-tab-1" role="tab" aria-selected="true"><span class="sp-step-num">1</span>Choose AI &amp; Access</button>
+          <button type="button" class="sp-step-btn" id="aw-tab-2" role="tab" aria-selected="false" disabled><span class="sp-step-num">2</span>Copy Connection</button>
         </div>
-        <div class="grid-2">
-          <div class="field">
-            <label for="aw-label">Agent / Worker Label</label>
-            <input id="aw-label" required placeholder="e.g. macbook-claude, cursor-ide, claude-duet">
+        <div id="aw-step-1" style="display:grid;grid-template-columns:minmax(0,1fr);gap:0.75rem">
+          <div class="toolbar" style="justify-content:space-between">
+            <span class="desc">Surface filter:</span>
+            <div class="chip-group" id="aw-type-filter" role="group" aria-label="Filter agent brands">
+              <button type="button" class="chip" data-awtype="all" aria-pressed="true">All</button>
+              <button type="button" class="chip" data-awtype="cloud" aria-pressed="false">Phone &amp; Web</button>
+              <button type="button" class="chip" data-awtype="cli" aria-pressed="false">Background</button>
+              <button type="button" class="chip" data-awtype="gui" aria-pressed="false">Desktop IDE</button>
+            </div>
           </div>
-          <div class="field">
-            <label for="aw-harness">Agent Type</label>
-            <select id="aw-harness"></select>
+          <div class="grid-2">
+            <div class="field">
+              <label for="aw-harness-search">Agent Type (type to search)</label>
+              <div class="ac-combo" id="aw-combo">
+                <div class="ac-input-wrap">
+                  <input id="aw-harness-search" class="ac-input" type="text" role="combobox" aria-expanded="false" aria-autocomplete="list" aria-controls="aw-harness-menu" autocomplete="off" placeholder="Search Claude, Muse, ChatGPT, Antigravity…">
+                  <button type="button" class="ac-chevron" id="aw-harness-toggle" tabindex="-1" aria-label="Show agent list">&#9662;</button>
+                </div>
+                <div id="aw-harness-menu" class="ac-popover" role="listbox" hidden></div>
+                <select id="aw-harness" hidden aria-hidden="true"></select>
+              </div>
+            </div>
+            <div class="field">
+              <label for="aw-label">Helper Name / Label</label>
+              <input id="aw-label" required placeholder="e.g. claude-lead, muse-helper">
+            </div>
+            <div class="field">
+              <label for="aw-admin">Role on Team</label>
+              <select id="aw-admin">
+                <option value="0">Helper (does &amp; reviews tasks in selected departments)</option>
+                <option value="lead">Lead / Chief of Staff (delegates across team &amp; builds playbooks)</option>
+                <option value="chief_engineer">Lead / Chief Engineer (delegates engineering &amp; builds playbooks)</option>
+                <option value="1">Admin (manage board settings; cannot approve human gates)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="aw-roles-custom">Authorized Departments</label>
+              <input type="hidden" id="aw-roles" value="general" required>
+              <div class="lane-picker" data-lane-picker="aw-roles" data-allow-wildcard="1"></div>
+            </div>
           </div>
-          <div class="field">
-            <label for="aw-roles-custom">Authorized Lanes</label>
-            <input type="hidden" id="aw-roles" value="general" required>
-            <div class="lane-picker" data-lane-picker="aw-roles" data-allow-wildcard="1"></div>
-          </div>
-          <div class="field">
-            <label for="aw-admin">Token Scope</label>
-            <select id="aw-admin">
-              <option value="0">Lane-scoped (recommended for workers &amp; agents)</option>
-              <option value="1">Admin (cross-lane + manage board; cannot approve)</option>
-            </select>
-          </div>
+          <p class="desc" id="aw-agent-desc" style="padding:0.5rem 0.7rem;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);margin:0"></p>
+          <label id="aw-avmc-row" class="chk-line" hidden>
+            <input type="checkbox" id="aw-with-avmc">
+            <span>Include <code>--with-avmc</code> (bundle <code>agy-vm-control</code> guardrails &amp; <code>agy-headless</code> on CLI worker)</span>
+          </label>
         </div>
-        <label style="display:flex;align-items:center;gap:0.45rem;font-size:0.82rem;cursor:pointer">
-          <input type="checkbox" id="aw-with-avmc"> Include <code>--with-avmc</code> (bundle <code>agy-vm-control</code> guardrails &amp; <code>agy-headless</code> on CLI worker)
-        </label>
-        <p class="desc" id="aw-agent-desc" style="padding:0.5rem 0.7rem;border:1px solid var(--border);border-radius:8px;background:var(--surface-2)"></p>
         <div id="aw-result" hidden style="display:grid;gap:0.65rem">
-          <p style="margin:0;font-size:0.82rem;color:var(--ok);font-weight:600">Scoped token minted (copy now — it will not be shown again):</p>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem;flex-wrap:wrap">
+            <p style="margin:0;font-size:0.84rem;color:var(--ok);font-weight:700">Connection Ready (copy token now — shown once):</p>
+            <button type="button" class="btn btn-sm" id="aw-back-step1">&larr; Connect Another / Change Settings</button>
+          </div>
           <div class="code-wrap">
             <button type="button" class="btn copy-btn" data-copy="aw-token-out">Copy</button>
             <pre class="codebox" id="aw-token-out"></pre>
@@ -887,8 +948,19 @@
           <input type="checkbox" id="et-admin"> Admin privileges (all lanes, manage workers, lanes &amp; tokens)
         </label>
         <label style="display:flex;align-items:center;gap:0.45rem;font-size:0.84rem;cursor:pointer" id="et-human-row">
-          <input type="checkbox" id="et-human"> Human approver (approves gate cards; only a human can change this)
+          <input type="checkbox" id="et-human"> Human approver (approves gate &amp; review cards; only a human can change this)
         </label>
+        <label style="display:flex;align-items:center;gap:0.45rem;font-size:0.84rem;cursor:pointer">
+          <input type="checkbox" id="et-orchestrator"> Lead Orchestrator (delegates subtasks across fleet &amp; saves custom playbooks)
+        </label>
+        <div class="field">
+          <label for="et-lead-persona">Lead Role Label (optional)</label>
+          <select id="et-lead-persona">
+            <option value="">None / Custom Lead</option>
+            <option value="chief_of_staff">Chief of Staff</option>
+            <option value="chief_engineer">Chief Engineer</option>
+          </select>
+        </div>
         <div class="field" id="et-approver-roles-wrap" hidden>
           <label for="et-approver-roles-custom">Approver Lanes (optional; blank = all allowed lanes)</label>
           <input type="hidden" id="et-approver-roles">
@@ -979,6 +1051,7 @@
               <option value="notify">notify</option>
               <option value="silent">silent</option>
               <option value="pair">pair</option>
+              <option value="review">review</option>
               <option value="gate">gate</option>
             </select>
           </div>
@@ -1123,60 +1196,54 @@
   </dialog>
 
   <!-- MINT HUMAN APPROVER TOKEN MODAL -->
-  <dialog id="human-token-dialog" class="modal" aria-labelledby="ht-title">
+  <dialog id="human-token-dialog" class="modal" aria-labelledby="ht-title" closedby="any">
     <form class="modal-inner" id="human-token-form">
       <div class="modal-head">
-        <h3 id="ht-title">Invite an approver</h3>
+        <h3 id="ht-title">Human Approver Access</h3>
         <button type="button" class="btn btn-sm" data-close="human-token-dialog">Close</button>
       </div>
       <div class="modal-body">
-        <p class="desc" style="margin:0">For a person, never an agent. Send them a one-time link: opening it creates their own human approver token on their phone or browser, ready for their password manager. The link works once.</p>
+        <div id="ht-link-result" hidden style="display:grid;gap:0.45rem;padding:0.75rem 0.85rem;border:1.5px solid var(--ok);border-radius:10px;background:color-mix(in srgb,var(--ok) 10%,var(--surface-2))">
+          <p style="margin:0;font-size:0.84rem;color:var(--ok);font-weight:700">1-Tap Sign-In Link Ready (works once — open on that device or send to them):</p>
+          <div class="code-wrap"><button type="button" class="btn copy-btn" data-copy="ht-link-out">Copy Link</button><pre class="codebox" id="ht-link-out"></pre></div>
+          <div style="display:flex;gap:0.4rem;flex-wrap:wrap"><button type="button" class="btn btn-sm" id="ht-share" hidden>Share Link…</button></div>
+        </div>
+        <div id="ht-result" hidden style="display:grid;gap:0.45rem;padding:0.75rem 0.85rem;border:1.5px solid var(--ok);border-radius:10px;background:color-mix(in srgb,var(--ok) 10%,var(--surface-2))">
+          <p style="margin:0;font-size:0.84rem;color:var(--ok);font-weight:700">Human Approver Token Created (shown once — save in your password manager now):</p>
+          <div class="code-wrap"><button type="button" class="btn copy-btn" data-copy="ht-token-out">Copy Token</button><pre class="codebox" id="ht-token-out"></pre></div>
+        </div>
+        <div id="ht-team-roster" class="callout-banner" data-tone="neutral"></div>
         <div class="grid-2">
           <div class="field">
-            <label for="ht-label">Person</label>
-            <input id="ht-label" required placeholder="e.g. jordan-phone">
+            <label for="ht-label" id="ht-label-caption">Device or Person Name</label>
+            <input id="ht-label" required placeholder="e.g. my-laptop or alex-ops">
           </div>
           <div class="field">
-            <label for="ht-roles">Lanes they can approve</label>
-            <input id="ht-roles" list="lanes-datalist" value="*" required>
+            <label for="ht-hours">If creating a link, expires in</label>
+            <select id="ht-hours"><option value="1">1 hour</option><option value="24" selected>24 hours</option><option value="168">7 days</option></select>
           </div>
+        </div>
+        <div class="field">
+          <label for="ht-roles-custom">Departments they can approve</label>
+          <input type="hidden" id="ht-roles" value="*" required>
+          <div class="lane-picker" data-lane-picker="ht-roles" data-allow-wildcard="1"></div>
         </div>
         <label style="display:flex;align-items:center;gap:0.45rem;font-size:0.82rem;cursor:pointer">
-          <input type="checkbox" id="ht-admin"> Also admin (manage workers, lanes &amp; tokens)
+          <input type="checkbox" id="ht-admin"> Also allow managing board settings (helpers, departments &amp; keys)
         </label>
-        <div class="field">
-          <label for="inv-approver-roles-custom">Approver Lanes (optional; blank = any allowed lane)</label>
-          <input type="hidden" id="inv-approver-roles">
-          <div class="lane-picker" data-lane-picker="inv-approver-roles" data-allow-wildcard="0"></div>
-        </div>
-        <div class="field">
-          <label for="ht-hours">Link expires in</label>
-          <select id="ht-hours">
-            <option value="1">1 hour</option>
-            <option value="24" selected>24 hours</option>
-            <option value="168">7 days</option>
-          </select>
-        </div>
-        <div id="ht-link-result" hidden style="display:grid;gap:0.45rem">
-          <p style="margin:0;font-size:0.82rem;color:var(--ok);font-weight:600">Send this link to them. It works once:</p>
-          <div class="code-wrap">
-            <button type="button" class="btn copy-btn" data-copy="ht-link-out">Copy</button>
-            <pre class="codebox" id="ht-link-out"></pre>
-          </div>
-          <button type="button" class="btn btn-sm" id="ht-share" hidden>Share…</button>
-        </div>
-        <div id="ht-result" hidden style="display:grid;gap:0.45rem">
-          <p style="margin:0;font-size:0.82rem;color:var(--ok);font-weight:600">Copy it now. It will not be shown again:</p>
-          <div class="code-wrap">
-            <button type="button" class="btn copy-btn" data-copy="ht-token-out">Copy</button>
-            <pre class="codebox" id="ht-token-out"></pre>
-          </div>
+        <details class="eng-details eng-only">
+          <summary>Advanced: restrict approvals to a smaller subset than visible lanes</summary>
+          <div class="field" style="margin-top:0.45rem"><input type="hidden" id="inv-approver-roles"><div class="lane-picker" data-lane-picker="inv-approver-roles" data-allow-wildcard="0"></div></div>
+        </details>
+        <div class="tip-box" style="padding:0.6rem 0.75rem;border:1px solid var(--border);border-radius:9px;background:var(--surface-2);font-size:0.79rem;display:grid;gap:0.3rem">
+          <div><strong>Create Sign-In Link (Recommended):</strong> Best for another phone/tablet/laptop or a teammate. Opening the link signs their browser in automatically—no secret key to paste.</div>
+          <div><strong>Show Raw Token Instead:</strong> Best for saving an <code>abt_...</code> key directly into a password manager or terminal CLI.</div>
         </div>
       </div>
       <div class="modal-foot">
-        <span id="ht-status" class="mono" style="font-size:0.76rem;color:var(--muted)"></span>
-        <button type="button" class="btn" id="ht-show-token" title="Mint the token here and copy it yourself">Show Token Instead</button>
-        <button type="submit" class="btn btn-primary">Create Link</button>
+        <span id="ht-status" class="mono" style="font-size:0.76rem;color:var(--ok)"></span>
+        <button type="button" class="btn" id="ht-show-token">Show Raw Token Instead</button>
+        <button type="submit" class="btn btn-primary">Create Sign-In Link</button>
       </div>
     </form>
   </dialog>
@@ -1390,7 +1457,7 @@
         <div class="field"><label for="fd-title">Task Title</label><input id="fd-title" required placeholder="Task to create on remote board"></div>
         <div class="grid-2">
           <div class="field"><label for="fd-role">Lane</label><input id="fd-role" list="lanes-datalist" value="general"></div>
-          <div class="field"><label for="fd-tier">Tier</label><select id="fd-tier"><option value="notify">notify</option><option value="silent">silent</option><option value="pair">pair</option><option value="gate">gate</option></select></div>
+          <div class="field"><label for="fd-tier">Tier</label><select id="fd-tier"><option value="notify">notify</option><option value="silent">silent</option><option value="pair">pair</option><option value="review">review</option><option value="gate">gate</option></select></div>
           <div class="field"><label for="fd-priority">Priority (0–5)</label><input id="fd-priority" type="number" min="0" max="5" value="2"></div>
           <div class="field"><label for="fd-workspace">Workspace (optional)</label><input id="fd-workspace" placeholder="e.g. client-a"></div>
         </div>
@@ -1407,6 +1474,8 @@
 
   <script type="module">
     import '/app.js';
+    import '/decision-modal.js';
+    import '/playbook-editor.js';
     import '/notifications.js';
     import '/federation.js';
     import '/swarms.js';

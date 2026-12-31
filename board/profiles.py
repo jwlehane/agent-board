@@ -468,8 +468,11 @@ def origin_from_identity(ident: Optional[Dict[str, Any]]) -> str:
     """Derive S1 origin strictly from authenticated identity (never request body)."""
     if not ident:
         return "agent"
-    explicit = str(ident.get("origin") or "").strip().lower()
-    return explicit if explicit in VALID_ORIGINS else ("human" if ident.get("human") else "agent")
+    if ident.get("human"):
+        return "human"
+    if ident.get("orchestrator"):
+        return "orchestrator"
+    return "orchestrator" if str(ident.get("origin") or "").strip().lower() == "orchestrator" else "agent"
 
 
 def compute_origin_trail_conn(

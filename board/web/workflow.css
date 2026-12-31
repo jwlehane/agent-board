@@ -1,0 +1,187 @@
+/* ScrollPulse-inspired stepped workflows, sub-tab panels, searchable combobox & calm badge hierarchy */
+
+.sp-stepbar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 0.4rem;
+  padding: 0.4rem 0.5rem;
+  border-radius: 11px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+.sp-step-btn {
+  appearance: none;
+  cursor: pointer;
+  font: inherit;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--muted);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  padding: 0.4rem 0.72rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  white-space: nowrap;
+  flex: 0 0 auto;
+  transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+}
+.sp-step-btn:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--surface-2);
+}
+.sp-step-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.sp-step-btn[aria-selected="true"],
+.sp-step-btn[aria-pressed="true"] {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  background: color-mix(in srgb, var(--accent) 14%, var(--surface-2));
+}
+.sp-step-num {
+  inline-size: 1.3rem;
+  block-size: 1.3rem;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.72rem;
+  font-weight: 700;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--muted);
+}
+.sp-step-btn[aria-selected="true"] .sp-step-num,
+.sp-step-btn[aria-pressed="true"] .sp-step-num {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 22%, var(--surface));
+  color: var(--accent);
+}
+.sp-step-btn.is-done .sp-step-num {
+  border-color: color-mix(in srgb, var(--ok) 60%, var(--border));
+  background: color-mix(in srgb, var(--ok) 16%, var(--surface));
+  color: var(--ok);
+}
+
+/* Searchable Autocomplete Combobox */
+.ac-combo {
+  position: relative;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+.ac-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.ac-input {
+  inline-size: 100%;
+  padding-inline-end: 2.1rem !important;
+}
+.ac-chevron {
+  position: absolute;
+  inset-inline-end: 0.45rem;
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 0.25rem 0.35rem;
+  font-size: 0.82rem;
+  line-height: 1;
+}
+.ac-popover {
+  position: absolute;
+  inset-block-start: calc(100% + 4px);
+  inset-inline: 0;
+  z-index: 50;
+  max-block-size: 250px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--surface);
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
+  border-radius: 10px;
+  box-shadow: 0 12px 28px rgba(2, 6, 23, 0.45);
+  padding: 0.35rem;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.15rem;
+}
+.ac-group-label {
+  font-size: 0.68rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+  padding: 0.4rem 0.5rem 0.18rem;
+}
+.ac-item {
+  appearance: none;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: start;
+  padding: 0.45rem 0.55rem;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  min-inline-size: 0;
+}
+.ac-item:hover,
+.ac-item.is-active {
+  background: color-mix(in srgb, var(--accent) 16%, var(--surface-2));
+}
+.ac-item-main {
+  min-inline-size: 0;
+  display: grid;
+  gap: 0.08rem;
+}
+.ac-item-name {
+  font-size: 0.83rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.ac-item-sub {
+  font-size: 0.72rem;
+  color: var(--muted);
+  font-family: var(--font-mono);
+}
+
+/* Fix inline <code> inside checkbox labels so flex never turns tags into vertical columns */
+.chk-line {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 0.5rem;
+  font-size: 0.82rem;
+  line-height: 1.45;
+  cursor: pointer;
+  min-inline-size: 0;
+}
+.chk-line input[type="checkbox"] {
+  margin-block-start: 0.2rem;
+}
+
+/* Calm ScrollPulse pill background treatments */
+.pill[data-tone="pair"] {
+  background: color-mix(in srgb, var(--accent) 11%, var(--surface-2));
+}
+.pill[data-tone="ok"] {
+  background: color-mix(in srgb, var(--ok) 11%, var(--surface-2));
+}
+.pill[data-tone="warn"] {
+  background: color-mix(in srgb, var(--warn) 10%, var(--surface-2));
+}

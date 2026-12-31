@@ -64,7 +64,7 @@ export function initWorkersUI(deps) {
     const httpsPill = $('setup-https-pill');
     if (httpsPill) {
       httpsPill.textContent = isHttps ? 'HTTPS Ready (Phone & Web OK)' : 'Private HTTP (LAN / Tailnet)';
-      httpsPill.dataset.tone = isHttps ? 'ok' : 'warn';
+      httpsPill.dataset.tone = isHttps ? 'ok' : 'pair';
     }
     const statusNote = $('setup-status-note');
     if (statusNote) {

@@ -19,52 +19,27 @@ Provenance:
 
 from __future__ import annotations
 
-import json
-import os
-import re
-import secrets
-import sqlite3
-import threading
-import time
+import json, os, re, secrets, sqlite3, threading, time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from board import admin_cards as admin_cards_mod, deliverables as deliverables_mod, hygiene_and_reroute as hr_mod, installs as installs_mod, profiles as profiles_mod, routing as routing_mod, sessions as sessions_mod, today as today_mod, worker_auth as worker_auth_mod
+from board import admin_cards as admin_cards_mod, collaboration as collab_mod, deliverables as deliverables_mod, hygiene_and_reroute as hr_mod, installs as installs_mod, profiles as profiles_mod, routing as routing_mod, sessions as sessions_mod, today as today_mod, worker_auth as worker_auth_mod
 from board.catalog_store import CatalogStoreMixin
-from board.initiatives import (
-    build_initiative_progress_conn,
-    detect_secret_input_risk,
-    is_in_initiative,
-    redact_comment_conn,
-)
+from board.initiatives import build_initiative_progress_conn, detect_secret_input_risk, is_in_initiative, redact_comment_conn
 from board.install_routes import InstallsStoreMixin
+from board.lead_policy import SIGNOFF_TIERS, TIER_RANK, VALID_TIERS, enforce_agent_admin_caps_conn, enforce_creation_policy_conn, resolve_create_tier_conn
 from board.maintenance_store import MaintenanceStoreMixin
 from board.migrations import run_migrations
 from board.oauth_store import OAuthStoreMixin
 from board.reviews_store import ReviewsStoreMixin
 from board.security import record_audit_event
-from board.workers_store import WorkersStoreMixin
-from board.swarms import (
-    enrich_subtasks_conn,
-    list_subtasks_conn,
-    normalize_model_tier,
-    normalize_thinking_level,
-    spawn_swarm_conn,
-)
+from board.swarms import enrich_subtasks_conn, list_subtasks_conn, normalize_model_tier, normalize_thinking_level, spawn_swarm_conn
 from board.webhooks import emit_event, set_thread_db
-from board.workflows import (
-    enrich_dependencies_conn,
-    find_newly_unblocked_conn,
-    record_dead_end_conn,
-    set_dependencies_conn,
-    update_task_conn,
-)
+from board.workers_store import WorkersStoreMixin
+from board.workflows import enrich_dependencies_conn, find_newly_unblocked_conn, record_dead_end_conn, set_dependencies_conn, update_task_conn
 
 SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
 VALID_STATUSES = frozenset({"ready", "running", "review", "blocked", "done", "archived"})
-VALID_TIERS = frozenset({"gate", "pair", "notify", "silent"})
-# Tiers whose cards cannot reach ``done`` on the say-so of the agent that did the work.
-SIGNOFF_TIERS = ("gate", "pair")
 REVIEWER_OTHER_TYPE = "other-type"
 PAIR_MAX_ROUNDS_ENV = "AGENT_BOARD_PAIR_MAX_ROUNDS"
 DEFAULT_PAIR_MAX_ROUNDS = 3
@@ -430,38 +405,24 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
         allow_metered: bool = False, max_cost_usd: Any = None,
         install_request: Any = None, install_requested_by: str = "", install_requested_origin: str = "",
         needs_admin: Any = False, admin_requested_by: str = "", admin_requested_origin: str = "",
+        identity: Optional[Dict[str, Any]] = None, tier_explicit: bool = True, step_key: str = "",
     ) -> Dict[str, Any]:
-        """Create a ready card.
-
-        ``tier='pair'`` makes a two-agent card: the agent that builds it hands it off,
-        and a different agent must agree it is done. ``reviewer_type`` narrows who may
-        review: a harness id (only that agent type), ``other-type`` (any type except
-        the builder's), or empty (any agent other than the builder).
-
-        ``assigned_harness`` targets an agent type (a harness id such as ``claude`` or
-        ``agy``): the card stays unassigned to any particular worker, and the first
-        available worker of that type whose lanes cover the card claims it.
-        ``assigned_worker`` pins the card to one worker id. The returned dict carries
-        a non-persisted ``warnings`` list (undefined lane, no worker of that type
-        online, and so on).
-        """
+        """Create a ready card across the 5-tier oversight ladder (silent, notify, pair, review, gate)."""
         title = hr_mod.strip_url_query_strings(title or "").strip()
         if not title:
             raise BoardError("Task title is required.")
         body, acceptance, repo = (hr_mod.strip_url_query_strings(x or "") for x in (body, acceptance, repo))
-        tier = (tier or "notify").strip().lower()
-        if tier not in VALID_TIERS:
-            raise BoardError(f"Invalid tier '{tier}'. Must be one of: {', '.join(sorted(VALID_TIERS))}.")
+        raw_tier = (tier or "notify").strip().lower()
+        if tier_explicit and raw_tier not in VALID_TIERS:
+            raise BoardError(f"Invalid tier '{raw_tier}'. Must be one of: {', '.join(sorted(VALID_TIERS))}.")
         priority = max(0, min(5, int(priority)))
         role = (role or "general").strip()
-        clean_mt = normalize_model_tier(model_tier)
-        clean_tl = normalize_thinking_level(thinking_level)
+        clean_mt, clean_tl = normalize_model_tier(model_tier), normalize_thinking_level(thinking_level)
         clean_parent_id = (parent_id or "").strip() or None
-        clean_branch = (branch_name or "").strip()
-        clean_ws = (workspace or "").strip()[:64]
-        clean_rr = (remote_ref or "").strip()[:256]
-        now = int(time.time())
-        task_id = "t_" + secrets.token_hex(5)
+        clean_branch, clean_ws, clean_rr = (branch_name or "").strip(), (workspace or "").strip()[:64], (remote_ref or "").strip()[:256]
+        clean_sk = (step_key or "").strip()[:64]
+        is_human_caller = identity is None or str(origin or "human") == "human" or bool(identity.get("human"))
+        now, task_id = int(time.time()), "t_" + secrets.token_hex(5)
 
         with self._lock:
             conn = self._connect()
@@ -470,6 +431,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                 if clean_parent_id and not conn.execute("SELECT 1 FROM tasks WHERE id=?", (clean_parent_id,)).fetchone():
                     raise BoardError(f"Parent task '{clean_parent_id}' not found.", 404)
                 resolved_role, alias_tf = hr_mod.resolve_lane_transform_conn(conn, role)
+                tier = resolve_create_tier_conn(conn, resolved_role, raw_tier, is_human_caller=is_human_caller, tier_explicit=tier_explicit)
                 warnings = self._check_lane_defined_conn(conn, resolved_role)
                 canon_h, canon_w, assign_warnings = self._resolve_assignment_conn(
                     conn, resolved_role, assigned_harness or alias_tf.get("assigned_harness", ""), assigned_worker
@@ -488,17 +450,29 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                     origin=origin, required_capabilities=required_capabilities, min_size=min_size,
                     allow_metered=allow_metered, max_cost_usd=max_cost_usd,
                 )
+                tier = enforce_creation_policy_conn(
+                    conn, identity=identity, origin=p1["origin"], author=created_by, parent_id=clean_parent_id,
+                    root_id=p1["root_id"], generation=p1["generation"], role=resolved_role, tier=tier,
+                    assigned_worker=canon_w or "", assigned_harness=canon_h or "", allow_metered=bool(p1["allow_metered"]),
+                    has_orthogonal_gate=bool(inst or needs_admin), now=now,
+                )
+                if tier != "pair":
+                    canon_rt = ""
+                enforce_agent_admin_caps_conn(
+                    conn, actor=admin_requested_by or created_by, origin=admin_requested_origin or p1["origin"],
+                    needs_admin=bool(needs_admin), now=now,
+                )
                 conn.execute(
                     "INSERT INTO tasks(id, parent_id, title, body, status, role, tier, priority, repo, branch_name, "
                     "acceptance, created_by, assigned_harness, assigned_worker, reviewer_type, model_tier, "
                     "thinking_level, workspace, remote_ref, origin, root_id, generation, required_capabilities_json, "
-                    "min_size, allow_metered, max_cost_usd, created_at, updated_at, status_changed_at) "
-                    "VALUES (?, ?, ?, ?, 'ready', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "min_size, allow_metered, max_cost_usd, step_key, created_at, updated_at, status_changed_at) "
+                    "VALUES (?, ?, ?, ?, 'ready', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (task_id, clean_parent_id, title, body or "", resolved_role, tier, priority, repo or "",
                      clean_branch, acceptance or "", created_by, canon_h, canon_w, canon_rt or None, clean_mt,
                      clean_tl, clean_ws, clean_rr, p1["origin"], p1["root_id"], p1["generation"],
                      p1["required_capabilities_json"], p1["min_size"], p1["allow_metered"], p1["max_cost_usd"],
-                     now, now, now),
+                     clean_sk, now, now, now),
                 )
                 ev_payload: Dict[str, Any] = {
                     "role": resolved_role, "tier": tier, "priority": priority, "by": created_by,
@@ -639,22 +613,10 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                 if not row:
                     raise BoardError(f"Task '{task_id}' not found.", 404)
                 task_dict = self._enrich_tasks(conn, [dict(row)])[0]
-                comments = [
-                    dict(r)
-                    for r in conn.execute("SELECT * FROM comments WHERE task_id=? ORDER BY id ASC", (task_id,)).fetchall()
-                ]
-                runs = [
-                    dict(r)
-                    for r in conn.execute("SELECT * FROM runs WHERE task_id=? ORDER BY id DESC LIMIT 20", (task_id,)).fetchall()
-                ]
-                handoffs = [
-                    dict(r)
-                    for r in conn.execute("SELECT * FROM handoffs WHERE task_id=? ORDER BY id DESC", (task_id,)).fetchall()
-                ]
-                dead_ends = [
-                    dict(r)
-                    for r in conn.execute("SELECT * FROM dead_ends WHERE task_id=? ORDER BY id DESC", (task_id,)).fetchall()
-                ]
+                comments = [dict(r) for r in conn.execute("SELECT * FROM comments WHERE task_id=? ORDER BY id ASC", (task_id,)).fetchall()]
+                runs = [dict(r) for r in conn.execute("SELECT * FROM runs WHERE task_id=? ORDER BY id DESC LIMIT 20", (task_id,)).fetchall()]
+                handoffs = [dict(r) for r in conn.execute("SELECT * FROM handoffs WHERE task_id=? ORDER BY id DESC", (task_id,)).fetchall()]
+                dead_ends = [dict(r) for r in conn.execute("SELECT * FROM dead_ends WHERE task_id=? ORDER BY id DESC", (task_id,)).fetchall()]
                 expanded_roles = (
                     None if (allowed_roles is None or "*" in allowed_roles)
                     else hr_mod.expand_role_family_conn(conn, allowed_roles)
@@ -682,35 +644,23 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
         bound_worker_id: Optional[str] = None, supports_install_v1: bool = False,
         manual: bool = False, is_mcp: bool = False, session_name: str = "",
     ) -> Optional[Dict[str, Any]]:
-        """Atomically claim the highest-priority ready task matching ordered roles.
-
-        A card assigned to an agent type is only offered to claimers of that harness;
-        a card assigned to a worker only to that worker id. At equal priority, cards
-        aimed at this worker come first, then cards aimed at its agent type, then
-        open cards. Unapproved gate cards are never claimable, whoever asks.
-
-        With ``include_reviews``, a pair-tier card waiting in ``review`` can be
-        claimed as a review by an agent other than its builder. Within a lane, a
-        review wins over a ready card of equal or lower priority: finishing work
-        comes before starting more. The returned dict's ``claim_kind`` is
-        ``build`` or ``review``.
-        """
-        role_order = [r.strip() for r in roles if r and r.strip()]
-        if not role_order:
-            role_order = ["general"]
+        """Atomically claim the highest-priority ready task (or pair review when include_reviews=True)."""
+        role_order = [r.strip() for r in roles if r and r.strip()] or ["general"]
         now = int(time.time())
         lease_exp = now + max(60, min(7200, int(lease_sec)))
         claimer_harness = (harness or "").strip().lower()
         claimer_worker = (worker_id or harness or "").strip().lower()
-        filters = (
-            "AND (tier != 'gate' OR approved_by IS NOT NULL) "
+        ready_guards = (
+            "AND COALESCE(created_by, '') != 'setup-wizard' "
+            "AND (tier != 'gate' OR COALESCE(start_approved_by, approved_by) IS NOT NULL) "
             "AND (install_request_json IS NULL OR (install_approved_by IS NOT NULL AND install_approval_hash IS NOT NULL)) "
             "AND (COALESCE(needs_admin, 0) = 0 OR (admin_approval_state = 'approved' AND admin_approved_by IS NOT NULL AND admin_approval_hash IS NOT NULL)) "
             "AND (COALESCE(assigned_harness, '') = '' OR lower(assigned_harness) = ?) "
-            "AND (COALESCE(assigned_worker, '') = '' OR lower(assigned_worker) = ?) "
+            "AND NOT EXISTS (SELECT 1 FROM tasks ch WHERE ch.parent_id=tasks.id AND ch.status NOT IN ('done','archived')) "
             "AND NOT EXISTS (SELECT 1 FROM task_dependencies d JOIN tasks up ON up.id=d.depends_on_id "
-            "WHERE d.task_id=tasks.id AND up.status NOT IN ('done','archived')) "
+            "WHERE d.task_id=tasks.id AND NOT (up.status='done' OR (up.status='archived' AND up.completed_at IS NOT NULL))) "
         )
+        filters = ready_guards + "AND (COALESCE(assigned_worker, '') = '' OR lower(assigned_worker) = ?) "
         order = (
             "ORDER BY priority DESC, "
             "CASE WHEN COALESCE(assigned_worker, '') != '' THEN 0 "
@@ -730,18 +680,8 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                 seen_lanes: set[str] = set()
                 chosen = None
                 review_pick = None
-                # Direct worker assignments cross lane boundaries: if a card is
-                # explicitly assigned to this worker, claim it before lane scans.
                 if claimer_worker:
-                    direct_sql = (
-                        "SELECT * FROM tasks WHERE status='ready' AND lower(COALESCE(assigned_worker, '')) = ? "
-                        "AND (tier != 'gate' OR approved_by IS NOT NULL) "
-                        "AND (install_request_json IS NULL OR (install_approved_by IS NOT NULL AND install_approval_hash IS NOT NULL)) "
-                        "AND (COALESCE(needs_admin, 0) = 0 OR (admin_approval_state = 'approved' AND admin_approved_by IS NOT NULL AND admin_approval_hash IS NOT NULL)) "
-                        "AND (COALESCE(assigned_harness, '') = '' OR lower(assigned_harness) = ?) "
-                        "AND NOT EXISTS (SELECT 1 FROM task_dependencies d JOIN tasks up ON up.id=d.depends_on_id "
-                        "WHERE d.task_id=tasks.id AND up.status NOT IN ('done','archived')) ORDER BY priority DESC, created_at ASC"
-                    )
+                    direct_sql = "SELECT * FROM tasks WHERE status='ready' AND lower(COALESCE(assigned_worker, '')) = ? " + ready_guards + "ORDER BY priority DESC, created_at ASC"
                     chosen = admin_cards_mod.pick_claimable_task_conn(
                         conn, routing_mod.filter_claimable_rows_conn(conn, conn.execute(direct_sql, (claimer_worker, claimer_harness)).fetchall(), worker_id or harness, is_mcp=is_mcp, now=now), worker_id or harness,
                         is_direct_pin=True, bound_worker_id=bound_worker_id, supports_install_v1=supports_install_v1,
@@ -799,7 +739,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                 admin_grant = admin_cards_mod.grant_and_record_admin_on_claim_conn(conn, chosen, worker_id=worker_id or harness, run_id=run_id, board_id=installs_mod.resolve_board_id(self), now=now)
                 conn.execute("COMMIT")
                 task_dict = self._enrich_tasks(conn, [dict(conn.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone())], now=now)[0]
-                task_dict["dead_ends"] = [dict(r) for r in conn.execute("SELECT * FROM dead_ends WHERE task_id=? ORDER BY id DESC", (tid,)).fetchall()]
+                collab_mod.attach_claim_context_conn(conn, task_dict, claim_kind="build")
                 task_dict.update({"run_id": run_id, "claim_kind": "build", "session_name": eff_session, **admin_grant})
                 return task_dict
             except Exception:
@@ -1027,18 +967,20 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
         principal: str = "",
         deliverables: Any = None,
         next_human_action: str = "",
+        evidence: Any = None,
         *,
         worker_id: str = "",
     ) -> Dict[str, Any]:
-        """Submit findings and move the card to ``review``.
-
-        On a pair card this records the builder (worker, agent type and token), so a
-        different agent has to review it, and clears any earlier reviewer.
-        """
+        """Submit findings and move the card to ``review``."""
         if not (observation or "").strip() or not (conclusion or "").strip():
             raise BoardError("Handoff requires both 'observation' and 'conclusion'.")
-        observation, conclusion, logic_chain, caveats, verification_method, artifacts, next_human_action = (
-            hr_mod.strip_url_query_strings(x or "") for x in (observation, conclusion, logic_chain, caveats, verification_method, artifacts, next_human_action)
+        norm = collab_mod.normalize_handoff_fields(
+            observation=observation, conclusion=conclusion, logic_chain=logic_chain, caveats=caveats,
+            verification_method=verification_method, artifacts=artifacts, next_human_action=next_human_action, evidence=evidence,
+        )
+        observation, conclusion = norm["observation"], norm["conclusion"]
+        logic_chain, caveats, verification_method, artifacts, next_human_action = (
+            norm["logic_chain"], norm["caveats"], norm["verification_method"], norm["artifacts"], norm["next_human_action"],
         )
         now = int(time.time())
         with self._lock:
@@ -1052,62 +994,45 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                     raise BoardError(f"Task '{task_id}' not found.", 404)
                 if run_id is not None or worker_id:
                     self._verify_run_ownership_conn(conn, row, run_id=run_id, worker_id=worker_id)
+                if row["tier"] == "pair" and str(row["repo"] or "").strip() and norm["evidence"].get("dirty"):
+                    raise BoardError("Uncommitted changes in worktree. Commit your changes before handing off for pair review.", 409)
                 cur = conn.execute(
                     "INSERT INTO handoffs(task_id, run_id, harness, author, observation, logic_chain, caveats, conclusion, "
-                    "verification_method, artifacts, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        task_id,
-                        run_id,
-                        harness,
-                        author,
-                        observation.strip(),
-                        logic_chain or "",
-                        caveats or "",
-                        conclusion.strip(),
-                        verification_method or "",
-                        artifacts or "",
-                        now,
-                    ),
+                    "verification_method, artifacts, evidence_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (task_id, run_id, harness, author, observation, logic_chain, caveats, conclusion,
+                     verification_method, artifacts, norm["evidence_json"], now),
                 )
-                merged_deliv = deliverables_mod.merge_deliverables(
-                    row["deliverables_json"], text=f"{artifacts}\n{conclusion}", explicit=deliverables
-                )
-                next_act = deliverables_mod.infer_next_human_action(
-                    next_human_action, merged_deliv, existing=str(row["next_human_action"] or "")
-                )
+                merged_deliv = deliverables_mod.merge_deliverables(row["deliverables_json"], text=f"{artifacts}\n{conclusion}", explicit=deliverables)
+                next_act = deliverables_mod.infer_next_human_action(next_human_action, merged_deliv, existing=str(row["next_human_action"] or ""))
                 conn.execute(
                     "UPDATE tasks SET status='review', lease_expires_at=NULL, deliverables_json=?, "
                     "next_human_action=?, updated_at=?, status_changed_at=? WHERE id=?",
                     (json.dumps(merged_deliv), next_act, now, now, task_id),
                 )
+                collab_mod.record_task_output_conn(
+                    conn, task_id, result_summary=norm["result_summary"],
+                    verification_summary=norm["verification_summary"], branch_name=norm["branch_name"] or None,
+                )
+                if row["tier"] in ("gate", "review"):
+                    conn.execute("UPDATE tasks SET approved_by=NULL, approved_at=NULL WHERE id=?", (task_id,))
                 if row["tier"] == "pair":
                     conn.execute(
                         "UPDATE tasks SET builder_worker=?, builder_harness=?, builder_principal=?, "
-                        "reviewer_worker=NULL, reviewer_harness=NULL, reviewer_principal=NULL, "
-                        "review_lease_expires_at=NULL WHERE id=?",
-                        (
-                            row["worker_id"] or worker_id or author,
-                            row["harness"] or harness,
-                            token_principal(principal) or None,
-                            task_id,
-                        ),
+                        "reviewer_worker=NULL, reviewer_harness=NULL, reviewer_principal=NULL, review_lease_expires_at=NULL WHERE id=?",
+                        (row["worker_id"] or worker_id or author, row["harness"] or harness, token_principal(principal) or None, task_id),
                     )
                 if run_id is not None:
-                    conn.execute(
-                        "UPDATE runs SET ended_at=?, outcome='review', notes=? WHERE id=? AND task_id=?",
-                        (now, conclusion.strip()[:4000], int(run_id), task_id),
-                    )
+                    conn.execute("UPDATE runs SET ended_at=?, outcome='review', notes=? WHERE id=? AND task_id=?", (now, conclusion[:4000], int(run_id), task_id))
                 else:
-                    conn.execute(
-                        "UPDATE runs SET ended_at=?, outcome='superseded' WHERE task_id=? AND ended_at IS NULL",
-                        (now, task_id),
-                    )
+                    conn.execute("UPDATE runs SET ended_at=?, outcome='superseded' WHERE task_id=? AND ended_at IS NULL", (now, task_id))
                 self._log_event(conn, task_id, "handoff", {"author": author, "harness": harness}, run_id)
                 conn.execute("COMMIT")
                 emit_event("task.review", {"task_id": task_id, "title": row["title"], "role": row["role"], "author": author, "harness": harness})
                 res_ho: Dict[str, Any] = {"ok": True, "handoff_id": int(cur.lastrowid), "task_id": task_id, "status": "review"}
                 if row["tier"] == "pair":
                     res_ho["next"] = "A different agent must review this card and agree it is done."
+                elif row["tier"] in ("review", "gate"):
+                    res_ho["next"] = "Waiting for a human to review and approve the result."
                 return res_ho
             except Exception:
                 conn.execute("ROLLBACK")
@@ -1126,8 +1051,9 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
         *,
         worker_id: str = "",
     ) -> Dict[str, Any]:
-        """Mark a card done. An unapproved gate card is refused for every caller, admin included."""
-        evidence, next_human_action = hr_mod.strip_url_query_strings(evidence or ""), hr_mod.strip_url_query_strings(next_human_action or "")
+        """Mark a card done. Unapproved gate/review/pair cards are refused for every caller."""
+        norm_c = collab_mod.normalize_complete_fields(evidence=evidence, next_human_action=next_human_action)
+        evidence, next_human_action = norm_c["evidence"], norm_c["next_human_action"]
         now = int(time.time())
         with self._lock:
             conn = self._connect()
@@ -1142,16 +1068,21 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                     self._verify_run_ownership_conn(
                         conn, row, run_id=run_id, worker_id=worker_id, allow_same_review_complete=True
                     )
-                if row["tier"] == "gate" and not row["approved_by"]:
+                start_ok = row["start_approved_by"] if "start_approved_by" in row.keys() else None
+                gate_ok = bool(row["approved_by"]) if row["status"] == "review" else bool(row["approved_by"] or start_ok)
+                if row["tier"] == "gate" and not gate_ok:
                     raise BoardError(
-                        "Gate-tier task needs a human approval before it can be completed. "
-                        "Submit a handoff for review instead.",
+                        "Gate-tier task needs a human approval before it can be completed. Submit a handoff for review instead.",
+                        403,
+                    )
+                if row["tier"] == "review" and not row["approved_by"]:
+                    raise BoardError(
+                        "Review-tier task needs a human to review the result before completion. Submit a handoff instead.",
                         403,
                     )
                 if row["tier"] == "pair" and not row["approved_by"]:
                     raise BoardError(
-                        "Pair-tier task needs a second agent to agree it is done. Submit a handoff; "
-                        "a different agent then reviews it.",
+                        "Pair-tier task needs a second agent to agree it is done. Submit a handoff; a different agent then reviews it.",
                         403,
                     )
                 merged_deliv = deliverables_mod.merge_deliverables(
@@ -1169,6 +1100,7 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                     "updated_at=?, status_changed_at=? WHERE id=?",
                     (now, json.dumps(merged_deliv), next_act, int(needs_ship), int(needs_ship), now, now, task_id),
                 )
+                collab_mod.record_task_output_conn(conn, task_id, result_summary=norm_c["result_summary"])
                 if evidence:
                     conn.execute(
                         "INSERT INTO comments(task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
@@ -1301,13 +1233,15 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
-                row = conn.execute("SELECT title, role, status FROM tasks WHERE id=?", (task_id,)).fetchone()
+                row = conn.execute("SELECT title, role, status, tier FROM tasks WHERE id=?", (task_id,)).fetchone()
                 if not row:
                     raise BoardError(f"Task '{task_id}' not found.", 404)
+                clear_exit_app = row["tier"] == "review" or (row["tier"] == "gate" and row["status"] == "review")
                 conn.execute(
                     "UPDATE tasks SET status='ready', block_kind=NULL, block_reason=NULL, failure_class=NULL, lease_expires_at=NULL, "
                     "reviewer_worker=NULL, reviewer_harness=NULL, reviewer_principal=NULL, review_lease_expires_at=NULL, "
-                    "updated_at=?, status_changed_at=? WHERE id=?",
+                    + ("approved_by=NULL, approved_at=NULL, " if clear_exit_app else "")
+                    + "updated_at=?, status_changed_at=? WHERE id=?",
                     (now, now, task_id),
                 )
                 conn.execute(
@@ -1346,10 +1280,12 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                 new_status = "done" if (complete_if_review and row["status"] == "review") else row["status"]
                 completed_at = now if new_status == "done" else row["completed_at"]
                 status_changed_at = now if new_status != row["status"] else (row["status_changed_at"] or row["created_at"])
+                is_start_gate = row["status"] == "ready" and row["tier"] == "gate" and "start_approved_by" in row.keys()
                 conn.execute(
-                    "UPDATE tasks SET approved_by=?, approved_at=?, status=?, completed_at=?, "
-                    "updated_at=?, status_changed_at=? WHERE id=?",
-                    (approver, now, new_status, completed_at, now, status_changed_at, task_id),
+                    "UPDATE tasks SET approved_by=?, approved_at=?, "
+                    + ("start_approved_by=COALESCE(start_approved_by, ?), start_approved_at=COALESCE(start_approved_at, ?), " if is_start_gate else "")
+                    + "status=?, completed_at=?, updated_at=?, status_changed_at=? WHERE id=?",
+                    (approver, now, *((approver, now) if is_start_gate else ()), new_status, completed_at, now, status_changed_at, task_id),
                 )
                 if new_status == "done":
                     conn.execute(
@@ -1761,9 +1697,9 @@ class BoardStore(CatalogStoreMixin, OAuthStoreMixin, ReviewsStoreMixin, WorkersS
                         }
                         for w in conn.execute("SELECT * FROM workers").fetchall()
                     ]
-                    online_ids = {w["id"].lower() for w in workers_snap if w.get("online")}
+                    registered_ids = {w["id"].lower() for w in workers_snap}
                     for tok_entry in self._active_token_entries(active_tokens, now_ts):
-                        if tok_entry["id"].lower() not in online_ids:
+                        if tok_entry["id"].lower() not in registered_ids:
                             workers_snap.append(tok_entry)
                     snapshots["workers"] = workers_snap
                 except (sqlite3.Error, ValueError, TypeError) as exc:

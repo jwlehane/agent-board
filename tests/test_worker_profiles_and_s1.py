@@ -140,8 +140,8 @@ class TestWorkerProfilesAndS1(unittest.TestCase):
         conn.close()
 
         res1 = run_migrations(v17_db, SCHEMA_PATH, dry_run=False)
-        self.assertEqual(res1["current_version"], 18)
-        self.assertEqual([m["version"] for m in res1["applied"]], [18])
+        self.assertEqual(res1["current_version"], MIGRATIONS[-1][0])
+        self.assertEqual([m["version"] for m in res1["applied"]], [m[0] for m in MIGRATIONS if m[0] >= 18])
         self.assertIsNotNone(res1["backup_path"])
         self.assertTrue(Path(res1["backup_path"]).is_file())
 

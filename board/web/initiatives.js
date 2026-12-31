@@ -159,7 +159,7 @@ export function initInitiatives({ api, esc, showToast, refreshAll, openTaskDetai
         <div class="init-step-head">
           <strong>Phase ${esc(phase.index)}</strong>
           <span class="pill"${pTone ? ` data-tone="${pTone}"` : ''}>${esc(pLabel)}</span>
-          ${phase.is_gate ? '<span class="pill" data-tone="warn">Gate</span>' : ''}
+          ${phase.is_gate ? '<span class="pill" data-tone="pair">Gate</span>' : ''}
         </div>
         <div class="init-step-tasks">${tasksHtml}</div>
       </li>`;

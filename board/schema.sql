@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     assigned_worker  TEXT,                            -- optional specific worker id: only this worker may claim
     harness          TEXT,                            -- worker harness that claimed it
     worker_id        TEXT,                            -- worker instance that claimed it
-    tier             TEXT NOT NULL DEFAULT 'notify',  -- gate | pair | notify | silent
+    tier             TEXT NOT NULL DEFAULT 'notify',  -- gate | review | pair | notify | silent
     priority         INTEGER NOT NULL DEFAULT 1,      -- 0 (low) .. 5 (critical)
     repo             TEXT,                            -- optional target repo hint
     branch_name      TEXT,
@@ -71,7 +71,12 @@ CREATE TABLE IF NOT EXISTS tasks (
     needs_admin INTEGER NOT NULL DEFAULT 0, admin_requested_by TEXT, admin_requested_origin TEXT,
     admin_approval_state TEXT NOT NULL DEFAULT 'none', admin_approved_by TEXT,
     admin_approved_at INTEGER, admin_approval_hash TEXT,
-    admin_approval_epoch INTEGER NOT NULL DEFAULT 0
+    admin_approval_epoch INTEGER NOT NULL DEFAULT 0,
+    -- v19 Phase 2: split start approval, DAG step key & cross-agent output summaries
+    start_approved_by TEXT, start_approved_at INTEGER,
+    step_key TEXT NOT NULL DEFAULT '',
+    result_summary TEXT NOT NULL DEFAULT '',
+    verification_summary TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS comments (
@@ -111,6 +116,7 @@ CREATE TABLE IF NOT EXISTS handoffs (
     verified_at         INTEGER,
     verify_outcome      TEXT,                         -- approved | rejected
     verify_notes        TEXT,
+    evidence_json       TEXT NOT NULL DEFAULT '{}',
     created_at          INTEGER NOT NULL
 );
 
@@ -358,7 +364,10 @@ CREATE TABLE IF NOT EXISTS playbooks (
     builtin          INTEGER NOT NULL DEFAULT 0,
     created_by       TEXT NOT NULL DEFAULT 'system',
     created_at       INTEGER NOT NULL,
-    updated_at       INTEGER NOT NULL
+    updated_at       INTEGER NOT NULL,
+    origin           TEXT NOT NULL DEFAULT 'human',
+    updated_by       TEXT NOT NULL DEFAULT '',
+    approved_by      TEXT
 );
 
 -- Hub-and-spoke multi-board federation remote board registry.

@@ -65,15 +65,17 @@ export function formatTier(tier, mode = getViewMode()) {
   const key = String(tier || 'notify').toLowerCase();
   if (mode === 'engineer') {
     const map = {
-      gate: { label: 'gate · approval', tone: 'warn', showOnCard: true },
-      pair: { label: 'pair', tone: 'pair', showOnCard: true },
+      gate: { label: 'gate · start lock', tone: 'pair', showOnCard: true },
+      review: { label: 'review · result sign-off', tone: 'pair', showOnCard: true },
+      pair: { label: 'pair · 2-agent', tone: 'pair', showOnCard: true },
       silent: { label: 'silent', tone: '', showOnCard: true },
       notify: { label: 'notify', tone: '', showOnCard: true },
     };
     return map[key] || { label: key, tone: '', showOnCard: true };
   }
   const map = {
-    gate: { label: 'Needs Approval', tone: 'warn', showOnCard: true },
+    gate: { label: 'Ask Before Starting', tone: 'pair', showOnCard: true },
+    review: { label: 'Review Result', tone: 'pair', showOnCard: true },
     pair: { label: 'Double-Check', tone: 'pair', showOnCard: true },
     silent: { label: 'Quiet', tone: '', showOnCard: false },
     notify: { label: 'Auto', tone: '', showOnCard: false },
@@ -101,8 +103,8 @@ export function stripSetupDirective(body) {
 
 export function extractCardPreview(task) {
   if (!task) return '';
-  if (task.status === 'review' && task.latest_handoff_conclusion) {
-    return String(task.latest_handoff_conclusion).trim();
+  if ((task.status === 'review' || task.status === 'done') && (task.latest_handoff_conclusion || task.result_summary)) {
+    return String(task.latest_handoff_conclusion || task.result_summary).trim();
   }
   if (task.status === 'blocked' && (task.block_reason || task.block_kind)) {
     const lbl = formatBlockKind(task.block_kind);

@@ -27,7 +27,7 @@ STYLE_PRESETS: List[Dict[str, Any]] = [
             {"name": "frontend", "display_name": "Frontend", "default_tier": "notify", "description": "UI, accessibility, and mobile responsiveness."},
             {"name": "ops", "display_name": "Ops & Infra", "default_tier": "notify", "description": "Deploys, tunnels, backups, and monitoring."},
             {"name": "docs", "display_name": "Docs", "default_tier": "notify", "description": "Guides, changelogs, and user documentation."},
-            {"name": "review", "display_name": "Review", "default_tier": "gate", "description": "High-impact plans and changes requiring human sign-off."},
+            {"name": "review", "display_name": "Review", "default_tier": "review", "description": "Plans, diffs, and deliverables agents can draft immediately, then pause for human Review Result sign-off."},
         ],
     },
 ]
@@ -56,7 +56,7 @@ ACCOUNT_CATALOG: List[Dict[str, Any]] = [
                 "suggest_byok": False,
                 "tools": [
                     {"harness": "agy-headless", "label": "google-bg-worker", "is_lead": False, "role_hint": ["tech", "backend", "ops", "general"], "reason": "Always-on background helper powered by Antigravity (included with Google AI Pro/Ultra). Inspect finished work in agy --hub or monitor live turns in agy agentview."},
-                    {"harness": "agy-ide", "label": "google-desktop", "is_lead": False, "role_hint": ["tech", "frontend", "backend", "general"], "optional": True, "reason": "Antigravity desktop App, browser workspace (agy --hub, remote via ssh -L or --remote-control), or terminal cockpit (agy agentview --needs-you) over private local MCP."},
+                    {"harness": "agy-ide", "label": "google-desktop", "is_lead": False, "role_hint": ["tech", "frontend", "backend", "general"], "optional": True, "reason": "Interactive Lead or builder in Antigravity App, browser workspace (agy --hub, remote via ssh -L or --remote-control), or terminal cockpit (agy agentview --needs-you) over local MCP — launch playbooks and inspect Review Result dossiers."},
                     {"harness": "gemini-cli", "label": "gemini-helper", "is_lead": False, "role_hint": ["marketing", "docs", "general"], "optional": True, "reason": "Fast Gemini terminal helper for text, research, and docs."},
                 ],
             },
@@ -82,7 +82,7 @@ ACCOUNT_CATALOG: List[Dict[str, Any]] = [
                 "note": "Unlocks Claude on your phone & web (Duet) plus Claude Code background workers.",
                 "suggest_byok": False,
                 "tools": [
-                    {"harness": "claude-duet", "label": "claude-lead", "is_lead": True, "role_hint": ["*"], "reason": "Recommended Lead Assistant — check progress and queue work from your phone or browser."},
+                    {"harness": "claude-duet", "label": "claude-lead", "is_lead": True, "role_hint": ["*"], "reason": "Recommended Lead Assistant — launch playbooks, steer helpers, and check Review Result briefs from your phone or browser (human Review Result & Gate sign-offs stay yours)."},
                     {"harness": "claude", "label": "claude-worker", "is_lead": False, "role_hint": ["tech", "backend", "sales", "general"], "optional": True, "reason": "Background worker powered by Claude Code CLI."},
                     {"harness": "claude-gui", "label": "claude-desktop", "is_lead": False, "role_hint": ["operations", "marketing", "docs", "general"], "optional": True, "reason": "Claude Desktop app connected privately over local MCP."},
                 ],
@@ -119,7 +119,7 @@ ACCOUNT_CATALOG: List[Dict[str, Any]] = [
                 "note": "Connects ChatGPT / Codex Web plus Codex background workers included in your plan.",
                 "suggest_byok": False,
                 "tools": [
-                    {"harness": "codex-web", "label": "chatgpt-web", "is_lead": False, "role_hint": ["marketing", "operations", "docs", "general"], "reason": "Hosted ChatGPT / Codex Web connector over HTTPS /mcp."},
+                    {"harness": "codex-web", "label": "chatgpt-web", "is_lead": False, "role_hint": ["marketing", "operations", "docs", "general"], "reason": "Hosted ChatGPT / Codex Web session or Lead connector over HTTPS /mcp — run tasks on demand and hand off deliverables for your Review Result sign-off."},
                     {"harness": "codex", "label": "codex-worker", "is_lead": False, "role_hint": ["tech", "backend", "operations", "general"], "reason": "Background helper powered by OpenAI Codex CLI."},
                 ],
             },
@@ -200,7 +200,7 @@ ACCOUNT_CATALOG: List[Dict[str, Any]] = [
                 "note": "Connect Dot over HTTPS /mcp as your personal Lead Assistant.",
                 "suggest_byok": False,
                 "tools": [
-                    {"harness": "dot", "label": "dot-lead", "is_lead": True, "role_hint": ["*"], "reason": "Recommended personal Lead Assistant connected over HTTPS /mcp."},
+                    {"harness": "dot", "label": "dot-lead", "is_lead": True, "role_hint": ["*"], "reason": "Recommended personal Lead Assistant connected over HTTPS /mcp — queue playbooks, track progress, and summarize cards waiting for your Review Result sign-off."},
                 ],
             },
             {
