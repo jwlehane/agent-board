@@ -743,5 +743,102 @@ class PullModesAndMcpHeartbeatTest(unittest.TestCase):
         self.assertEqual(after["board_access"], "none")
 
 
+    def test_heartbeat_redteam_canonicalize_empty_pool_and_locked_noop(self) -> None:
+        from board import routing as routing_mod
+        from board.store import BoardError
+
+        # 1. Case-variant heartbeat does not create a duplicate workers row or shadow exhausted budget.
+        self.store.upsert_worker_profile(
+            "Worker-Case", cost_model="metered", budget_pool_id="pool-case", board_access="none", is_human=True
+        )
+        self.store.worker_heartbeat(
+            "Worker-Case", "host", "hermes", roles=["general"], paused=True, meta={"budget_exhausted": True}
+        )
+        hb_lower = self.store.worker_heartbeat(
+            "worker-case", "host", "hermes", roles=["general"], cost_model="flat"
+        )
+        self.assertEqual(hb_lower["id"], "Worker-Case")
+        conn = self.store._connect()
+        try:
+            rows = conn.execute("SELECT id, paused FROM workers WHERE lower(id)=lower('Worker-Case')").fetchall()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["id"], "Worker-Case")
+            self.assertEqual(rows[0]["paused"], 1)
+            bstat = routing_mod.get_worker_budget_status_conn(conn, "Worker-Case")
+            self.assertTrue(bstat["exhausted"])
+        finally:
+            conn.close()
+
+        # 2. HTTP whitespace-only budget_pool_id on a brand-new worker creates no profile row.
+        ws_tok = issue_token(
+            ["general"], harness="hermes", label="ws", bound_worker_id="ws-pool-new", path=self.tokens_path
+        )["token"]
+        st, body = _http(
+            f"{self.base}/api/workers/heartbeat",
+            "POST",
+            {
+                "worker_id": "ws-pool-new",
+                "hostname": "host",
+                "harness": "hermes",
+                "roles": ["general"],
+                "budget_pool_id": "   ",
+            },
+            token=ws_tok,
+        )
+        self.assertEqual(st, 200, body)
+        self.assertIsNone(self.store.get_worker_profile("ws-pool-new"))
+
+        # 3. Direct empty cost_model / board_access creates no profile row; whitespace still raises 400.
+        self.store.worker_heartbeat(
+            "empty-fields-new", "host", "hermes", roles=["general"], cost_model="", board_access="", budget_pool_id=""
+        )
+        self.assertIsNone(self.store.get_worker_profile("empty-fields-new"))
+        with self.assertRaises(BoardError) as ctx_cm:
+            self.store.worker_heartbeat("empty-fields-new", "host", "hermes", roles=["general"], cost_model="   ")
+        self.assertEqual(ctx_cm.exception.status_code, 400)
+        with self.assertRaises(BoardError) as ctx_ba:
+            self.store.worker_heartbeat("empty-fields-new", "host", "hermes", roles=["general"], board_access="   ")
+        self.assertEqual(ctx_ba.exception.status_code, 400)
+
+        # 4. budget_pool_id > 128 chars raises BoardError 400 on seed instead of silently truncating.
+        with self.assertRaises(BoardError) as ctx_pool:
+            self.store.worker_heartbeat(
+                "long-pool-new", "host", "hermes", roles=["general"], budget_pool_id="p" * 129
+            )
+        self.assertEqual(ctx_pool.exception.status_code, 400)
+        self.assertIsNone(self.store.get_worker_profile("long-pool-new"))
+
+        # 5. Locked flat worker sending cost_model="metered" leaves updated_at and updated_by unchanged.
+        self.store.upsert_worker_profile(
+            "locked-flat-w",
+            cost_model="flat",
+            locked_by_human=["cost_model"],
+            is_human=True,
+            actor="owner",
+        )
+        before = self.store.get_worker_profile("locked-flat-w")
+        assert before is not None
+        conn = self.store._connect()
+        try:
+            conn.execute(
+                "UPDATE worker_profiles SET updated_at=? WHERE worker_id='locked-flat-w'",
+                (before["updated_at"] - 100,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        stale_ts = self.store.get_worker_profile("locked-flat-w")["updated_at"]
+
+        hb_locked = self.store.worker_heartbeat(
+            "locked-flat-w", "host", "hermes", roles=["general"], cost_model="metered"
+        )
+        after = self.store.get_worker_profile("locked-flat-w")
+        assert after is not None
+        self.assertEqual(hb_locked["cost_model"], "flat")
+        self.assertEqual(after["cost_model"], "flat")
+        self.assertEqual(after["updated_at"], stale_ts)
+        self.assertEqual(after["updated_by"], "owner")
+
+
 if __name__ == "__main__":
     unittest.main()

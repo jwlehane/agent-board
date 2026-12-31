@@ -337,15 +337,22 @@ def filter_heartbeat_profile_updates(
     from board import profiles as profiles_mod
 
     allowed: Dict[str, Any] = {}
-    if cost_model is not None:
+    locked = set(existing_profile.get("locked_by_human") or ()) if existing_profile is not None else set()
+    if cost_model is not None and cost_model != "":
         norm_cost = profiles_mod.normalize_cost_model(cost_model)
-        if existing_profile is None or (str(existing_profile.get("cost_model") or "flat").strip().lower() == "flat" and norm_cost == "metered"):
+        if "cost_model" not in locked and (
+            existing_profile is None or (str(existing_profile.get("cost_model") or "flat").strip().lower() == "flat" and norm_cost == "metered")
+        ):
             allowed["cost_model"] = norm_cost
     if budget_pool_id is not None:
-        norm_pool = str(budget_pool_id or "").strip()[:128]
-        if existing_profile is None or (not str(existing_profile.get("budget_pool_id") or "").strip() and norm_pool):
+        norm_pool = str(budget_pool_id).strip()
+        if len(norm_pool) > 128:
+            raise _err("budget_pool_id must be <= 128 characters.", 400)
+        if norm_pool and "budget_pool_id" not in locked and (
+            existing_profile is None or not str(existing_profile.get("budget_pool_id") or "").strip()
+        ):
             allowed["budget_pool_id"] = norm_pool
-    if board_access is not None:
+    if board_access is not None and board_access != "":
         norm_access = profiles_mod.normalize_board_access(board_access)
         if existing_profile is None:
             allowed["board_access"] = norm_access
