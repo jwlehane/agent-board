@@ -75,6 +75,7 @@ class WorkersStoreMixin:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                worker_id = profiles_mod._resolve_canonical_worker_id(conn, worker_id)
                 eff_h = (harness or "").strip()
                 h_row = (
                     conn.execute(
@@ -93,18 +94,16 @@ class WorkersStoreMixin:
                     adapter_name = str(h_row["adapter"] or "custom")
                     default_cmd_val = str(h_row["default_cmd"] or "")
 
+                eff_profile = profiles_mod.get_worker_profile_conn(conn, worker_id)
                 if cost_model is not None or budget_pool_id is not None or board_access is not None:
-                    profiles_mod.upsert_worker_profile_conn(
-                        conn,
-                        worker_id,
-                        cost_model=cost_model if cost_model is not None else profiles_mod._UNSET,
-                        budget_pool_id=budget_pool_id if budget_pool_id is not None else profiles_mod._UNSET,
-                        board_access=board_access if board_access is not None else profiles_mod._UNSET,
-                        is_human=False,
-                        actor=worker_id,
-                        preserve_locked=True,
+                    hb_prof = worker_auth_mod.filter_heartbeat_profile_updates(
+                        eff_profile, cost_model=cost_model, budget_pool_id=budget_pool_id, board_access=board_access
                     )
-                eff_profile = profiles_mod.get_worker_profile_conn(conn, worker_id) or profiles_mod.default_profile_dict(worker_id)
+                    if hb_prof:
+                        eff_profile = profiles_mod.upsert_worker_profile_conn(
+                            conn, worker_id, **hb_prof, is_human=False, actor=worker_id, preserve_locked=True
+                        )
+                eff_profile = eff_profile or profiles_mod.default_profile_dict(worker_id)
 
                 existing = conn.execute("SELECT * FROM workers WHERE id=?", (worker_id,)).fetchone()
                 if existing:

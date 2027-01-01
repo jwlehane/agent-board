@@ -540,5 +540,305 @@ class PullModesAndMcpHeartbeatTest(unittest.TestCase):
         self.assertIn("403", denied_msg)
 
 
+    # ------------------------------------------------------------------
+    # PR #25 safety floor: heartbeat cannot loosen unlocked profile fields
+    # ------------------------------------------------------------------
+    def test_heartbeat_cannot_downgrade_unlocked_metered_or_overwrite_pool_and_access(self) -> None:
+        # 1. Unlocked metered worker stays metered via store, HTTP, and MCP heartbeats.
+        self.store.upsert_worker_profile(
+            "unlocked-metered",
+            cost_model="metered",
+            budget_pool_id="pool-a",
+            board_access="none",
+            is_human=True,
+            actor="owner",
+        )
+        w_store = self.store.worker_heartbeat(
+            "unlocked-metered",
+            "host",
+            "hermes",
+            roles=["docs-research"],
+            cost_model="flat",
+            budget_pool_id="pool-b",
+            board_access="cli",
+            meta={"budget_exhausted": True},
+        )
+        self.assertEqual(w_store["cost_model"], "metered")
+        self.assertEqual(w_store["budget_pool_id"], "pool-a")
+        self.assertEqual(w_store["board_access"], "none")
+        self.assertTrue(w_store["paused"])
+        self.assertTrue(w_store["paused_for_claims"])
+
+        # Clearing budget_pool_id via empty string is also ignored.
+        self.store.worker_heartbeat(
+            "unlocked-metered", "host", "hermes", roles=["docs-research"], budget_pool_id=""
+        )
+        prof = self.store.get_worker_profile("unlocked-metered")
+        self.assertIsNotNone(prof)
+        self.assertEqual(prof["budget_pool_id"], "pool-a")
+
+        # HTTP POST /api/workers/heartbeat cannot loosen fields.
+        worker_tok = issue_token(
+            ["docs-research"], harness="hermes", label="um", bound_worker_id="unlocked-metered", path=self.tokens_path
+        )["token"]
+        st, http_res = _http(
+            f"{self.base}/api/workers/heartbeat",
+            "POST",
+            {
+                "worker_id": "unlocked-metered",
+                "hostname": "host",
+                "harness": "hermes",
+                "roles": ["docs-research"],
+                "cost_model": "flat",
+                "budget_pool_id": "pool-http",
+                "board_access": "cli",
+            },
+            token=worker_tok,
+        )
+        self.assertEqual(st, 200, http_res)
+        self.assertEqual(http_res["worker"]["cost_model"], "metered")
+        self.assertEqual(http_res["worker"]["budget_pool_id"], "pool-a")
+        self.assertEqual(http_res["worker"]["board_access"], "none")
+
+        # MCP board_worker_heartbeat cannot loosen cost_model, budget_pool_id, or board_access.
+        is_err, mcp_res = self._mcp(
+            worker_tok,
+            "board_worker_heartbeat",
+            {
+                "worker_id": "unlocked-metered",
+                "roles": ["docs-research"],
+                "cost_model": "flat",
+                "budget_pool_id": "pool-mcp",
+                "board_access": "mcp",
+            },
+        )
+        self.assertFalse(is_err, mcp_res)
+        self.assertEqual(mcp_res["worker"]["cost_model"], "metered")
+        self.assertEqual(mcp_res["worker"]["budget_pool_id"], "pool-a")
+        self.assertEqual(mcp_res["worker"]["board_access"], "none")
+
+        # Invalid enum values still raise BoardError even when existing profile is protected.
+        with self.assertRaises(BoardError):
+            self.store.worker_heartbeat("unlocked-metered", "host", "hermes", cost_model="invalid-cost")
+        with self.assertRaises(BoardError):
+            self.store.worker_heartbeat("unlocked-metered", "host", "hermes", board_access="invalid-access")
+
+        # 2. Existing flat worker with empty pool can tighten flat -> metered and seed pool once.
+        self.store.upsert_worker_profile(
+            "tighten-w", cost_model="flat", budget_pool_id="", board_access="none", is_human=True, actor="owner"
+        )
+        w_t1 = self.store.worker_heartbeat(
+            "tighten-w",
+            "host",
+            "agy",
+            roles=["general"],
+            cost_model="metered",
+            budget_pool_id="pool-seed",
+            board_access="cli",
+        )
+        self.assertEqual(w_t1["cost_model"], "metered")
+        self.assertEqual(w_t1["budget_pool_id"], "pool-seed")
+        self.assertEqual(w_t1["board_access"], "none")
+
+        w_t2 = self.store.worker_heartbeat(
+            "tighten-w",
+            "host",
+            "agy",
+            roles=["general"],
+            cost_model="flat",
+            budget_pool_id="pool-other",
+            board_access="mcp",
+        )
+        self.assertEqual(w_t2["cost_model"], "metered")
+        self.assertEqual(w_t2["budget_pool_id"], "pool-seed")
+        self.assertEqual(w_t2["board_access"], "none")
+
+        # 3. Canonical-ID case variation cannot bypass the floor.
+        self.store.upsert_worker_profile(
+            "Worker-Case", cost_model="metered", budget_pool_id="pool-case", board_access="none", is_human=True
+        )
+        self.store.worker_heartbeat(
+            "worker-case",
+            "host",
+            "hermes",
+            roles=["general"],
+            cost_model="flat",
+            budget_pool_id="pool-spoof",
+            board_access="cli",
+        )
+        prof_case = self.store.get_worker_profile("Worker-Case")
+        self.assertIsNotNone(prof_case)
+        self.assertEqual(prof_case["cost_model"], "metered")
+        self.assertEqual(prof_case["budget_pool_id"], "pool-case")
+        self.assertEqual(prof_case["board_access"], "none")
+
+        # 4. Brand-new worker with no profile row seeds all three on first heartbeat; second cannot loosen.
+        w_new = self.store.worker_heartbeat(
+            "brand-new-w",
+            "host",
+            "hermes",
+            roles=["docs-research"],
+            cost_model="metered",
+            budget_pool_id="pool-init",
+            board_access="mcp",
+        )
+        self.assertEqual(w_new["cost_model"], "metered")
+        self.assertEqual(w_new["budget_pool_id"], "pool-init")
+        self.assertEqual(w_new["board_access"], "mcp")
+
+        w_new2 = self.store.worker_heartbeat(
+            "brand-new-w",
+            "host",
+            "hermes",
+            roles=["docs-research"],
+            cost_model="flat",
+            budget_pool_id="pool-override",
+            board_access="cli",
+        )
+        self.assertEqual(w_new2["cost_model"], "metered")
+        self.assertEqual(w_new2["budget_pool_id"], "pool-init")
+        self.assertEqual(w_new2["board_access"], "mcp")
+
+        # 5. Human upsert can still explicitly downgrade metered -> flat and change pool / board_access.
+        prof_human = self.store.upsert_worker_profile(
+            "unlocked-metered",
+            cost_model="flat",
+            budget_pool_id="pool-human",
+            board_access="cli",
+            is_human=True,
+            actor="owner",
+        )
+        self.assertEqual(prof_human["cost_model"], "flat")
+        self.assertEqual(prof_human["budget_pool_id"], "pool-human")
+        self.assertEqual(prof_human["board_access"], "cli")
+
+    def test_heartbeat_no_spurious_profile_write_when_all_fields_dropped(self) -> None:
+        self.store.upsert_worker_profile(
+            "noop-w", cost_model="metered", budget_pool_id="pool-x", board_access="none", is_human=True, actor="owner"
+        )
+        before = self.store.get_worker_profile("noop-w")
+        assert before is not None
+        conn = self.store._connect()
+        try:
+            conn.execute("UPDATE worker_profiles SET updated_at=? WHERE worker_id='noop-w'", (before["updated_at"] - 100,))
+            conn.commit()
+        finally:
+            conn.close()
+        stale_ts = self.store.get_worker_profile("noop-w")["updated_at"]
+
+        self.store.worker_heartbeat(
+            "noop-w",
+            "host",
+            "hermes",
+            roles=["general"],
+            cost_model="flat",
+            budget_pool_id="pool-y",
+            board_access="cli",
+        )
+        after = self.store.get_worker_profile("noop-w")
+        assert after is not None
+        self.assertEqual(after["updated_at"], stale_ts)
+        self.assertEqual(after["cost_model"], "metered")
+        self.assertEqual(after["budget_pool_id"], "pool-x")
+        self.assertEqual(after["board_access"], "none")
+
+
+    def test_heartbeat_redteam_canonicalize_empty_pool_and_locked_noop(self) -> None:
+        from board import routing as routing_mod
+        from board.store import BoardError
+
+        # 1. Case-variant heartbeat does not create a duplicate workers row or shadow exhausted budget.
+        self.store.upsert_worker_profile(
+            "Worker-Case", cost_model="metered", budget_pool_id="pool-case", board_access="none", is_human=True
+        )
+        self.store.worker_heartbeat(
+            "Worker-Case", "host", "hermes", roles=["general"], paused=True, meta={"budget_exhausted": True}
+        )
+        hb_lower = self.store.worker_heartbeat(
+            "worker-case", "host", "hermes", roles=["general"], cost_model="flat"
+        )
+        self.assertEqual(hb_lower["id"], "Worker-Case")
+        conn = self.store._connect()
+        try:
+            rows = conn.execute("SELECT id, paused FROM workers WHERE lower(id)=lower('Worker-Case')").fetchall()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["id"], "Worker-Case")
+            self.assertEqual(rows[0]["paused"], 1)
+            bstat = routing_mod.get_worker_budget_status_conn(conn, "Worker-Case")
+            self.assertTrue(bstat["exhausted"])
+        finally:
+            conn.close()
+
+        # 2. HTTP whitespace-only budget_pool_id on a brand-new worker creates no profile row.
+        ws_tok = issue_token(
+            ["general"], harness="hermes", label="ws", bound_worker_id="ws-pool-new", path=self.tokens_path
+        )["token"]
+        st, body = _http(
+            f"{self.base}/api/workers/heartbeat",
+            "POST",
+            {
+                "worker_id": "ws-pool-new",
+                "hostname": "host",
+                "harness": "hermes",
+                "roles": ["general"],
+                "budget_pool_id": "   ",
+            },
+            token=ws_tok,
+        )
+        self.assertEqual(st, 200, body)
+        self.assertIsNone(self.store.get_worker_profile("ws-pool-new"))
+
+        # 3. Direct empty cost_model / board_access creates no profile row; whitespace still raises 400.
+        self.store.worker_heartbeat(
+            "empty-fields-new", "host", "hermes", roles=["general"], cost_model="", board_access="", budget_pool_id=""
+        )
+        self.assertIsNone(self.store.get_worker_profile("empty-fields-new"))
+        with self.assertRaises(BoardError) as ctx_cm:
+            self.store.worker_heartbeat("empty-fields-new", "host", "hermes", roles=["general"], cost_model="   ")
+        self.assertEqual(ctx_cm.exception.status_code, 400)
+        with self.assertRaises(BoardError) as ctx_ba:
+            self.store.worker_heartbeat("empty-fields-new", "host", "hermes", roles=["general"], board_access="   ")
+        self.assertEqual(ctx_ba.exception.status_code, 400)
+
+        # 4. budget_pool_id > 128 chars raises BoardError 400 on seed instead of silently truncating.
+        with self.assertRaises(BoardError) as ctx_pool:
+            self.store.worker_heartbeat(
+                "long-pool-new", "host", "hermes", roles=["general"], budget_pool_id="p" * 129
+            )
+        self.assertEqual(ctx_pool.exception.status_code, 400)
+        self.assertIsNone(self.store.get_worker_profile("long-pool-new"))
+
+        # 5. Locked flat worker sending cost_model="metered" leaves updated_at and updated_by unchanged.
+        self.store.upsert_worker_profile(
+            "locked-flat-w",
+            cost_model="flat",
+            locked_by_human=["cost_model"],
+            is_human=True,
+            actor="owner",
+        )
+        before = self.store.get_worker_profile("locked-flat-w")
+        assert before is not None
+        conn = self.store._connect()
+        try:
+            conn.execute(
+                "UPDATE worker_profiles SET updated_at=? WHERE worker_id='locked-flat-w'",
+                (before["updated_at"] - 100,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        stale_ts = self.store.get_worker_profile("locked-flat-w")["updated_at"]
+
+        hb_locked = self.store.worker_heartbeat(
+            "locked-flat-w", "host", "hermes", roles=["general"], cost_model="metered"
+        )
+        after = self.store.get_worker_profile("locked-flat-w")
+        assert after is not None
+        self.assertEqual(hb_locked["cost_model"], "flat")
+        self.assertEqual(after["cost_model"], "flat")
+        self.assertEqual(after["updated_at"], stale_ts)
+        self.assertEqual(after["updated_by"], "owner")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -559,6 +559,9 @@ def extract_heartbeat_kwargs(body: Dict[str, Any]) -> Dict[str, Any]:
     out = extract_worker_config_kwargs(body)
     out["meta"] = meta
     for key in ("cost_model", "budget_pool_id", "board_access", "auth_state"):
-        if body.get(key) not in (None, ""):
-            out[key] = str(body[key])
+        raw = body.get(key)
+        if raw is not None:
+            val = str(raw).strip()
+            if val:
+                out[key] = val
     return out
